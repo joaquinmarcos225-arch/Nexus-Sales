@@ -33,17 +33,17 @@ def _product_saas():
 def test_bank_counts_match_plan():
     counts = bank_counts()
     assert counts == {
-        "b2b-email-cold": 20,
+        "b2b-email-cold": 8,
         "b2b-email-fu": 8,
-        "b2b-linkedin-cold": 15,
+        "b2b-linkedin-cold": 8,
         "b2b-linkedin-fu": 8,
-        "b2b-whatsapp-cold": 15,
+        "b2b-whatsapp-cold": 8,
         "b2b-whatsapp-fu": 8,
-        "b2c-email-cold": 20,
+        "b2c-email-cold": 21,
         "b2c-email-fu": 8,
-        "b2c-linkedin-cold": 15,
+        "b2c-linkedin-cold": 16,
         "b2c-linkedin-fu": 8,
-        "b2c-whatsapp-cold": 15,
+        "b2c-whatsapp-cold": 16,
         "b2c-whatsapp-fu": 8,
     }
 
@@ -235,7 +235,7 @@ def test_valor_rewrites_marketing_vp_no_paste_no_bad_conjugation():
     assert "fricción operativa" not in low
     assert "en concreto," not in low
     assert "incrementa reuniones" not in low  # 3ª persona cruda
-    assert "con nexus sales incrementa" not in low
+    assert not re.search(r"con nexus sales incrementa\b", low)
     assert "mensajes personalizados generados por ia" not in low
     # Debe sonar a reescritura (nosotros / ayudamos / centralizamos…).
     assert any(

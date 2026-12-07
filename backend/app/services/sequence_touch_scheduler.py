@@ -29,6 +29,7 @@ from app.services.prospect_sequence import (
     _touch_log,
     advance_auto_skipped_linkedin_touches,
     execute_sequence_touch,
+    expire_stale_overdue_touches,
     is_assisted_sequence_touch_due,
     next_executable_day,
 )
@@ -130,9 +131,8 @@ def evaluate_scheduled_touch(
         if channel == "whatsapp" and _whatsapp_touch_pending_in_queue(prospect, 1):
             return None, "whatsapp_pending_sdr"
         # LinkedIn/WhatsApp día 1: si aún no se encoló al activar, el scheduler lo ejecuta.
+        # Sin dato del canal igual se ejecuta: execute_sequence_touch intenta completarlo y si no, omite el día.
         if channel in ("linkedin", "whatsapp"):
-            if not _channel_ready(prospect, channel):
-                return None, f"channel_unavailable:{channel}"
             return 1, None
         return None, "day1_awaiting_manual"
 
@@ -140,6 +140,13 @@ def evaluate_scheduled_touch(
         prospect, next_day, campaign=campaign, now=now
     ):
         return None, "not_calendar_due"
+
+    if campaign is not None:
+        from app.services.prospect_timezone import prospect_timezone
+        from app.services.send_window import is_within_send_window
+
+        if not is_within_send_window(now, timezone=prospect_timezone(prospect, campaign)):
+            return None, "outside_send_window"
 
     step = _playbook_step(next_day, campaign)
     if step is None:
@@ -150,10 +157,30 @@ def evaluate_scheduled_touch(
     if step.channel == "whatsapp" and _whatsapp_touch_pending_in_queue(prospect, next_day):
         return None, "whatsapp_pending_sdr"
 
-    if not _channel_ready(prospect, step.channel):
-        return None, f"channel_unavailable:{step.channel}"
-
     return next_day, None
+
+
+def _email_touch_gate(
+    db: Session, *, campaign: Campaign, prospect: Prospect, day: int
+) -> str | None:
+    """Antes de generar un toque de email: dirección rebotada u horario de la casilla."""
+    step = _playbook_step(day, campaign)
+    if str(getattr(step, "channel", None) or "").strip().lower() != "email":
+        return None
+    from app.services import daily_send_limits as dsl
+    from app.services.prospect_sequence import _auto_omit_sequence_touch
+    from app.services.sequence_touch_gmail import _campaign_wants_auto_send
+
+    if dsl.email_address_bounced(db, prospect.email):
+        _auto_omit_sequence_touch(db, prospect=prospect, day=day, reason="email_rebotado")
+        db.commit()
+        return "email_bounced"
+    if not _campaign_wants_auto_send(campaign):
+        return None
+    sender_id = int(prospect.owner_user_id or 0) or int(campaign.seller_id or 0)
+    if sender_id and dsl.email_pacing_wait_seconds(db, sender_id) > 0:
+        return "email_pacing"
+    return None
 
 
 def process_campaign_scheduled_touches(
@@ -212,6 +239,8 @@ def process_campaign_scheduled_touches(
         omitted = advance_auto_skipped_linkedin_touches(
             db, prospect=prospect, campaign=campaign, now=now
         )
+        if _prospect_eligible(prospect):
+            omitted += expire_stale_overdue_touches(db, prospect=prospect, campaign=campaign, now=now)
         if omitted:
             db.commit()
         day, skip_reason = evaluate_scheduled_touch(prospect, now=now, campaign=campaign)
@@ -219,6 +248,12 @@ def process_campaign_scheduled_touches(
             stats["skipped"] += 1
             if skip_reason:
                 stats["skip_reasons"][skip_reason] = int(stats["skip_reasons"].get(skip_reason, 0)) + 1
+            continue
+
+        email_skip = _email_touch_gate(db, campaign=campaign, prospect=prospect, day=day)
+        if email_skip:
+            stats["skipped"] += 1
+            stats["skip_reasons"][email_skip] = int(stats["skip_reasons"].get(email_skip, 0)) + 1
             continue
 
         try:

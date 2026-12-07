@@ -129,6 +129,10 @@ def _normalize_search_row(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(person, dict):
         return {}
     out = dict(person)
+    # Aparte de «company»: si la industria llegara al scorer de fit bajaría a contactos buenos
+    # (no mapea «SaaS» ↔ «Software Development»).
+    if person is not row and isinstance(row.get("company"), dict):
+        out["_search_company"] = row["company"]
     if row.get("person_id") and not out.get("person_id"):
         out["person_id"] = row.get("person_id")
     if row.get("id") and not out.get("person_id"):
@@ -137,6 +141,9 @@ def _normalize_search_row(row: dict[str, Any]) -> dict[str, Any]:
     if isinstance(job, dict):
         out.setdefault("current_job_title", job.get("title") or job.get("job_title"))
         out.setdefault("job_title", job.get("title"))
+        job_co = job.get("company") if isinstance(job.get("company"), dict) else None
+        if job_co and not out.get("_search_company"):
+            out["_search_company"] = job_co
     linkedin = (
         out.get("linkedin_url")
         or out.get("linkedin")
@@ -313,6 +320,15 @@ def enrich_company_domain(*, domain: str, company_name: str | None = None) -> di
     return payload.get("company") if isinstance(payload.get("company"), dict) else {}
 
 
+def enrich_company_linkedin(*, linkedin_url: str) -> dict[str, Any]:
+    """Identifica una empresa por su página de LinkedIn. Vacío si no hay match."""
+    url = (linkedin_url or "").strip()
+    if not url:
+        return {}
+    payload = _post_json(_PROSPEO_ENRICH_COMPANY, {"data": {"company_linkedin_url": url}})
+    return payload.get("company") if isinstance(payload.get("company"), dict) else {}
+
+
 def _person_display(person: dict[str, Any]) -> str:
     first = (person.get("first_name") or "").strip()
     last = (person.get("last_name") or "").strip()
@@ -345,11 +361,11 @@ def search_people_at_company_with_diagnostic(
         ProspeoSearchRequestLog,
     )
 
-    from app.services.lead_sourcing.icp_import_gate import MIN_ROLE_MATCH_FOR_IMPORT
     from app.services.lead_sourcing.role_alignment import (
-        best_icp_role_match,
+        classify_role_tier,
         person_role_from_hit,
         prospeo_role_title_includes,
+        select_by_role_tiers,
         sort_people_by_icp_role,
     )
 
@@ -444,7 +460,7 @@ def search_people_at_company_with_diagnostic(
         return False
 
     broad_filter: dict[str, Any] = {"company": {"websites": {"include": [domain]}}}
-    icp_titles = prospeo_role_title_includes(role_hint)[:6]
+    icp_titles = prospeo_role_title_includes(role_hint)
     role_hint_clean = (role_hint or "").strip()
 
     # Un solo request con varios títulos (antes: hasta 10 requests = rate limit).
@@ -507,16 +523,13 @@ def search_people_at_company_with_diagnostic(
 
     merged = sort_people_by_icp_role(merged, role_hint)
 
-    validated: list[dict[str, Any]] = []
+    classified: list[dict[str, Any]] = []
     for person in merged:
-        if len(validated) >= limit:
-            break
         email, _ = extract_email_phone(person)
         pname = _person_display(person)
         if role_hint_clean:
             hit_role = person_role_from_hit(person)
-            role_score, _ = best_icp_role_match(role_hint_clean, hit_role)
-            if role_score < MIN_ROLE_MATCH_FOR_IMPORT:
+            if classify_role_tier(role_hint_clean, hit_role) is None:
                 diag.discards.append(
                     ProspeoPersonDiscard(
                         person_name=pname,
@@ -544,7 +557,7 @@ def search_people_at_company_with_diagnostic(
             person_name=pname,
         )
         if check.ok:
-            validated.append(person)
+            classified.append(person)
         else:
             diag.discards.append(
                 ProspeoPersonDiscard(
@@ -555,11 +568,17 @@ def search_people_at_company_with_diagnostic(
                 )
             )
 
+    validated = select_by_role_tiers(
+        classified,
+        icp_role=role_hint_clean,
+        get_role=person_role_from_hit,
+        limit=limit,
+    )
     diag.valid_results = len(validated)
     diag.discarded_count = len(diag.discards)
     if not diag.search_outcome and validated:
         diag.search_outcome = SEARCH_OUTCOME_OK
-    return validated[:limit], diag.to_dict()
+    return validated, diag.to_dict()
 
 
 def search_people_at_company(

@@ -32,6 +32,7 @@ const OBJ_LABELS = {
   no_time: 'Ahora no',
   competitor: 'Ya uso otra herramienta',
   not_interested: 'No me interesa',
+  opt_out: 'Pidió la baja',
   wants_meeting: 'Quiere reunión',
 }
 

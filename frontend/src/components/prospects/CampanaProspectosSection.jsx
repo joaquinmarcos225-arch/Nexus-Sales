@@ -21,6 +21,9 @@ import {
 } from '../../utils/api.js'
 import { notifyMeetingsChanged } from '../../hooks/useMeetingsPending.js'
 import { clearProspectExtensionWatch } from '../../utils/clearProspectExtensionWatch.js'
+import { ProspectStoredChannels } from './ProspectStoredChannels.jsx'
+import { ProspectMemoryPanel } from './ProspectMemoryPanel.jsx'
+import { IntentSignals } from './IntentSignals.jsx'
 
 function channelLabel(ch) {
   const m = { linkedin: 'LinkedIn', email: 'Email', whatsapp: 'WhatsApp' }
@@ -86,6 +89,7 @@ function parseBulkProspectLines(text) {
       country: parts[4] || null,
       linkedin_url: parts[5] || null,
       email: parts[6] || null,
+      source_provider: 'manual',
     })
   })
   return out
@@ -123,6 +127,7 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
   const [conversationLoading, setConversationLoading] = useState(false)
   const [conversationBusy, setConversationBusy] = useState(false)
   const [followupPreview, setFollowupPreview] = useState('')
+  const [openProspect, setOpenProspect] = useState(null)
 
   const load = useCallback(async () => {
     if (!campaignId || freeze) {
@@ -167,6 +172,7 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
         email: form.email.trim() || null,
         phone: form.phone.trim() || null,
         notes: form.notes.trim() || null,
+        source_provider: 'manual',
       })
       setAddOpen(false)
       setForm(emptyProspectForm())
@@ -419,8 +425,8 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
         <div>
           <h2 className="text-sm font-semibold text-nx-ink">Prospectos</h2>
           <p className="mt-1 text-xs text-nx-muted max-w-xl leading-relaxed">
-            Alta manual o importación tipo CSV (separador <strong>|</strong>). Al iniciar la secuencia,
-            Nexus enriquece email, LinkedIn y teléfono según el plan de la campaña.
+            Alta manual o importación tipo CSV (separador <strong>|</strong>). En la lista se muestran
+            los canales disponibles (sí / no), sin revelar el dato hasta usarlo.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -482,6 +488,7 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
             <thead className="bg-nx-card-muted text-left text-[11px] font-semibold uppercase tracking-wide text-nx-muted">
               <tr>
                 <th className="px-4 py-2">Nombre</th>
+                <th className="min-w-[10rem] px-4 py-2">Canales</th>
                 <th className="px-4 py-2">Empresa</th>
                 <th className="px-4 py-2">Rol</th>
                 <th className="px-4 py-2">País</th>
@@ -492,9 +499,10 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
                 <th className="px-4 py-2 tabular-nums">Outbounds</th>
                 <th className="min-w-[7rem] max-w-[9rem] px-4 py-2">Objeción</th>
                 <th className="min-w-[9rem] px-4 py-2">Compatibilidad</th>
+                <th className="min-w-[12rem] px-4 py-2">Intención</th>
                 <th className="min-w-[9rem] px-4 py-2">Prob. interés</th>
                 <th className="px-4 py-2 min-w-[7rem]">Etapa</th>
-                <th className="min-w-[16rem] px-4 py-2">Score reason / Next best action</th>
+                <th className="min-w-[16rem] px-4 py-2">Próximo paso</th>
                 <th className="px-4 py-2 text-right">Acciones</th>
               </tr>
             </thead>
@@ -502,7 +510,16 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
               {rows.map((p) => (
                 <tr key={p.id} className="align-top hover:bg-nx-card-muted/80">
                   <td className="px-4 py-2 font-medium whitespace-nowrap text-nx-ink">
-                    {p.name}
+                    <button
+                      type="button"
+                      className="text-left font-medium text-nx-ink hover:text-nx-brand"
+                      onClick={() => setOpenProspect(p)}
+                    >
+                      {p.name || 'Sin nombre'}
+                    </button>
+                  </td>
+                  <td className="px-4 py-2">
+                    <ProspectStoredChannels prospect={p} />
                   </td>
                   <td className="px-4 py-2 text-nx-muted max-w-[10rem] truncate">
                     {p.company_name}
@@ -554,15 +571,15 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
                     <ScoreBar value={p.compatibility_score} />
                   </td>
                   <td className="px-4 py-2">
+                    <IntentSignals signals={p.intent_signals} />
+                  </td>
+                  <td className="px-4 py-2">
                     <ScoreBar value={p.interest_probability} tone="interest" />
                   </td>
                   <td className="px-4 py-2 text-[10px] font-mono text-nx-muted capitalize max-w-[6rem] truncate" title={p.pipeline_stage}>
                     {p.pipeline_stage ?? '—'}
                   </td>
                   <td className="px-4 py-2">
-                    <p className="max-w-[16rem] truncate text-[11px] text-nx-muted" title={p.score_reason ?? ''}>
-                      {p.score_reason ?? '—'}
-                    </p>
                     <p className="max-w-[16rem] truncate text-[11px] text-nx-ink" title={p.next_best_action ?? ''}>
                       {p.next_best_action ?? '—'}
                     </p>
@@ -917,6 +934,11 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
           </div>
         </Modal>
       ) : null}
+      <ProspectMemoryPanel
+        prospect={openProspect}
+        open={Boolean(openProspect)}
+        onClose={() => setOpenProspect(null)}
+      />
     </section>
   )
 }

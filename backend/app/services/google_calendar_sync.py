@@ -703,10 +703,20 @@ def sync_calendar_events_for_seller(
     email_map: dict[str, tuple[Prospect, Campaign]] = {}
     email_collisions: list[dict[str, Any]] = []
     prospect_index: list[dict[str, Any]] = []
+    skipped_no_sequence = 0
+    skipped_seller_email = 0
     for p in prospects:
         raw_em = (p.email or "").strip()
         em = normalize_email_for_match(raw_em)
         if not em:
+            continue
+        # Sin secuencia iniciada Nexus no mira Calendar ni pipeline.
+        if getattr(p, "sequence_started_at", None) is None:
+            skipped_no_sequence += 1
+            continue
+        # El mail del SDR / cuenta Google no es un prospecto.
+        if em in seller_emails:
+            skipped_seller_email += 1
             continue
         camp = next((c for c in campaigns if c.id == p.campaign_id), None)
         if camp is None:
@@ -758,7 +768,7 @@ def sync_calendar_events_for_seller(
 
     logger.info(
         "[calendar_sync] tick started company_id=%s user_id=%s campaigns=%s prospects_indexed=%s "
-        "window=%s..%s seller_emails=%s collisions=%s",
+        "window=%s..%s seller_emails=%s collisions=%s skip_no_seq=%s skip_seller_email=%s",
         company_id,
         user_id,
         camp_ids,
@@ -767,6 +777,8 @@ def sync_calendar_events_for_seller(
         t_max.isoformat(),
         sorted(seller_emails),
         len(email_collisions),
+        skipped_no_sequence,
+        skipped_seller_email,
     )
 
     for ev_raw in events_list:
@@ -818,22 +830,34 @@ def sync_calendar_events_for_seller(
             }
         )
 
-        match_hit = mt["match_hit"]
-        if match_hit is None:
-            if not get_ok and not mt["guest_attendees_normalized"]:
-                trace["skip_reason"] = "events_get_fallo_y_sin_invitados"
-            elif not mt["guest_attendees_normalized"] and not mt["organizer_in_index"]:
-                trace["skip_reason"] = "sin_invitados_externos"
-                if mt.get("emails_in_description"):
-                    trace["skip_reason"] = "sin_match; emails_en_descripcion_no_usados"
-            else:
-                trace["skip_reason"] = "sin_match_attendee_vs_prospect_index"
+        # Fuente de verdad: Meeting que Nexus ya reservó (event id).
+        # No crear filas nuevas por attendee (rompe con mails de la empresa del SDR).
+        existing_pre = db.scalars(
+            select(Meeting).where(
+                Meeting.company_id == company_id,
+                Meeting.google_calendar_event_id == eid,
+            )
+        ).first()
+        method_pre = (getattr(existing_pre, "creation_method", None) or "").strip()
+        if existing_pre is None or method_pre == CREATION_SYNC:
+            trace["skip_reason"] = "sin_reunion_nexus_previa"
             all_traces.append(trace)
             if include_debug:
                 _log_trace(trace)
             continue
 
-        prospect, campaign, match_via = match_hit
+        prospect = db.get(Prospect, int(existing_pre.prospect_id))
+        campaign = db.get(Campaign, int(existing_pre.campaign_id))
+        if prospect is None or campaign is None:
+            trace["skip_reason"] = "meeting_sin_prospect_o_campaña"
+            all_traces.append(trace)
+            continue
+        if getattr(prospect, "sequence_started_at", None) is None:
+            trace["skip_reason"] = "prospect_sin_secuencia"
+            all_traces.append(trace)
+            continue
+
+        match_via = "nexus_meeting"
         matched_email = normalize_email_for_match(prospect.email)
         matched += 1
         trace["matched"] = True
@@ -849,77 +873,37 @@ def sync_calendar_events_for_seller(
         dur = _duration_minutes(ev)
         tz = (campaign.timezone or "UTC").strip() or "UTC"
         future_ok = _is_future_booking(start, now=now)
-        org_norm = mt["organizer_normalized"] or ""
-        guest_list = mt["guest_attendees_normalized"]
         trace["is_future"] = future_ok
         trace["is_cancelled"] = is_cancelled
         trace["matched_campaign_id"] = campaign.id
         trace["meeting_status_mapped"] = gstatus
 
         try:
-            existing = db.scalars(
-                select(Meeting).where(
-                    Meeting.company_id == company_id,
-                    Meeting.google_calendar_event_id == eid,
-                )
-            ).first()
-            is_new_meeting_row = existing is None
-
-            if existing:
-                existing.campaign_id = campaign.id
-                existing.prospect_id = prospect.id
-                existing.title = title
-                existing.description = desc
-                existing.scheduled_for = start
-                existing.meeting_status = gstatus
-                existing.timezone = tz[:128]
-                existing.duration_minutes = dur
-                existing.google_calendar_html_link = html_link
-                updated += 1
-                trace["meeting_updated"] = True
-            else:
-                db.add(
-                    Meeting(
-                        company_id=company_id,
-                        campaign_id=campaign.id,
-                        prospect_id=prospect.id,
-                        title=title,
-                        description=desc,
-                        scheduled_for=start,
-                        meeting_status=gstatus,
-                        timezone=tz[:128],
-                        suggested_slots=None,
-                        duration_minutes=dur,
-                        google_calendar_event_id=eid,
-                        google_calendar_html_link=html_link,
-                        creation_method=CREATION_SYNC,
-                        created_by_user_id=seller_user.id if seller_user else None,
-                    )
-                )
-                created += 1
-                trace["meeting_created"] = True
-                logger.info(
-                    "[calendar_sync] meeting created event_id=%s prospect_id=%s campaign_id=%s start=%s",
-                    eid,
-                    prospect.id,
-                    campaign.id,
-                    start.isoformat(),
-                )
-
-            if existing and trace.get("meeting_updated"):
-                logger.info(
-                    "[calendar_sync] meeting updated event_id=%s prospect_id=%s campaign_id=%s",
-                    eid,
-                    prospect.id,
-                    campaign.id,
-                )
+            existing = existing_pre
+            existing.title = title
+            existing.description = desc
+            existing.scheduled_for = start
+            existing.meeting_status = gstatus
+            existing.timezone = tz[:128]
+            existing.duration_minutes = dur
+            existing.google_calendar_html_link = html_link
+            updated += 1
+            trace["meeting_updated"] = True
+            logger.info(
+                "[calendar_sync] meeting updated event_id=%s prospect_id=%s campaign_id=%s",
+                eid,
+                prospect.id,
+                campaign.id,
+            )
 
             if gstatus == MeetingStatus.canceled.value:
                 trace["pipeline_skip_reason"] = "evento_cancelado_en_google"
             elif not future_ok:
                 trace["pipeline_skip_reason"] = f"evento_en_pasado ({start.isoformat()})"
             else:
-                applied = mseq.enforce_meeting_priority_over_sequence(db, prospect, campaign)
+                applied = mseq.enforce_meeting_priority_over_sequence(
+                    db, prospect, campaign, silence_chat=True
+                )
                 pipeline_updated += 1 if applied else 0
                 trace["pipeline_updated"] = bool(applied)
                 trace["sequence_group_after"] = getattr(prospect, "sequence_group", None)
@@ -932,39 +916,6 @@ def sync_calendar_events_for_seller(
                     prospect.sequence_group,
                     prospect.sequence_paused,
                 )
-
-                if is_new_meeting_row:
-                    db.add(
-                        make_message(
-                            prospect_id=prospect.id,
-                            campaign_id=campaign.id,
-                            sender_type="system",
-                            message=_timeline_calendar_message(
-                                ev=ev,
-                                event_id=eid,
-                                start=start,
-                                organizer=org_norm,
-                                attendees=guest_list,
-                                html_link=html_link,
-                                matched_email=matched_email,
-                                match_via=match_via,
-                            ),
-                            channel="calendar",
-                            direction="outbound",
-                        )
-                    )
-                    timelines_logged += 1
-                    log = getattr(campaign, "outreach_activity_log", None) or []
-                    if isinstance(log, list):
-                        entry = {
-                            "at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                            "kind": "calendar",
-                            "message": (
-                                f"Reunión detectada desde Google Calendar · {prospect.name} — "
-                                f"{title[:80]} · match {match_via} ({matched_email})"
-                            ),
-                        }
-                        campaign.outreach_activity_log = [*log[-199:], entry]
         except Exception as exc:  # noqa: BLE001
             trace["error"] = str(exc)[:400]
             errors.append(f"event {eid[:16]}…: {exc}")

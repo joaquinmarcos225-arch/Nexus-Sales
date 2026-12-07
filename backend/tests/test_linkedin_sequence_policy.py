@@ -67,7 +67,8 @@ def test_reset_clock_shifts_next_touch_three_days_after_send():
     import json
 
     log = {str(d): {"status": TOUCH_PENDIENTE} for d in PLAYBOOK_DAYS}
-    log["1"] = {"status": "enviado", "message_body": "hola"}
+    # Día 1 = email: con REAL_MODE hace falta meta Gmail para contar como enviado.
+    log["1"] = {"status": "enviado", "message_body": "hola", "gmail_message_id": "gm-test-1"}
     log["4"] = {"status": "enviado", "message_body": "li"}
     p = _prospect(
         sequence_fired_milestones="[1,4]",

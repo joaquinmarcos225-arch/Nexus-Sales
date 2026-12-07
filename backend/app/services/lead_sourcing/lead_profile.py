@@ -112,8 +112,19 @@ def build_lead_profile(
         prospect_industry=lead.industry or (company_row.industry if company_row else None),
         prospect_country=lead.country or (company_row.country if company_row else None),
         prospect_role=lead.role,
-        company_size=company_row.company_size if company_row else None,
-        employee_count=company_row.employee_count if company_row else None,
+        company_size=(
+            lead.company_size
+            or (company_row.company_size if company_row else None)
+        ),
+        employee_count=(
+            lead.employee_count
+            if getattr(lead, "employee_count", None) is not None
+            else (company_row.employee_count if company_row else None)
+        ),
+        industry_origin=getattr(lead, "industry_origin", None)
+        or (getattr(company_row, "industry_origin", None) if company_row else None),
+        size_origin=getattr(lead, "size_origin", None)
+        or (getattr(company_row, "size_origin", None) if company_row else None),
         email=lead.email,
         linkedin_url=lead.linkedin_url,
         company_domain=lead.company_domain or (company_row.company_domain if company_row else None),

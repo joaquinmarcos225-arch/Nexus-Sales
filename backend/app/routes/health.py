@@ -47,6 +47,19 @@ def health_cogs_metrics() -> dict:
     return snapshot()
 
 
+@router.get(
+    "/cogs-metrics/prospect/{prospect_id}",
+    summary="COGS runtime estimado atribuido a un prospecto",
+)
+def health_cogs_metrics_prospect(prospect_id: int) -> dict:
+    from app.services.lead_sourcing.cogs_runtime_metrics import snapshot_for_prospect
+
+    snap = snapshot_for_prospect(prospect_id)
+    if snap is None:
+        return {"prospect_id": prospect_id, "found": False}
+    return {"found": True, **snap}
+
+
 @router.get("/go-live", summary="Readiness de deploy (servidor)")
 def health_go_live() -> dict:
     from app.services.go_live import assess_server_go_live
@@ -83,6 +96,7 @@ def health_automation() -> dict:
     from app.services import outreach_metrics as om
     from app.services.gmail_automation_flags import gmail_automation_enabled
     from app.services.sequence_touch_scheduler import sequence_touches_scheduler_enabled
+    from app.services.health_automation_public import sanitize_automation_meta_for_public
     from app.services.operations_service import _JOB_LABELS
 
     rows: list[dict] = []
@@ -99,7 +113,7 @@ def health_automation() -> dict:
                     "last_success_at": j.last_success_at.isoformat() if j.last_success_at else None,
                     "last_error": j.last_error,
                     "run_count": j.run_count,
-                    "last_result_meta": j.last_result_meta,
+                    "last_result_meta": sanitize_automation_meta_for_public(j.last_result_meta),
                 }
             )
     finally:

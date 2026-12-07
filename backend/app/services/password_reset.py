@@ -17,7 +17,11 @@ from app.core.security import JWT_SECRET, hash_password
 from app.models.password_reset import PasswordResetCode
 from app.models.user import User
 from app.services import outreach_metrics as om
-from app.services.system_email import send_password_reset_code, smtp_configured
+from app.services.system_email import (
+    resolve_system_gmail_sender,
+    send_password_reset_code,
+    smtp_configured,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +46,10 @@ def _verify_code(code: str, hashed: str) -> bool:
         return False
 
 
-def _dev_echo_allowed() -> bool:
+def _dev_echo_allowed(db: Session | None = None) -> bool:
     if smtp_configured():
+        return False
+    if db is not None and resolve_system_gmail_sender(db) is not None:
         return False
     if (os.getenv("NEXUS_PASSWORD_RESET_DEV_ECHO") or "").strip().lower() in ("1", "true", "yes", "on"):
         return True
@@ -89,14 +95,16 @@ def request_password_reset(db: Session, email: str) -> dict:
         to=str(user.email),
         code=code,
         name=(user.first_name or user.name or "").strip() or None,
+        db=db,
     )
-    echo = _dev_echo_allowed()
+    echo = _dev_echo_allowed(db)
     if not sent and not echo:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
-                "No pudimos enviar el código. Falta configurar el correo de Nexus "
-                "(NEXUS_SMTP_HOST / USER / PASSWORD)."
+                "No pudimos enviar el código. Configurá SMTP de Nexus "
+                "(NEXUS_SMTP_*) o conectá Gmail en una cuenta Ops "
+                "(NEXUS_SUPPORT_OPS_EMAILS)."
             ),
         )
 
@@ -120,7 +128,7 @@ def request_password_reset(db: Session, email: str) -> dict:
     db.commit()
 
     if not sent and echo:
-        logger.warning("[password-reset] SMTP off — código de dev para %s", user.email)
+        logger.warning("[password-reset] sin correo — código de dev para %s", user.email)
 
     out: dict = {"ok": True, "email": str(user.email)}
     if not sent and echo:

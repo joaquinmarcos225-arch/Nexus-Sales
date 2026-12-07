@@ -46,7 +46,6 @@ from app.services.credits import (
     CreditError,
     adjust_campaign_prospection_credits,
     get_user_available_credits,
-    release_user_credits,
     reserve_campaign_prospection_credits,
 )
 
@@ -76,10 +75,10 @@ def _inbound_reply_mode_row(row: Campaign) -> InboundReplyMode:
 
 
 def _inbound_reply_delay_row(row: Campaign) -> int:
-    raw = int(getattr(row, "inbound_reply_delay_minutes", None) or 2)
-    if raw in (1, 2, 5):
+    raw = int(getattr(row, "inbound_reply_delay_minutes", None) or 0)
+    if raw in (0, 1, 5):
         return raw
-    return 2
+    return 0
 
 
 def _activity_log_safe(row: Campaign) -> list | None:
@@ -116,18 +115,26 @@ def _serialize_campaign(
     db: Session | None = None,
     *,
     sourcing_light: bool = False,
+    include_activity_log: bool = True,
 ) -> CampaignRead:
     product_name = row.product.name if row.product else "Producto desconocido"
     seller_name = row.seller.name if row.seller else "Vendedor desconocido"
     status = CampaignStatus(row.status)
 
     sourcing_status = None
-    if db is not None and int(row.prospect_count or 0) > 0:
-        from app.services.lead_sourcing.sourcing_efficiency import build_campaign_sourcing_status
+    prospects_found_total = int(getattr(row, "prospects_found_total", 0) or 0)
+    if db is not None:
+        from app.services.campaign_prospects import get_campaign_prospects_found_total
 
-        sourcing_status = build_campaign_sourcing_status(
-            db, int(row.id), light=sourcing_light
+        prospects_found_total = get_campaign_prospects_found_total(
+            db, int(row.id), campaign=row
         )
+        if int(row.prospect_count or 0) > 0:
+            from app.services.lead_sourcing.sourcing_efficiency import build_campaign_sourcing_status
+
+            sourcing_status = build_campaign_sourcing_status(
+                db, int(row.id), light=sourcing_light
+            )
 
     return CampaignRead(
         id=row.id,
@@ -137,11 +144,13 @@ def _serialize_campaign(
         product_name=product_name,
         seller_name=seller_name,
         name=row.name,
+        kind=getattr(row, "kind", None),
         status=status,
         autopilot_status=AutopilotStatus(getattr(row, "autopilot_status", "off")),
         autopilot_last_cycle_at=getattr(row, "autopilot_last_cycle_at", None),
         autopilot_last_cycle_summary=getattr(row, "autopilot_last_cycle_summary", None),
-        outreach_activity_log=_activity_log_safe(row),
+        # Listado de campañas no usa el log: omitirlo evita payloads enormes / 5–20s.
+        outreach_activity_log=_activity_log_safe(row) if include_activity_log else None,
         outreach_mode=_outreach_mode_row(row),
         product_market_scope=_product_market_scope_enum(row.product),
         target_company_size=row.target_company_size,
@@ -152,6 +161,7 @@ def _serialize_campaign(
         target_area=getattr(row, "target_area", None),
         target_interests=getattr(row, "target_interests", None),
         prospect_count=row.prospect_count,
+        prospects_found_total=prospects_found_total,
         calendar_link=row.calendar_link,
         timezone=row.timezone,
         available_hours=row.available_hours,
@@ -292,7 +302,7 @@ def list_company_campaigns(
     from app.services.campaign_visibility import campaign_is_visible_to_user
 
     out = [
-        _serialize_campaign(r, db, sourcing_light=True)
+        _serialize_campaign(r, db, sourcing_light=True, include_activity_log=False)
         for r in rows
         if _include_campaign(r) and campaign_is_visible_to_user(user, r)
     ]
@@ -414,6 +424,22 @@ def create_campaign(
     db.commit()
     db.refresh(campaign)
 
+    # Arrancar búsqueda ICP al crear (la UI ya muestra "Buscando prospectos").
+    if int(campaign.prospect_count or 0) > 0:
+        try:
+            import logging
+
+            from app.services.lead_sourcing.auto_bootstrap import (
+                schedule_campaign_sourcing_background,
+            )
+
+            schedule_campaign_sourcing_background(int(campaign.id))
+        except Exception:  # noqa: BLE001
+            logging.getLogger("nexus.http").exception(
+                "[campaigns] no se pudo encolar sourcing al crear campaign_id=%s",
+                campaign.id,
+            )
+
     campaign = db.scalars(
         select(Campaign)
         .where(Campaign.id == campaign.id)
@@ -437,7 +463,9 @@ def get_campaign_detail(
     ).first()
     if campaign_loaded is None:
         raise HTTPException(status_code=404, detail="Campaña no encontrada")
-    return _serialize_campaign(campaign_loaded, db)
+    # Light: el detalle se pide seguido al iniciar secuencia; el full block de providers
+    # hace lenta la pantalla sin aportar al arranque.
+    return _serialize_campaign(campaign_loaded, db, sourcing_light=True)
 
 
 @router.post("/campaigns/{campaign_id}/analyze-icp", response_model=CampaignIcpAnalysisRead)
@@ -537,6 +565,10 @@ def update_campaign(
     if "name" in data and data["name"] is not None:
         campaign.name = str(data["name"]).strip()
 
+    if int(seller_id) != int(campaign.seller_id):
+        from app.services.credits import transfer_campaign_reservation
+
+        transfer_campaign_reservation(db, campaign, int(campaign.seller_id), int(seller_id))
     campaign.seller_id = seller_id
     campaign.product_id = product_id
     campaign.outreach_mode = outreach_mode
@@ -614,13 +646,15 @@ def update_campaign(
     if "prospect_count" in data and data["prospect_count"] is not None:
         new_count = int(data["prospect_count"])
         old_count = int(campaign.prospect_count)
-        imported = count_campaign_prospects(db, campaign.id)
+        from app.services.campaign_prospects import get_campaign_prospects_found_total
+
+        imported = get_campaign_prospects_found_total(db, campaign.id, campaign=campaign)
         if new_count < imported:
             raise HTTPException(
                 status_code=400,
                 detail=(
                     f"No podés bajar las prospecciones por debajo de los {imported} contactos "
-                    "ya importados en esta campaña."
+                    "ya encontrados en esta campaña (incluye los que borraste o moviste)."
                 ),
             )
         if new_count != old_count:
@@ -632,6 +666,7 @@ def update_campaign(
                     old_count,
                     new_count,
                     campaign_name=campaign.name,
+                    campaign=campaign,
                 )
             except CreditError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
@@ -671,9 +706,6 @@ def delete_campaign(
     from app.models.meeting import Meeting
     from app.models.outreach import OutreachMessage, OutreachSequence
     from app.models.outreach_task import OutreachTask
-    from app.services.campaign_delete import CampaignDeleteError, relocate_prospects_when_campaign_deleted
-    from app.services.campaign_prospects import get_campaign_prospects_found_total
-    from app.services.credits import release_campaign_unused_credits
     from app.services.manual_sequence_kickoff import is_individual_container_campaign
 
     if is_individual_container_campaign(campaign):
@@ -684,6 +716,30 @@ def delete_campaign(
                 "Es el contenedor permanente de secuencias fuera de campaña."
             ),
         )
+    from app.services.postergados_campaign import is_postergados_campaign
+
+    if is_postergados_campaign(campaign):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "La campaña de Postergados no se puede eliminar: ahí esperan las cuentas "
+                "que pidieron que les escriban más adelante."
+            ),
+        )
+    from app.services.prospect_base_campaign import is_prospect_base_campaign
+
+    if is_prospect_base_campaign(campaign):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "La «Base de prospectos» no se puede eliminar. "
+                "Ahí quedan los contactos revelados hasta que los sumes a una secuencia."
+            ),
+        )
+
+    from app.services.campaign_delete import CampaignDeleteError, relocate_prospects_when_campaign_deleted
+    from app.services.campaign_prospects import get_campaign_prospects_found_total
+    from app.services.credits import release_campaign_unused_credits
 
     # Personas ya trabajadas (aunque después se borren o muevan) no se devuelven.
     imported = get_campaign_prospects_found_total(db, campaign.id, campaign=campaign)
@@ -835,7 +891,9 @@ def re_enrich_campaign_phones(
         missing = _missing_channels(prospect)
         if "phone" not in missing:
             continue
-        meta = begin_manual_channel_enrich(db, prospect, sequence_plan=plan)
+        meta = begin_manual_channel_enrich(
+            db, prospect, sequence_plan=plan, campaign=campaign, force_mobile=True
+        )
         if meta.get("enriching"):
             queued_ids.append(int(prospect.id))
 

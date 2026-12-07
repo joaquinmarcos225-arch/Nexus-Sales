@@ -43,3 +43,18 @@ def test_cogs_metrics_legacy_keys_still_present():
     assert "enrich_mobile_calls" in snap
     assert "mobile_per_import" in snap
     assert "est_cogs_per_import_usd" in snap
+
+
+def test_cogs_metrics_per_prospect():
+    m.reset_for_tests()
+    m.record_enrich(enrich_mobile=True, prospect_id=42)
+    m.record_web_search(backend="brave", n=2, prospect_id=42)
+    m.record_enrich(enrich_mobile=False, prospect_id=99)
+    snap42 = m.snapshot_for_prospect(42)
+    assert snap42 is not None
+    assert snap42["enrich_mobile_calls"] == 1
+    assert snap42["brave_queries"] == 2
+    assert snap42["est_total_usd"] > 0
+    assert m.snapshot_for_prospect(99)["enrich_email_only_calls"] == 1
+    assert m.snapshot_for_prospect(7) is None
+    assert m.snapshot()["prospect_buckets"] == 2

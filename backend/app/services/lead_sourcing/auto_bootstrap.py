@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session
 
 from app.models.campaign import Campaign
 from app.models.prospect import Prospect
-from app.services.campaign_prospects import count_campaign_prospects
+from app.services.campaign_prospects import (
+    count_campaign_prospects,
+    get_campaign_prospects_found_total,
+)
 from app.services.lead_sourcing import pipeline_store as store
 from app.services.lead_sourcing import service as ls_service
 from app.services.lead_sourcing.env_config import getenv, refresh_lead_sourcing_env
@@ -64,10 +67,20 @@ def _importable_external_ids(db: Session, campaign: Campaign) -> list[str]:
         ).all()
         if r
     }
-    ranked: list[tuple[tuple[int, int, int], str]] = []
+    from app.services.prospect_in_use import build_in_use_index
+
+    in_use = build_in_use_index(db, int(campaign.company_id), exclude_campaign_id=campaign.id)
+    ranked: list[tuple[tuple[int, int, int, int], str]] = []
     for person in people:
         eid = (person.external_id or "").strip()
         if not eid or eid in existing:
+            continue
+        # Otra campaña corriendo de la empresa ya le escribe a alguien de esa empresa prospecto.
+        if in_use.company_match(
+            company_domain=getattr(person, "company_domain", None) or getattr(person, "company_website", None),
+            company_name=getattr(person, "company_name", None),
+            email=getattr(person, "email", None),
+        ) is not None:
             continue
         if not is_pipeline_contact(person) and not is_pipeline_generic_contact(person):
             continue
@@ -88,7 +101,7 @@ def _importable_external_ids(db: Session, campaign: Campaign) -> list[str]:
         ) is not None:
             continue
         ranked.append((icp_lead_rank_key(person, campaign), eid))
-    # Perfectos primero, luego casi perfectos; dentro de cada tier, mejor score.
+    # Mail+celular verificados → uno solo → ninguno; dentro de cada grupo, mejor ICP.
     ranked.sort(key=lambda x: x[0])
     return [eid for _, eid in ranked]
 
@@ -358,11 +371,12 @@ def auto_source_and_import_until_quota(
     2) Pasadas MVP Web Search + Prospeo (hasta max_pipeline_passes)
     """
     count_before = count_campaign_prospects(db, campaign.id)
+    found_before = get_campaign_prospects_found_total(db, campaign.id, campaign=campaign)
     target = max(0, int(campaign.prospect_count or 0))
 
-    from app.services.manual_sequence_kickoff import is_individual_container_campaign
+    from app.services.postergados_campaign import is_system_container_campaign
 
-    if is_individual_container_campaign(campaign):
+    if is_system_container_campaign(campaign):
         return {
             "ran": False,
             "skipped": True,
@@ -388,7 +402,7 @@ def auto_source_and_import_until_quota(
             "message": None,
         }
 
-    if count_before >= target:
+    if found_before >= target:
         return {
             "ran": False,
             "skipped": True,
@@ -399,7 +413,7 @@ def auto_source_and_import_until_quota(
             "prospect_count_after": count_before,
             "imported": 0,
             "quota_met": True,
-            "message": f"La campaña ya tiene {count_before} de {target} prospecciones.",
+            "message": f"La campaña ya alcanzó la meta de búsqueda ({found_before} de {target}).",
         }
 
     refresh_lead_sourcing_env()
@@ -471,7 +485,7 @@ def auto_source_and_import_until_quota(
         pass
 
     passes_limit = _effective_passes_limit(
-        max(0, target - count_before),
+        max(0, target - found_before),
         max_pipeline_passes=max_pipeline_passes,
     )
     total_imported = 0
@@ -483,8 +497,8 @@ def auto_source_and_import_until_quota(
     kickoff_held = 0
 
     def _remaining_slots() -> int:
-        current = count_campaign_prospects(db, campaign.id)
-        return max(0, target - current)
+        found = get_campaign_prospects_found_total(db, campaign.id, campaign=campaign)
+        return max(0, target - found)
 
     def _after_import(batch: dict[str, Any]) -> None:
         nonlocal kickoff_started, kickoff_held
@@ -560,6 +574,32 @@ def auto_source_and_import_until_quota(
             empty_streak = 0
 
     count_after = count_campaign_prospects(db, campaign.id)
+    found_after = get_campaign_prospects_found_total(db, campaign.id, campaign=campaign)
+    # Búsqueda con gente importada ⇒ créditos cobrados (por si la reserva se perdió al migrar).
+    if found_after > 0:
+        try:
+            from app.services.credits import CreditError, ensure_campaign_search_credits_charged
+
+            charged = ensure_campaign_search_credits_charged(db, campaign)
+            if charged:
+                _logger.info(
+                    "[auto-bootstrap] charged_search_credits campaign=%s amount=%s found=%s",
+                    campaign.id,
+                    charged,
+                    found_after,
+                )
+                db.commit()
+        except CreditError as exc:
+            _logger.warning(
+                "[auto-bootstrap] could_not_charge_search_credits campaign=%s found=%s err=%s",
+                campaign.id,
+                found_after,
+                exc,
+            )
+        except Exception:  # noqa: BLE001
+            _logger.exception(
+                "[auto-bootstrap] charge_search_credits_failed campaign=%s", campaign.id
+            )
     now_stalled = record_sourcing_tick(
         db,
         campaign.id,
@@ -574,13 +614,13 @@ def auto_source_and_import_until_quota(
     if total_imported > 0:
         msg = (
             f"Nexus importó {total_imported} prospecto{'s' if total_imported != 1 else ''} "
-            f"({count_after} de {target} prospecciones)."
+            f"({found_after} de {target} encontrados)."
         )
         if total_duplicates:
             msg += f" Omitidos por duplicado: {total_duplicates}."
-        if count_after < target:
+        if found_after < target:
             msg += " Nexus sigue buscando hasta completar el cupo."
-    elif count_after < target:
+    elif found_after < target:
         # Distinguir: sin candidatos vs todos ya estánen en otra campaña de la empresa.
         company_dupes = 0
         try:
@@ -604,13 +644,13 @@ def auto_source_and_import_until_quota(
             company_dupes = 0
         if company_dupes > 0:
             msg = (
-                f"Búsqueda ICP hecha; {count_after} de {target} prospecciones. "
+                f"Búsqueda ICP hecha; {found_after} de {target} encontrados. "
                 f"{company_dupes} contacto(s) del pipeline ya estánen en otra campaña "
                 "de la empresa — Nexus sigue buscando personas nuevas."
             )
         else:
             msg = (
-                f"Búsqueda ICP hecha; {count_after} de {target} prospecciones. "
+                f"Búsqueda ICP hecha; {found_after} de {target} encontrados. "
                 "No hay más contactos con email o LinkedIn listos para importar."
             )
         # Si Prospeo estaba en rate limit, el mensaje genérico engaña.
@@ -625,7 +665,7 @@ def auto_source_and_import_until_quota(
                 until = health.get("rate_limited_until") or ""
                 until_note = f" Reintento automático tras {until}." if until else ""
                 msg = (
-                    f"Prospeo en rate limit; {count_after} de {target} prospecciones."
+                    f"Prospeo en rate limit; {found_after} de {target} encontrados."
                     f"{until_note} Nexus reintenta sola en unos minutos."
                 )
         except Exception:  # noqa: BLE001
@@ -633,17 +673,18 @@ def auto_source_and_import_until_quota(
         if last_pipeline_message:
             msg += f" ({last_pipeline_message})"
 
-    if now_stalled and count_after < target:
+    if now_stalled and found_after < target:
         msg = (
-            (msg or f"{count_after} de {target} prospecciones.")
+            (msg or f"{found_after} de {target} encontrados.")
             + " Sourcing pausado para no gastar créditos; se reanuda al importar o recargar saldo."
         )
 
     _logger.info(
-        "[auto-bootstrap] campaign=%s before=%s after=%s target=%s imported=%s passes=%s",
+        "[auto-bootstrap] campaign=%s active_before=%s active_after=%s found_after=%s target=%s imported=%s passes=%s",
         campaign.id,
         count_before,
         count_after,
+        found_after,
         target,
         total_imported,
         pipeline_runs,
@@ -660,7 +701,7 @@ def auto_source_and_import_until_quota(
         "prospect_count_after": count_after,
         "imported": total_imported,
         "skipped_duplicates": total_duplicates,
-        "quota_met": count_after >= target,
+        "quota_met": found_after >= target,
         "message": msg,
         "sequence_started": kickoff_started,
         "sequence_held": kickoff_held,
@@ -700,9 +741,9 @@ def process_campaign_sourcing_refill(
     max_pipeline_passes: int | None = None,
 ) -> dict[str, Any]:
     """Un intento de refill para campañas activas por debajo del cupo."""
-    current = count_campaign_prospects(db, campaign.id)
+    found = get_campaign_prospects_found_total(db, campaign.id, campaign=campaign)
     target = max(0, int(campaign.prospect_count or 0))
-    remaining = max(0, target - current)
+    remaining = max(0, target - found)
     passes = (
         max_pipeline_passes
         if max_pipeline_passes is not None
@@ -748,7 +789,10 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
         from app.services.ai_instruction_context import campaign_education_blob
         from app.schemas.campaign_channels import coerce_allowed_channels
         from app.services.campaign_day1_assisted import kickoff_assisted_day1_for_campaign
-        from app.services.campaign_prospects import count_campaign_prospects
+        from app.services.campaign_prospects import (
+            count_campaign_prospects,
+            get_campaign_prospects_found_total,
+        )
         from app.models.user import User
 
         db = SessionLocal()
@@ -758,34 +802,38 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                 return
 
             count_now = count_campaign_prospects(db, campaign.id)
+            found_now = get_campaign_prospects_found_total(db, campaign.id, campaign=campaign)
             target = max(0, int(campaign.prospect_count or 0))
             imported = 0
             sourcing: dict[str, Any] = {"ran": False, "message": None}
 
             # Seguir buscando mientras no se cumpla el cupo (varias rondas en un solo arranque).
-            if target > 0 and count_now < target:
+            if target > 0 and found_now < target:
                 max_rounds = max(1, min(3, int(os.getenv("NEXUS_SOURCING_BG_MAX_ROUNDS", "2"))))
                 round_num = 0
-                while count_now < target and round_num < max_rounds:
-                    remaining = target - count_now
+                while found_now < target and round_num < max_rounds:
+                    remaining = target - found_now
                     passes = _passes_for_remaining(remaining, hard_cap=5)
                     sourcing = auto_source_and_import_until_quota(
                         db, campaign, max_pipeline_passes=passes
                     )
                     imported += int(sourcing.get("imported") or 0)
                     count_now = count_campaign_prospects(db, campaign.id)
-                    if count_now >= target:
+                    found_now = get_campaign_prospects_found_total(
+                        db, campaign.id, campaign=campaign
+                    )
+                    if found_now >= target:
                         break
                     round_num += 1
                     if int(sourcing.get("imported") or 0) <= 0 and int(
                         sourcing.get("pipeline_runs") or 0
                     ) <= 0:
                         break
-                if count_now < target and not sourcing.get("message"):
+                if found_now < target and not sourcing.get("message"):
                     sourcing = {
                         **sourcing,
                         "message": (
-                            f"{count_now} de {target} prospecciones. "
+                            f"{found_now} de {target} encontrados. "
                             "Nexus sigue buscando en segundo plano hasta completar el cupo."
                         ),
                     }
@@ -795,7 +843,8 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                     "skipped": True,
                     "imported": 0,
                     "message": (
-                        f"Prospectos listos ({count_now}). Preparando outreach en segundo plano."
+                        f"Meta de búsqueda alcanzada ({found_now} encontrados). "
+                        "Preparando outreach en segundo plano."
                     ),
                 }
 

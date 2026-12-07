@@ -39,6 +39,7 @@ def start_automation_scheduler() -> None:
     ir_sec = int(os.getenv("NEXUS_INBOUND_REPLY_POLL_INTERVAL_SEC", "45"))
     crm_ex_sec = int(os.getenv("NEXUS_CRM_EXCLUSIONS_INTERVAL_SEC", "3600"))
     crm_out_sec = int(os.getenv("NEXUS_CRM_OUTBOUND_INTERVAL_SEC", "900"))
+    mh_sec = int(os.getenv("NEXUS_MAILBOX_HEALTH_INTERVAL_SEC", "900"))
 
     sched = BackgroundScheduler(timezone="UTC")
 
@@ -97,6 +98,12 @@ def start_automation_scheduler() -> None:
         except Exception:
             logger.exception("tick crm exclusions")
 
+    def _mailbox_health() -> None:
+        try:
+            ar.run_mailbox_health_tick()
+        except Exception:
+            logger.exception("tick mailbox health")
+
     def _crm_outbound() -> None:
         try:
             ar.run_crm_outbound_retry_tick()
@@ -105,6 +112,13 @@ def start_automation_scheduler() -> None:
 
     if gmail_on:
         sched.add_job(_gmail, "interval", seconds=max(30, g_sec), id="nexus_gmail_inbound", replace_existing=True)
+        sched.add_job(
+            _mailbox_health,
+            "interval",
+            seconds=max(300, mh_sec),
+            id="nexus_mailbox_health",
+            replace_existing=True,
+        )
         sched.add_job(
             _inbound_reply,
             "interval",

@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import dataclass
 
-from app.services.credit_plans import CONTACT_PLANS, normalize_plan_key
+from app.services.credit_plans import CONTACT_PLANS, CUSTOM_PRICE_PER_CREDIT_USD, normalize_plan_key
 
 
 @dataclass(frozen=True)
@@ -180,7 +180,7 @@ def list_billable_plans() -> list[dict]:
                     "currency": stripe_currency(),
                     "mp_amount": 0.0,
                     "mp_currency": mp_currency(),
-                    "price_per_credit_usd": 0.03,
+                    "price_per_credit_usd": CUSTOM_PRICE_PER_CREDIT_USD,
                 }
             )
             continue

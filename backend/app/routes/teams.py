@@ -21,6 +21,7 @@ from app.schemas.team import (
     TeamUpdate,
 )
 from app.services.team_metrics import user_team_metrics
+from app.services.user_offboarding import can_offboard
 
 router = APIRouter(tags=["teams"])
 
@@ -85,6 +86,7 @@ def _format_member(
         is_active=u.is_active,
         metrics=metrics,
         is_self=is_self,
+        can_offboard=can_offboard(actor, u),
     )
 
 
@@ -93,13 +95,14 @@ def _capabilities_for_role(role: UserRole) -> EquipoCapabilities:
     if role == UserRole.sdr:
         return EquipoCapabilities(show_email_all=True)
     if role == UserRole.manager:
-        return EquipoCapabilities(show_email_all=True, show_metrics=True)
+        return EquipoCapabilities(show_email_all=True, show_metrics=True, can_offboard=True)
     return EquipoCapabilities(
         can_create_team=True,
         can_edit_team=True,
         can_assign_team=True,
         can_change_role=True,
         can_toggle_active=True,
+        can_offboard=True,
         show_email_all=True,
         show_metrics=True,
         show_all_teams=True,
@@ -143,7 +146,7 @@ def get_equipo_workspace(
     metrics_map = None
     from app.database.seed import is_demo_test_email
 
-    visible_members = [u for u in members if not is_demo_test_email(u.email)]
+    visible_members = [u for u in members if not is_demo_test_email(u.email) and u.deleted_at is None]
     if caps.show_metrics and visible_members:
         metrics_map = user_team_metrics(
             db, company_id=company_id, user_ids=[m.id for m in visible_members]

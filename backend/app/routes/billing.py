@@ -94,6 +94,13 @@ def get_billing_status(
     return BillingStatusRead.model_validate(data)
 
 
+def _require_nexus_ops(user: User, message: str) -> None:
+    from app.services.support import is_nexus_support_ops
+
+    if not is_nexus_support_ops(user):
+        raise HTTPException(status_code=403, detail=message)
+
+
 @router.post("/companies/{company_id}/billing/checkout", response_model=BillingCheckoutRead)
 def create_billing_checkout(
     company_id: int,
@@ -125,6 +132,7 @@ def create_billing_checkout(
                 )
             if not billing_config.dlocal_configured():
                 if billing_config.billing_dev_mode():
+                    _require_nexus_ops(user, "La activación sin cobro es solo para el equipo de Nexus.")
                     company.billing_country = country
                     billing.activate_paid_plan(
                         db,
@@ -200,6 +208,7 @@ def create_billing_checkout(
                     status_code=403,
                     detail="BILLING_DEV_MODE no está activo en el servidor",
                 )
+            _require_nexus_ops(user, "La activación sin cobro es solo para el equipo de Nexus.")
             if country:
                 company.billing_country = country
             billing.activate_paid_plan(
@@ -236,6 +245,7 @@ def change_billing_plan(
     Sin pago (demo/dev o sin suscripción): el front debe llamar /billing/checkout.
     """
     _ = company_id
+    _require_nexus_ops(user, "Los cambios de plan los hace el equipo de Nexus. Escribinos por Soporte.")
     if not billing.has_paid_subscription(company):
         raise HTTPException(
             status_code=400,

@@ -18,9 +18,10 @@ def test_sequence_email_touch_uses_gmail_any_email_day():
 
 
 @patch("app.services.sequence_touch_gmail.om.is_real_mode", return_value=True)
+@patch("app.services.daily_send_limits.email_address_bounced", return_value=False)
 @patch("app.services.sequence_touch_gmail.create_draft_for_user")
 @patch("app.services.sequence_touch_gmail.get_valid_gmail_connection")
-def test_deliver_sequence_email_touch_via_gmail(mock_conn, mock_draft, _real):
+def test_deliver_sequence_email_touch_via_gmail(mock_conn, mock_draft, _bounced, _real):
     mock_conn.return_value = ("token", MagicMock(external_email="sdr@test.com"))
     mock_draft.return_value = {
         "draft_id": "draft-1",

@@ -4,6 +4,26 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 AutomationMode = Literal["manual", "semi_auto", "full_auto"]
+AutomationActionState = Literal[
+    "automatic",
+    "human_required",
+    "blocked",
+    "information_only",
+    "unavailable",
+]
+
+
+class AutomationModeDescriptionRead(BaseModel):
+    mode: AutomationMode
+    label: str
+    summary: str
+    outbound_email: AutomationActionState
+    inbound_reply: AutomationActionState
+
+
+class AutomationVisibilityRead(BaseModel):
+    states: dict[AutomationActionState, str]
+    modes: list[AutomationModeDescriptionRead]
 
 
 class AiDecisionEventRead(BaseModel):
@@ -22,6 +42,7 @@ class OperationsOverviewRead(BaseModel):
     generated_at: str
     global_automation_stop: bool
     real_mode: bool
+    automation_visibility: AutomationVisibilityRead
     scheduler: dict[str, Any]
     integrations: dict[str, Any]
     jobs: list[dict[str, Any]]

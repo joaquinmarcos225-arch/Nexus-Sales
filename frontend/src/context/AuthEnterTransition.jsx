@@ -31,6 +31,7 @@ export function AuthEnterTransitionProvider({ children }) {
   const [phase, setPhase] = useState(/** @type {TransitionPhase} */ ('idle'))
   const [enterSlogan, setEnterSlogan] = useState('')
   const timersRef = useRef(/** @type {number[]} */ ([]))
+  const prevPathRef = useRef(location.pathname)
 
   const clearTimers = useCallback(() => {
     timersRef.current.forEach((id) => window.clearTimeout(id))
@@ -38,6 +39,18 @@ export function AuthEnterTransitionProvider({ children }) {
   }, [])
 
   useEffect(() => clearTimers, [clearTimers])
+
+  // Si volvés a /login (o auth) a mitad de una transición, el form quedaba opacity:0.
+  useEffect(() => {
+    const prev = prevPathRef.current
+    prevPathRef.current = location.pathname
+    if (prev === location.pathname) return
+    const authPaths = new Set(['/login', '/registro', '/recuperar-contrasena'])
+    if (!authPaths.has(location.pathname)) return
+    clearTimers()
+    setPhase('idle')
+    document.documentElement.classList.remove('nx-route-enter')
+  }, [location.pathname, clearTimers])
 
   const schedule = useCallback((fn, ms) => {
     const id = window.setTimeout(fn, ms)

@@ -39,6 +39,9 @@ export function useWhatsAppPending(companyId) {
           const queue = await fetchWhatsAppAssistQueue(campaign.id).catch(() => ({
             total_pending: 0,
           }))
+          if (queue?.automation_native) {
+            return
+          }
           const n = Number(queue?.total_pending) || 0
           total += n
           if (n > bestN) {

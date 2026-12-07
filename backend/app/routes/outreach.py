@@ -37,6 +37,7 @@ from app.services import linkedin_assisted_service
 from app.services import whatsapp_assisted_service
 from app.services import mail_queue_service
 from app.schemas.mail_queue import MailQueueRead
+from app.schemas.call_assisted import CallAssistMarkDoneRead, CallAssistQueueRead
 from app.schemas.whatsapp_assisted import (
     WhatsAppAssistQueueRead,
     WhatsAppAssistedAbandonRead,
@@ -61,11 +62,14 @@ from app.schemas.outreach import (
     OutreachSequenceRead,
     OutreachStartResponse,
     OutreachStats,
+    PipelineFollowupRead,
     ProspectConversationWorkspaceRead,
     ProspectReanalysisRead,
     ProspectResponseSimulationRead,
     SimulateResponsesBatchRead,
 )
+from app.services.credits import CreditError
+from app.services.pipeline_followup import PipelineFollowupError, trigger_pipeline_followup
 from app.schemas.outreach_tasks import FollowupReprogramRequest, ScheduledFollowupRunResponse
 from app.schemas.campaign_channels import coerce_allowed_channels
 from app.services.campaign_outreach_context import campaign_dict_for_outreach
@@ -128,11 +132,10 @@ def _stats_for_campaign(db: Session, campaign_id: int) -> OutreachStats:
     count_map = {status: count for status, count in rows}
     total_prospects = int(sum(count_map.values()) or 0)
 
+    touched = om.distinct_prospects_contacted_campaign(db, campaign_id)
     if om.is_real_mode():
-        touched = om.distinct_prospects_contacted_campaign(db, campaign_id)
         with_inbound = om.distinct_prospects_with_real_gmail_inbound_campaign(db, campaign_id)
     else:
-        touched = om.distinct_prospects_with_outbound_campaign(db, campaign_id)
         with_inbound = om.distinct_prospects_with_inbound_campaign(db, campaign_id)
 
     messages_outbound = om.count_outbound_messages_campaign(db, campaign_id)
@@ -160,14 +163,9 @@ def _conversation_for_prospect(db: Session, prospect_id: int) -> list[OutreachMe
 
 
 def _conversation_payload(messages: list[OutreachMessage]) -> list[dict[str, str]]:
-    return [
-        {
-            "sender_type": m.sender_type,
-            "direction": m.direction,
-            "message": m.message,
-        }
-        for m in messages
-    ]
+    from app.services.conversation_history import conversation_payload
+
+    return conversation_payload(messages)
 
 
 def _campaign_allowed_channels_list(campaign: Campaign) -> list[str]:
@@ -288,6 +286,10 @@ def get_campaign_outreach(
         seller_channel_block,
     )
     from app.services.campaign_sequence_channels import effective_channel_for_day
+    from app.services.outreach_task_kinds import (
+        CAMPAIGN_OPERATIONAL_TASK_KINDS,
+        count_pending_operational_tasks,
+    )
 
     last_messages = db.scalars(
         select(OutreachMessage)
@@ -295,23 +297,11 @@ def get_campaign_outreach(
         .order_by(OutreachMessage.created_at.desc())
         .limit(50)
     ).all()
-    pending_ops = int(
-        db.scalar(
-            select(func.count(OutreachTask.id)).where(
-                OutreachTask.campaign_id == campaign_id,
-                OutreachTask.status == "pending",
-                OutreachTask.task_kind.in_(
-                    [
-                        "scheduled_followup",
-                        "deferred_sequence_resume",
-                        "review_inbound",
-                        "hot_lead",
-                        "awaiting_reply",
-                    ]
-                ),
-            )
-        )
-        or 0
+    pending_ops = count_pending_operational_tasks(
+        db,
+        company_id=campaign.company_id,
+        campaign_id=campaign_id,
+        kinds=CAMPAIGN_OPERATIONAL_TASK_KINDS,
     )
     block = read_campaign_integration_block(campaign)
     # LI-SAFE: borrar banner viejo de “verificando 1º/2º/3º” (ya no hay probes).
@@ -413,6 +403,7 @@ def get_campaign_outreach(
                 progress_note = msg
                 break
 
+    activity_log = log if isinstance(log, list) else None
     return OutreachCampaignRead(
         sequence=_sequence_read_for_campaign(db, campaign_id),
         stats=_stats_for_campaign(db, campaign_id),
@@ -422,6 +413,7 @@ def get_campaign_outreach(
         simulation_disabled=om.is_outreach_simulation_disabled(),
         sequence_block=block,
         progress_note=progress_note,
+        outreach_activity_log=activity_log,
     )
 
 
@@ -837,7 +829,12 @@ def generate_next_ai_reply(
         conversation_history=hp,
         campaign=_campaign_payload(campaign),
         product=_product_payload(campaign),
-        education=instruction_blob,
+        education=campaign_education_blob(
+            db,
+            campaign,
+            inbound_reply_channel=(inbound.channel if inbound else "") or "",
+            inbound_text=inbound_text,
+        ),
         objection_type=prospect.objection_type,
         interest_level=prospect.interest_level or "low",
         allow_soft_meeting_close=allow_meeting,
@@ -866,6 +863,7 @@ def generate_next_ai_reply(
         prospect,
         campaign_calendar_link=campaign.calendar_link or "",
         outbound_text=content,
+        closes_inbound_review=True,
     )
     if timing_soft and not booking_priority and last_sig is not None and inbound is not None:
         plain = conversation_intelligence.normalize_inbound_text_for_classification(inbound.message)
@@ -880,6 +878,7 @@ def generate_next_ai_reply(
             campaign,
             defer_resume_at=resume,
             inbound_snippet=(plain or inbound.message)[:480],
+            move_to_postergados=False,
         )
     elif inbound is not None:
         mseq.clear_postergado_state(
@@ -905,6 +904,40 @@ def generate_next_ai_reply(
     db.commit()
     db.refresh(msg)
     return _serialize_message(msg)
+
+
+@router.post(
+    "/prospects/{prospect_id}/outreach/pipeline-followup",
+    response_model=PipelineFollowupRead,
+)
+def trigger_pipeline_followup_route(
+    prospect_id: int,
+    db: Session = Depends(get_db),
+    prospect: Prospect = Depends(get_prospect),
+    user: User = Depends(get_current_user),
+) -> PipelineFollowupRead:
+    if user.company_id != prospect.company_id:
+        raise HTTPException(status_code=403, detail="No tenés acceso a este prospecto")
+    campaign = db.scalars(
+        select(Campaign)
+        .where(Campaign.id == prospect.campaign_id)
+        .options(selectinload(Campaign.product))
+    ).first()
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="Campaña no encontrada")
+    try:
+        result = trigger_pipeline_followup(
+            db,
+            prospect=prospect,
+            campaign=campaign,
+            actor_user_id=int(user.id),
+        )
+    except CreditError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
+    except PipelineFollowupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return PipelineFollowupRead(**result)
 
 
 @router.post(
@@ -966,6 +999,7 @@ def send_followup_simulated(
         prospect,
         campaign_calendar_link=campaign.calendar_link or "",
         outbound_text=content,
+        closes_inbound_review=True,
     )
     prospect.followup_count = int(getattr(prospect, "followup_count", 0) or 0) + 1
     prospect.last_followup_at = datetime.now(UTC)
@@ -1115,6 +1149,10 @@ def run_scheduled_followups(
     """Ejecuta tareas follow-up vencidas (manual hoy → cron/worker después)."""
     blob = campaign_education_blob(db, campaign)
     deferred_resumed = mseq.process_due_deferred_resume_tasks(db, campaign)
+    from app.services.postergados_campaign import is_postergados_campaign, process_due_reactivation_tasks
+
+    if is_postergados_campaign(campaign):
+        process_due_reactivation_tasks(db, campaign)
     stats = followup_engine.run_due_followups_for_campaign(db, campaign.id, education=blob)
     db.commit()
     return ScheduledFollowupRunResponse(deferred_resumed=deferred_resumed, **stats)
@@ -1529,14 +1567,44 @@ def register_whatsapp_inbound(
 
     from sqlalchemy.exc import IntegrityError, PendingRollbackError
 
+    from app.services.whatsapp_web_watch import whatsapp_reading_allowed
+
+    if (body.whatsapp_message_id or "").startswith("wa-web:") and not whatsapp_reading_allowed(
+        prospect, campaign
+    ):
+        return WhatsAppInboundRegisterRead(
+            ok=True,
+            inserted=False,
+            duplicate=False,
+            sequence_paused=bool(getattr(prospect, "sequence_paused", False)),
+            reply_draft_ready=False,
+            reply_draft=None,
+            detail="Secuencia pausada o terminada: Nexus no lee este chat.",
+        )
+
+    message_text = body.message.strip()
+    prepare_draft = bool(body.prepare_reply_draft)
+    if body.audio_base64:
+        from app.services.audio_transcription import (
+            decode_audio_base64,
+            transcribe_audio,
+            transcribed_message,
+        )
+
+        audio = decode_audio_base64(body.audio_base64)
+        transcript = transcribe_audio(audio, body.audio_mime) if audio else None
+        message_text = transcribed_message(transcript)
+        if not transcript:
+            prepare_draft = False
+
     try:
         result = register_whatsapp_inbound_message(
             db,
             prospect=prospect,
             campaign=campaign,
-            message=body.message.strip(),
+            message=message_text,
             whatsapp_message_id=body.whatsapp_message_id,
-            prepare_reply_draft=bool(body.prepare_reply_draft),
+            prepare_reply_draft=prepare_draft,
         )
         db.commit()
         db.refresh(prospect)
@@ -1572,6 +1640,7 @@ def register_whatsapp_inbound(
         )
 
     inserted = bool(result.get("inserted"))
+    upgraded = bool(result.get("upgraded"))
     calendar_reconnect = bool(result.get("calendar_reconnect_required"))
     operator_message = (result.get("operator_message") or "").strip() or None
     if calendar_reconnect:
@@ -1579,8 +1648,10 @@ def register_whatsapp_inbound(
             "Google Calendar necesita reconexión. "
             "Andá a Configuración → Integraciones antes de confirmar la reunión."
         )
-    elif inserted and result.get("reply_draft_ready"):
+    elif (inserted or upgraded) and result.get("reply_draft_ready"):
         detail = "Respuesta WhatsApp detectada. Réplica lista en la cola para enviar."
+    elif upgraded:
+        detail = "Nota de voz transcripta; réplica en proceso."
     elif inserted:
         detail = "Respuesta WhatsApp detectada."
     else:
@@ -1588,7 +1659,8 @@ def register_whatsapp_inbound(
     return WhatsAppInboundRegisterRead(
         ok=True,
         inserted=inserted,
-        duplicate=not inserted,
+        duplicate=not inserted and not upgraded,
+        upgraded=upgraded,
         sequence_paused=bool(result.get("sequence_paused")),
         reply_draft_ready=bool(result.get("reply_draft_ready")),
         reply_draft=result.get("reply_draft"),
@@ -1621,6 +1693,11 @@ def begin_whatsapp_assisted_session(
     prospect: Prospect = Depends(get_prospect),
 ) -> WhatsAppAssistedAssistRead:
     """Abre sesión asistida WhatsApp Web. NO marca enviado."""
+    if not whatsapp_assisted_service.whatsapp_manual_queue_enabled():
+        raise HTTPException(
+            status_code=410,
+            detail="WhatsApp es automático (Meow). Cola manual desactivada.",
+        )
     try:
         campaign = whatsapp_assisted_service._load_campaign(db, prospect)
         draft, session_id, phone = whatsapp_assisted_service.begin_assist_session(
@@ -1653,6 +1730,11 @@ def abandon_whatsapp_assisted_session(
     db: Session = Depends(get_db),
     prospect: Prospect = Depends(get_prospect),
 ) -> WhatsAppAssistedAbandonRead:
+    if not whatsapp_assisted_service.whatsapp_manual_queue_enabled():
+        raise HTTPException(
+            status_code=410,
+            detail="WhatsApp es automático (Meow). Cola manual desactivada.",
+        )
     if not (prospect.whatsapp_assisted_draft or "").strip():
         return WhatsAppAssistedAbandonRead(ok=True, detail="Sin borrador pendiente.")
     try:
@@ -1677,6 +1759,11 @@ def mark_whatsapp_assisted_sent(
     db: Session = Depends(get_db),
     prospect: Prospect = Depends(get_prospect),
 ) -> WhatsAppAssistedMarkSentRead:
+    if not whatsapp_assisted_service.whatsapp_manual_queue_enabled():
+        raise HTTPException(
+            status_code=410,
+            detail="WhatsApp es automático (Meow). Cola manual desactivada.",
+        )
     draft = (prospect.whatsapp_assisted_draft or "").strip()
     if not draft:
         status = whatsapp_assisted_service.read_assist_status(prospect)
@@ -1718,6 +1805,46 @@ def whatsapp_assisted_queue(
     user: User = Depends(get_current_user),
 ) -> WhatsAppAssistQueueRead:
     return whatsapp_assisted_service.build_campaign_queue(db, campaign_id, viewer=user)
+
+
+@router.get(
+    "/campaigns/{campaign_id}/calls/queue",
+    response_model=CallAssistQueueRead,
+)
+def call_assisted_queue(
+    campaign_id: int,
+    db: Session = Depends(get_db),
+    campaign: Campaign = Depends(get_campaign),
+    user: User = Depends(get_current_user),
+) -> CallAssistQueueRead:
+    from app.services import call_assisted_service
+
+    del campaign
+    return call_assisted_service.build_campaign_queue(db, campaign_id, viewer=user)
+
+
+@router.post(
+    "/prospects/{prospect_id}/calls/mark-done",
+    response_model=CallAssistMarkDoneRead,
+)
+def call_assisted_mark_done(
+    prospect_id: int,
+    db: Session = Depends(get_db),
+    prospect: Prospect = Depends(get_prospect),
+) -> CallAssistMarkDoneRead:
+    from app.services import call_assisted_service
+
+    try:
+        detail = call_assisted_service.confirm_call_done(db, prospect)
+        db.commit()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    db.refresh(prospect)
+    return CallAssistMarkDoneRead(
+        ok=True,
+        detail=detail,
+        assist_status=call_assisted_service.read_assist_status(prospect),
+    )
 
 
 @router.get(

@@ -53,9 +53,9 @@ def test_upgrade_adds_delta():
 
     result = billing.change_plan_self_serve(db, c.id, "scaler")
     assert result["action"] == "upgraded"
-    assert result["credits_added"] == 800  # 1400 - 600
+    assert result["credits_added"] == 1_400  # 2000 - 600
     assert c.plan == "scaler"
-    assert int(c.wallet.total_balance) == 1_400
+    assert int(c.wallet.total_balance) == 2_000
 
 
 def test_downgrade_is_pending():

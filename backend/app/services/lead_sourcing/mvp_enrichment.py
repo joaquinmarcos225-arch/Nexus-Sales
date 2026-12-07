@@ -40,7 +40,12 @@ from app.services.lead_sourcing.providers.base import ProviderAPIError
 from app.services.lead_sourcing.providers.prospeo_enrichment import _website_domain
 from app.services.lead_sourcing.linkedin_identity import is_personal_linkedin_url, normalize_linkedin_url
 from app.services.lead_sourcing.prospeo_lead_fit import score_prospeo_contact_fit
-from app.services.lead_sourcing.prospeo_phone import merge_contact_channels
+from app.services.lead_sourcing.prospeo_phone import (
+    merge_contact_channels,
+    person_email_verified,
+    person_indicates_mobile_available,
+    person_mobile_verified,
+)
 from app.services.lead_sourcing.prospecting_lead import (
     is_prospecting_outreach_ready,
     prospecting_missing_fields,
@@ -62,6 +67,107 @@ from app.services.lead_sourcing.timeouts_config import (
     PROSPEO_ENRICH_PER_COMPANY_SEC,
     PROSPEO_SEARCH_THROTTLE_SEC,
 )
+
+
+# Meta por campaña: dominios+cargo que ya dieron NO_RESULTS (no 429 / sin créditos).
+EMPTY_SEARCH_META_KEY = "prospeo_empty_domain_roles"
+
+
+def _empty_search_role_key(role: str | None) -> str:
+    return " ".join((role or "").strip().lower().split())
+
+
+def empty_search_skip_key(domain: str | None, role: str | None) -> str:
+    return f"{(domain or '').strip().lower()}|{_empty_search_role_key(role)}"
+
+
+def company_icp_reject_is_incomplete_geo(reason: str | None) -> bool:
+    """True si el rechazo de empresa es país ausente, no contradicción conocida."""
+    return "ubicación desconocida" in (reason or "").lower()
+
+
+def is_definitive_empty_prospeo_search(
+    *,
+    search_outcome: str | None,
+    error_code: str | None = None,
+    search_blocked: bool = False,
+) -> bool:
+    """True solo si Prospeo ejecutó y no había personas. Fallos temporales no cuentan."""
+    from app.services.lead_sourcing.prospeo_api_health import (
+        BLOCKED_SEARCH_OUTCOMES,
+        REAL_BLOCK_ERROR_CODES,
+        SEARCH_OUTCOME_NO_RESULTS,
+    )
+
+    if search_blocked:
+        return False
+    code = (error_code or "").strip().upper().replace(" ", "_")
+    if code in REAL_BLOCK_ERROR_CODES:
+        return False
+    outcome = (search_outcome or "").strip().lower()
+    if outcome in BLOCKED_SEARCH_OUTCOMES:
+        return False
+    return outcome == SEARCH_OUTCOME_NO_RESULTS
+
+
+def should_skip_empty_domain_search(
+    prior: dict[str, Any] | None,
+    *,
+    domain: str | None,
+    role: str | None,
+) -> bool:
+    if not isinstance(prior, dict) or not (domain or "").strip():
+        return False
+    rec = prior.get(empty_search_skip_key(domain, role))
+    if not isinstance(rec, dict):
+        return False
+    return is_definitive_empty_prospeo_search(
+        search_outcome=rec.get("outcome") or rec.get("search_outcome"),
+        error_code=rec.get("error_code"),
+        search_blocked=bool(rec.get("search_blocked")),
+    )
+
+
+def record_empty_domain_search(
+    prior: dict[str, Any] | None,
+    *,
+    domain: str | None,
+    role: str | None,
+    search_outcome: str | None,
+    error_code: str | None = None,
+    search_blocked: bool = False,
+) -> dict[str, Any]:
+    from app.services.lead_sourcing.prospeo_api_health import SEARCH_OUTCOME_NO_RESULTS
+
+    out = dict(prior) if isinstance(prior, dict) else {}
+    key = empty_search_skip_key(domain, role)
+    if not (domain or "").strip():
+        return out
+    if not is_definitive_empty_prospeo_search(
+        search_outcome=search_outcome,
+        error_code=error_code,
+        search_blocked=search_blocked,
+    ):
+        return out
+    out[key] = {
+        "outcome": SEARCH_OUTCOME_NO_RESULTS,
+        "domain": (domain or "").strip().lower(),
+        "role": _empty_search_role_key(role),
+    }
+    if len(out) > 200:
+        out = dict(list(out.items())[-200:])
+    return out
+
+
+def clear_empty_domain_search(
+    prior: dict[str, Any] | None,
+    *,
+    domain: str | None,
+    role: str | None,
+) -> dict[str, Any]:
+    out = dict(prior) if isinstance(prior, dict) else {}
+    out.pop(empty_search_skip_key(domain, role), None)
+    return out
 
 
 def _batch_size() -> int:
@@ -220,20 +326,17 @@ def _person_country_from_hit(
     elif isinstance(loc, str) and loc.strip():
         loc_country = infer_country_from_text(loc) or loc.strip()
 
-    raw = (
-        person.get("country")
-        or loc_country
-        or org.get("country")
-        or org.get("company_country")
-        or org.get("hq_country")
-        or org.get("location_country")
-    )
+    raw = person.get("country") or loc_country
     if raw:
-        return str(raw).strip()[:128]
-    return company.country
+        text = str(raw).strip()
+        if text:
+            return text[:128]
+    return None
 
 
 def _apply_company_enrichment(company: CompanyCandidateRead, firmo: dict[str, Any]) -> CompanyCandidateRead:
+    from app.services.lead_sourcing.firmographics import should_write_industry, should_write_size
+
     if not firmo:
         domain = _website_domain(company.website_url)
         return company.model_copy(
@@ -247,7 +350,18 @@ def _apply_company_enrichment(company: CompanyCandidateRead, firmo: dict[str, An
     domain = firmo_dom if firmo_dom and not is_directory_host(firmo_dom) else None
     if not domain and web_dom and not is_directory_host(web_dom):
         domain = web_dom
-    industry = firmo.get("industry") or firmo.get("company_industry") or company.industry
+    in_ind = firmo.get("industry") or firmo.get("company_industry")
+    in_ind_s = str(in_ind).strip()[:255] if in_ind else None
+    industry = company.industry
+    industry_origin = getattr(company, "industry_origin", None)
+    if should_write_industry(
+        incoming=in_ind_s,
+        incoming_origin="prospeo",
+        stored=company.industry,
+        stored_origin=industry_origin,
+    ):
+        industry = in_ind_s
+        industry_origin = "prospeo"
     country = (
         firmo.get("country")
         or firmo.get("company_country")
@@ -258,17 +372,31 @@ def _apply_company_enrichment(company: CompanyCandidateRead, firmo: dict[str, An
     size_raw = firmo.get("employee_count") or firmo.get("headcount") or firmo.get("company_size")
     emp_count: int | None = company.employee_count
     company_size = company.company_size
+    size_origin = getattr(company, "size_origin", None)
+    in_size: str | None = None
+    in_emp: int | None = None
     if isinstance(size_raw, int):
-        emp_count = size_raw
-        company_size = str(size_raw)
+        in_emp = size_raw
+        in_size = str(size_raw)
     elif isinstance(size_raw, str) and size_raw.strip():
-        company_size = size_raw.strip()[:64]
+        in_size = size_raw.strip()[:64]
         nums = re.findall(r"\d+", size_raw.replace(",", ""))
         if nums:
             try:
-                emp_count = int(nums[0])
+                in_emp = int(nums[0])
             except ValueError:
-                pass
+                in_emp = None
+    if should_write_size(
+        incoming_size=in_size,
+        incoming_count=in_emp,
+        incoming_origin="prospeo",
+        stored_size=company.company_size,
+        stored_count=company.employee_count,
+        stored_origin=size_origin,
+    ):
+        company_size = in_size or company_size
+        emp_count = in_emp if in_emp is not None else emp_count
+        size_origin = "prospeo"
     corp_email = None
     email_obj = firmo.get("email") or {}
     if isinstance(email_obj, dict):
@@ -277,14 +405,81 @@ def _apply_company_enrichment(company: CompanyCandidateRead, firmo: dict[str, An
         update={
             "company_domain": domain,
             "industry": str(industry)[:255] if industry else company.industry,
+            "industry_origin": industry_origin,
             "country": str(country)[:128] if country else company.country,
             "company_size": company_size,
             "employee_count": emp_count,
+            "size_origin": size_origin,
             "corporate_email": str(corp_email).strip() if corp_email else company.corporate_email,
             "enrichment_source": "prospeo",
             "enrichment_confidence": 80,
         },
     )
+
+
+def _org_firmographics(org: dict[str, Any]) -> tuple[str | None, str | None, int | None]:
+    raw_ind = org.get("industry") or org.get("company_industry")
+    industry = str(raw_ind).strip()[:255] if raw_ind else None
+    size_raw = (
+        org.get("company_size")
+        or org.get("employee_range")
+        or org.get("size")
+        or org.get("headcount")
+    )
+    size_text = str(size_raw).strip()[:64] if size_raw else None
+    emp_raw = org.get("employee_count") or org.get("employees_count") or org.get("employees")
+    emp: int | None = None
+    if isinstance(emp_raw, int):
+        emp = emp_raw
+    elif emp_raw is not None:
+        nums = re.findall(r"\d+", str(emp_raw).replace(",", ""))
+        if nums:
+            try:
+                emp = int(nums[0])
+            except ValueError:
+                emp = None
+    if emp is None and size_text:
+        nums = re.findall(r"\d+", size_text.replace(",", ""))
+        if nums:
+            try:
+                emp = int(nums[0])
+            except ValueError:
+                emp = None
+    return industry, size_text, emp
+
+
+def _merge_company_person_firmographics(
+    company: CompanyCandidateRead,
+    org: dict[str, Any],
+) -> tuple[str | None, str | None, str | None, int | None, str | None]:
+    from app.services.lead_sourcing.firmographics import should_write_industry, should_write_size
+
+    org_ind, org_size, org_emp = _org_firmographics(org)
+    industry = company.industry
+    industry_origin = getattr(company, "industry_origin", None)
+    if should_write_industry(
+        incoming=org_ind,
+        incoming_origin="prospeo",
+        stored=company.industry,
+        stored_origin=industry_origin,
+    ):
+        industry = org_ind
+        industry_origin = "prospeo"
+    company_size = company.company_size
+    employee_count = company.employee_count
+    size_origin = getattr(company, "size_origin", None)
+    if should_write_size(
+        incoming_size=org_size,
+        incoming_count=org_emp,
+        incoming_origin="prospeo",
+        stored_size=company.company_size,
+        stored_count=company.employee_count,
+        stored_origin=size_origin,
+    ):
+        company_size = org_size or company_size
+        employee_count = org_emp if org_emp is not None else employee_count
+        size_origin = "prospeo"
+    return industry, industry_origin, company_size, employee_count, size_origin
 
 
 def _lead_from_prospeo_person(
@@ -324,7 +519,36 @@ def _lead_from_prospeo_person(
 
     if is_noisy_prospect(role=str(role) if role else None, linkedin_url=linkedin):
         return None
-    person_country = _person_country_from_hit(person, company)
+    from app.services.lead_sourcing.location_check import assess_person_geo_from_hit
+
+    org = person.get("company") or person.get("organization") or person.get("current_company") or {}
+    if not isinstance(org, dict):
+        org = {}
+    geo = assess_person_geo_from_hit(
+        person,
+        campaign_region=icp_target_country,
+        org=org,
+        phone=phone or whatsapp_number,
+    )
+    if geo.status == "contradictory":
+        return None
+    person_country = geo.resolved_country
+    industry, industry_origin, company_size, employee_count, size_origin = (
+        _merge_company_person_firmographics(company, org)
+    )
+    from app.services.lead_sourcing.firmographics import assess_company_firmographics
+
+    firm = assess_company_firmographics(
+        campaign_industry=icp_target_industry,
+        campaign_company_size=icp_target_company_size,
+        industry=industry,
+        industry_origin=industry_origin,
+        company_size=company_size,
+        employee_count=employee_count,
+        size_origin=size_origin,
+    )
+    if firm.contradicts_icp:
+        return None
     domain = company.company_domain or _website_domain(company.website_url)
     conf = confidence_from_person(person)
     compat, breakdown = score_prospeo_contact_fit(
@@ -337,20 +561,56 @@ def _lead_from_prospeo_person(
         icp_target_industry=icp_target_industry,
         icp_target_country=icp_target_country,
         icp_target_company_size=icp_target_company_size,
-        prospect_industry=company.industry,
+        prospect_industry=industry,
         prospect_country=person_country,
-        company_size=company.company_size,
+        company_size=company_size,
+        employee_count=employee_count,
+        industry_origin=industry_origin,
+        size_origin=size_origin,
         linkedin_url=linkedin,
     )
     key = company.canonical_key or company.external_id or company.name
+    from app.services.lead_sourcing.location_check import person_city
+    from app.services.lead_sourcing.role_alignment import normalized_role_for_persist
+    from app.services.outreach_display_names import (
+        is_placeholder_company_name,
+        resolve_prospect_company_name,
+    )
+
+    raw_company = (company.name or "").strip()
+    company_name = resolve_prospect_company_name(
+        company_name=raw_company,
+        email=email,
+        website=company.website_url,
+        domain=domain,
+    )
+    if not company_name:
+        company_name = "" if is_placeholder_company_name(raw_company) else raw_company
+    city = person_city(person)
+    raw_pid = str(person.get("person_id") or person.get("id") or "").strip() or None
+    try:
+        employee_count = int(employee_count) if employee_count is not None else None
+    except (TypeError, ValueError):
+        employee_count = None
+    role_text = str(role)[:255] if role else None
+    from app.services.intent_signals import raw_from_company
+
+    company_signals = raw_from_company(org if org else None)
     lead = LeadCandidateRead(
         external_id=f"prospeo-{campaign_id}-{key[:20]}-{idx}",
         provider="prospeo",
         name=name[:255],
-        company_name=(company.name or "").strip()[:255] or "",
-        role=str(role)[:255] if role else None,
-        industry=company.industry,
+        company_name=company_name[:255],
+        role=role_text,
+        role_normalized=normalized_role_for_persist(
+            role_text, icp_target_role=icp_target_role
+        ),
+        industry=industry,
         country=person_country,
+        city=str(city)[:128] if city else None,
+        company_country=geo.company_country or company.country,
+        geo_status=geo.status,
+        geo_reason=geo.reason,
         email=email,
         phone=mobile,
         landline_phone=landline,
@@ -363,15 +623,22 @@ def _lead_from_prospeo_person(
         linked_company_key=key,
         compatibility_score=compat,
         fit_tier="good" if compat >= fit_threshold else "low_fit",
-        score_breakdown=f"Prospeo · confianza {conf}% · {breakdown}",
+        score_breakdown=f"Nexus · confianza {conf}% · {breakdown}",
         has_email=bool(email),
-        has_phone=bool(phone),
+        has_phone=bool(phone) or person_indicates_mobile_available(person),
         has_linkedin=is_personal_linkedin_url(linkedin),
+        email_verified=bool(email) and person_email_verified(person),
+        mobile_verified=person_mobile_verified(person),
         enriched_by_prospeo=True,
         enrichment_source="prospeo",
         enrichment_confidence=conf,
         contact_kind="person",
-        company_size=company.company_size,
+        company_size=company_size,
+        employee_count=employee_count,
+        industry_origin=industry_origin,
+        size_origin=size_origin,
+        source_person_id=raw_pid,
+        company_signals=company_signals,
     )
     if not is_pipeline_contact(lead):
         return None
@@ -483,7 +750,12 @@ def refresh_prospeo_people_scores(
             icp_target_company_size=icp_target_company_size,
             prospect_industry=p.industry or company.industry,
             prospect_country=p.country or company.country,
-            company_size=company.company_size,
+            company_size=p.company_size or company.company_size,
+            employee_count=p.employee_count
+            if p.employee_count is not None
+            else company.employee_count,
+            industry_origin=p.industry_origin or getattr(company, "industry_origin", None),
+            size_origin=p.size_origin or getattr(company, "size_origin", None),
             linkedin_url=p.linkedin_url,
         )
         refreshed.append(
@@ -565,6 +837,13 @@ def build_prospecting_lead_rows(
                 phone=(p.phone or "").strip() or None,
                 whatsapp_number=(p.whatsapp_number or p.whatsapp or "").strip() or None,
                 phone_source=p.phone_source,
+                has_phone=bool(
+                    getattr(p, "has_phone", False)
+                    or (p.phone or "").strip()
+                    or (p.whatsapp_number or p.whatsapp or "").strip()
+                    or str(p.phone_source or "").lower().endswith("available")
+                    or str(p.phone_source or "").lower() == "prospeo_pending"
+                ),
                 outreach_ready=is_prospecting_outreach_ready(p, fit_threshold=fit_threshold),
                 linkedin_valid=is_personal_linkedin_url(li),
                 missing_fields=missing,
@@ -684,6 +963,7 @@ def run_mvp_company_enrichment(
     skip_company_firmographics: bool = True,
     cached_prospeo_health: dict[str, Any] | None = None,
     db: Session | None = None,
+    prior_empty_searches: dict[str, Any] | None = None,
 ) -> tuple[list[CompanyCandidateRead], list[LeadCandidateRead], dict[str, Any]]:
     prospeo = get_contact_enrichment_provider()
     people_clean = _strip_placeholders(people)
@@ -839,6 +1119,9 @@ def run_mvp_company_enrichment(
         "contact_validation_debug": [],
         "prospeo_search_debug": [],
         "prospeo_health": _health_for_stats,
+        EMPTY_SEARCH_META_KEY: (
+            dict(prior_empty_searches) if isinstance(prior_empty_searches, dict) else {}
+        ),
         "domain_resolution": domain_stats,
         "enrich_progress": _build_enrich_progress(
             cursor=offset, total=total_eligible, last_batch=0
@@ -954,6 +1237,36 @@ def run_mvp_company_enrichment(
                 )
                 continue
 
+            empty_map = stats.get(EMPTY_SEARCH_META_KEY)
+            if should_skip_empty_domain_search(
+                empty_map if isinstance(empty_map, dict) else None,
+                domain=domain,
+                role=getattr(campaign, "target_role", None),
+            ):
+                stats.setdefault("companies_skipped_empty_search", 0)
+                stats["companies_skipped_empty_search"] += 1
+                stats["companies_without_contacts"] += 1
+                prospeo_debug.append(
+                    {
+                        "company_name": company.name,
+                        "domain": domain,
+                        "domain_sent": domain,
+                        "request_executed": False,
+                        "prospeo_results": 0,
+                        "valid_results": 0,
+                        "search_outcome": SEARCH_OUTCOME_NO_RESULTS,
+                        "status_message": (
+                            "Prospeo omitido — mismo dominio y cargo ya dio 0 en esta campaña"
+                        ),
+                        "discard_reason": "empty_search_skip",
+                    }
+                )
+                if log_fn:
+                    log_fn(
+                        f"{company.name}: skip Prospeo (NO_RESULTS previo, mismo cargo)"
+                    )
+                continue
+
             stats["companies_searched"] += 1
             updated = company
             skip_firmo = bool(global_search_block) or skip_company_firmographics
@@ -969,6 +1282,25 @@ def run_mvp_company_enrichment(
                     )
                     enriched_companies[company.external_id] = updated
                     stats["companies_enriched"] += 1
+                    if db is not None and updated.employee_count:
+                        try:
+                            from app.services.nexus_contact_cache import remember_company_domain
+
+                            remember_company_domain(
+                                db,
+                                name=updated.name or company.name,
+                                domain=domain,
+                                website_url=getattr(updated, "website_url", None)
+                                or company.website_url,
+                                industry=updated.industry,
+                                employee_count=updated.employee_count,
+                                company_size=updated.company_size,
+                                industry_origin=getattr(updated, "industry_origin", None) or "prospeo",
+                                size_origin=getattr(updated, "size_origin", None) or "prospeo",
+                                source_provider="prospeo_firmo",
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                 except ProviderAPIError as e:
                     err_msg = str(e)[:200]
                     stats["errors"].append(f"{company.name}: company {err_msg}"[:200])
@@ -994,6 +1326,13 @@ def run_mvp_company_enrichment(
                 assess_icp_identity,
             )
 
+            from app.services.lead_sourcing.firmographics import annotate_company_firmographics
+
+            updated = annotate_company_firmographics(
+                updated,
+                campaign_industry=campaign.target_industry,
+                campaign_company_size=campaign.target_company_size,
+            )
             company_tier, _ident, company_icp_reject = assess_icp_identity(
                 campaign_industry=campaign.target_industry,
                 campaign_country=campaign.target_country,
@@ -1002,24 +1341,31 @@ def run_mvp_company_enrichment(
                 prospect_country=updated.country,
                 company_size=updated.company_size,
                 employee_count=updated.employee_count,
+                industry_origin=getattr(updated, "industry_origin", None),
+                size_origin=getattr(updated, "size_origin", None),
             )
             if company_tier == ICP_TIER_REJECT:
-                stats["people_discarded"] = int(stats.get("people_discarded") or 0) + 1
-                stats.setdefault("companies_rejected_icp", 0)
-                stats["companies_rejected_icp"] = int(stats["companies_rejected_icp"]) + 1
+                if not company_icp_reject_is_incomplete_geo(company_icp_reject):
+                    stats["people_discarded"] = int(stats.get("people_discarded") or 0) + 1
+                    stats.setdefault("companies_rejected_icp", 0)
+                    stats["companies_rejected_icp"] = int(stats["companies_rejected_icp"]) + 1
+                    if log_fn:
+                        log_fn(f"{company.name}: descartada — {company_icp_reject}")
+                    prospeo_debug.append(
+                        {
+                            "company_name": company.name,
+                            "domain": domain,
+                            "request_executed": False,
+                            "discard_reason": company_icp_reject,
+                            "status_message": f"ICP estricto: {company_icp_reject}",
+                        }
+                    )
+                    stats["companies_without_contacts"] += 1
+                    continue
                 if log_fn:
-                    log_fn(f"{company.name}: descartada — {company_icp_reject}")
-                prospeo_debug.append(
-                    {
-                        "company_name": company.name,
-                        "domain": domain,
-                        "request_executed": False,
-                        "discard_reason": company_icp_reject,
-                        "status_message": f"ICP estricto: {company_icp_reject}",
-                    }
-                )
-                stats["companies_without_contacts"] += 1
-                continue
+                    log_fn(
+                        f"{company.name}: país de empresa incompleto — se evalúa caché de contactos"
+                    )
 
             found_for_company = 0
             company_diag: dict[str, Any] = {
@@ -1081,6 +1427,17 @@ def run_mvp_company_enrichment(
                     ) + found_for_company
                     _upsert_prospeo_debug(prospeo_debug, company_diag)
                     if found_for_company >= 1:
+                        try:
+                            from app.services.lead_sourcing.cogs_runtime_metrics import (
+                                record_central_repo,
+                            )
+
+                            record_central_repo(
+                                reused=found_for_company,
+                                provider_calls_avoided=1,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                         if log_fn:
                             log_fn(
                                 f"{company.name}: {found_for_company} contacto(s) "
@@ -1377,6 +1734,23 @@ def run_mvp_company_enrichment(
                         )
                         _upsert_prospeo_debug(prospeo_debug, company_diag)
 
+                        prior_empty = stats.get(EMPTY_SEARCH_META_KEY)
+                        if found_for_company > 0:
+                            stats[EMPTY_SEARCH_META_KEY] = clear_empty_domain_search(
+                                prior_empty if isinstance(prior_empty, dict) else None,
+                                domain=domain,
+                                role=getattr(campaign, "target_role", None),
+                            )
+                        else:
+                            stats[EMPTY_SEARCH_META_KEY] = record_empty_domain_search(
+                                prior_empty if isinstance(prior_empty, dict) else None,
+                                domain=domain,
+                                role=getattr(campaign, "target_role", None),
+                                search_outcome=company_diag.get("search_outcome"),
+                                error_code=company_diag.get("error_code"),
+                                search_blocked=bool(company_diag.get("search_blocked")),
+                            )
+
                         if (
                             found_for_company == 0
                             and not (campaign.target_role or "").strip()
@@ -1464,7 +1838,8 @@ def run_mvp_company_enrichment(
             score = p.compatibility_score or 0
             if score >= fit_threshold and not (p.email or "").strip() and (p.linkedin_url or p.name):
                 try:
-                    p = prospeo.enrich_contact(p)
+                    # L1: sourcing nunca paga móvil; se revela al toque WA.
+                    p = prospeo.enrich_contact(p, allow_mobile=False)
                     stats["people_enriched"] += 1
                 except ProviderAPIError as e:
                     if log_fn:

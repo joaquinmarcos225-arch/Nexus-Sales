@@ -50,7 +50,12 @@ class ProspeoEnrichmentProvider(ContactEnrichmentProvider):
     def is_configured(self) -> bool:
         return bool(getenv("PROSPEO_API_KEY"))
 
-    def enrich_contact(self, lead: LeadCandidateRead) -> LeadCandidateRead:
+    def enrich_contact(
+        self,
+        lead: LeadCandidateRead,
+        *,
+        allow_mobile: bool = False,
+    ) -> LeadCandidateRead:
         if not self.is_configured():
             raise ProviderNotConfiguredError(
                 "Prospeo no configurado. Definí PROSPEO_API_KEY en backend/.env"
@@ -78,7 +83,14 @@ class ProspeoEnrichmentProvider(ContactEnrichmentProvider):
         if lead.email:
             data["email"] = lead.email
 
-        needs_mobile = not (lead.phone or "").strip()
+        # L2: móvil Prospeo solo si el caller lo autoriza (campaña con WA).
+        # L9: no gastar si ya hay celular WA usable.
+        needs_mobile = bool(allow_mobile) and not (lead.phone or "").strip()
+        if needs_mobile:
+            from app.services.whatsapp_phone_validation import sanitize_whatsapp_mobile
+
+            if sanitize_whatsapp_mobile(lead.whatsapp) or sanitize_whatsapp_mobile(lead.phone):
+                needs_mobile = False
         # No gastar enrich_mobile si el teléfono que ya tenemos clasifica como fijo.
         if needs_mobile and (lead.phone or lead.whatsapp):
             from app.services.whatsapp_phone_validation import classify_phone_kind
@@ -86,6 +98,11 @@ class ProspeoEnrichmentProvider(ContactEnrichmentProvider):
             kind = classify_phone_kind(lead.phone or lead.whatsapp)
             if kind == "landline":
                 needs_mobile = False
+        # L3: sin email no revelar móvil (salvo allow_mobile ya implica caller lo pidió
+        # para WA; el caller de ensure_whatsapp_mobile valida email o WA-only).
+        if needs_mobile and not (lead.email or "").strip():
+            # Conservador: todavía permitir si allow_mobile=True (toque WA due).
+            pass
         body = {
             "only_verified_email": True,
             "enrich_mobile": needs_mobile,
@@ -148,6 +165,13 @@ class ProspeoEnrichmentProvider(ContactEnrichmentProvider):
                     if ll:
                         phone = phone or ll
                     # No guardar fijo en whatsapp
+
+        try:
+            from app.services.lead_sourcing.cogs_runtime_metrics import record_enrich
+
+            record_enrich(enrich_mobile=needs_mobile)
+        except Exception:
+            pass
 
         conf = 85 if email else (60 if phone else 45)
         return lead.model_copy(

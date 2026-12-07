@@ -168,6 +168,9 @@ def _generate_touch_body(
     prospect = _prospect_dict(profile)
     camp = _campaign_dict(campaign)
     product = _product_dict(campaign)
+    from app.services.user_outreach_style import style_record_for_user
+
+    seller_style = style_record_for_user(db, getattr(campaign, "seller_id", None))
     return generate_sdr_playbook_touch(
         channel=step.channel,
         prospect=prospect,
@@ -178,6 +181,7 @@ def _generate_touch_body(
         step_objective=step.objective,
         prior_touches=prior_touches,
         tone=campaign.tone or "",
+        seller_style=seller_style,
     )
 
 

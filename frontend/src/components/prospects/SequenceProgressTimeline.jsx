@@ -1,3 +1,9 @@
+import {
+  isOmittedSequenceStep,
+  sequenceOmitBadgeLabel,
+  sequenceOmitSummaryText,
+} from './sequenceOmitStepUi.js'
+
 const CHANNEL_LABELS = {
   email: 'Email',
   linkedin: 'LinkedIn',
@@ -43,8 +49,8 @@ function stepSubtitle(step) {
   if (step.status === 'current') {
     return `Día ${step.day} próximo toque`
   }
-  if (step.status === 'skipped') {
-    return `Día ${step.day} omitido`
+  if (step.status === 'skipped' || isOmittedSequenceStep(step)) {
+    return `Día ${step.day} omitido · sin contacto`
   }
   return `Día ${step.day} pendiente`
 }
@@ -58,6 +64,7 @@ export function SequenceProgressTimeline({ steps = [] }) {
     <div className="space-y-0">
       {steps.map((step, index) => {
         const channel = CHANNEL_LABELS[step.channel] || step.channel
+        const omitSummary = sequenceOmitSummaryText(step)
         return (
           <div key={step.day}>
             <div
@@ -67,8 +74,11 @@ export function SequenceProgressTimeline({ steps = [] }) {
               <div className="min-w-0 flex-1">
                 <p className="font-medium">{stepSubtitle(step)}</p>
                 <p className="text-xs opacity-80">
-                  {channel} · {step.status_label || step.touch_status}
+                  {channel} · {sequenceOmitBadgeLabel(step)}
                 </p>
+                {omitSummary ? (
+                  <p className="mt-1 text-xs opacity-90 line-clamp-2">{omitSummary}</p>
+                ) : null}
               </div>
             </div>
             {index < steps.length - 1 ? (

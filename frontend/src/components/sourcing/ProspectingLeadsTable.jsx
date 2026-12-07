@@ -1,4 +1,19 @@
-import { hasRealLinkedInUrl, linkedInOpenUrl } from '../../utils/linkedinAssist.js'
+import { hasRealLinkedInUrl } from '../../utils/linkedinAssist.js'
+
+function YesNo({ ok, title }) {
+  return (
+    <span
+      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ${
+        ok
+          ? 'bg-emerald-50 text-emerald-900 ring-emerald-100'
+          : 'bg-zinc-50 text-zinc-500 ring-zinc-100'
+      }`}
+      title={title}
+    >
+      {ok ? 'Sí' : 'No'}
+    </span>
+  )
+}
 
 function OutreachReadyBadge({ ready, missingFields }) {
   if (ready) {
@@ -19,24 +34,29 @@ function OutreachReadyBadge({ ready, missingFields }) {
   )
 }
 
-function LinkedInCell({ url, valid }) {
-  const openUrl = linkedInOpenUrl(url)
-  if (!openUrl) {
-    return <span className="text-zinc-400">—</span>
+function rowHasEmail(row) {
+  return Boolean(String(row?.email || '').trim().includes('@'))
+}
+
+function rowHasLinkedIn(row) {
+  return Boolean(row?.linkedin_valid) || hasRealLinkedInUrl(row?.linkedin_url)
+}
+
+/** Celular/WhatsApp: número revelado O señal Prospeo de que hay móvil sin revelar. */
+function rowHasMobileSignal(row) {
+  if (String(row?.phone || '').trim()) return true
+  if (String(row?.whatsapp_number || row?.whatsapp || '').trim()) return true
+  if (row?.has_phone === true || row?.has_mobile === true) return true
+  const src = String(row?.phone_source || '')
+    .trim()
+    .toLowerCase()
+  if (src === 'prospeo_available' || src === 'prospeo_pending' || src.endsWith('_available')) {
+    return true
   }
-  return (
-    <a
-      href={openUrl}
-      target="_blank"
-      rel="noreferrer"
-      className={`block max-w-[16rem] break-all text-[11px] font-medium hover:underline ${
-        valid || hasRealLinkedInUrl(url) ? 'text-zinc-800' : 'text-zinc-800'
-      }`}
-      title={openUrl}
-    >
-      {openUrl}
-    </a>
-  )
+  const ver = String(row?.mobile_verification || '')
+    .trim()
+    .toLowerCase()
+  return ver === 'available' || ver === 'verified' || ver === 'unverified'
 }
 
 function ProspeoPhoneInfoPanel({ info }) {
@@ -66,7 +86,7 @@ function ProspeoPhoneInfoPanel({ info }) {
 }
 
 /**
- * Tabla de prospección Nexus: persona + canales + listo outreach.
+ * Tabla de prospección Nexus: persona + canales (Sí/No, sin revelar) + listo outreach.
  */
 export function ProspectingLeadsTable({ rows = [], phoneInfo = null, selectedId = '', onSelectRow }) {
   const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r === 'object') : []
@@ -93,19 +113,19 @@ export function ProspectingLeadsTable({ rows = [], phoneInfo = null, selectedId 
         </span>
       </div>
       <p className="border-b border-zinc-100 px-3 py-1.5 text-[10px] text-zinc-600">
-        Outreach Ready = persona real + email corporativo (dominio empresa) + LinkedIn personal (/in/…).
-        Teléfono, WhatsApp y score ICP no bloquean.
+        Email / WhatsApp / LinkedIn = Sí o No (sin revelar datos; no gasta enrich). WhatsApp = Sí
+        también si hay celular disponible aún no revelado. Outreach Ready = persona + email corp. +
+        LinkedIn /in/….
       </p>
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+        <table className="w-full min-w-[640px] border-collapse text-left text-xs">
           <thead>
             <tr className="border-b border-zinc-100 bg-zinc-50/80 text-[10px] font-bold uppercase tracking-wide text-zinc-500">
               <th className="px-3 py-2">Nombre</th>
               <th className="px-3 py-2">Cargo</th>
-              <th className="px-3 py-2">Email</th>
-              <th className="px-3 py-2">Celular</th>
-              <th className="px-3 py-2">WhatsApp</th>
-              <th className="px-3 py-2">LinkedIn</th>
+              <th className="px-3 py-2 text-center">Email</th>
+              <th className="px-3 py-2 text-center">WhatsApp</th>
+              <th className="px-3 py-2 text-center">LinkedIn</th>
               <th className="px-3 py-2 text-center">Outreach Ready</th>
             </tr>
           </thead>
@@ -113,6 +133,9 @@ export function ProspectingLeadsTable({ rows = [], phoneInfo = null, selectedId 
             {list.map((row) => {
               const id = row.external_id
               const selected = selectedId === id
+              const hasEmail = rowHasEmail(row)
+              const hasWa = rowHasMobileSignal(row)
+              const hasLi = rowHasLinkedIn(row)
               return (
                 <tr
                   key={id}
@@ -123,21 +146,23 @@ export function ProspectingLeadsTable({ rows = [], phoneInfo = null, selectedId 
                   <td className="max-w-[10rem] truncate px-3 py-2 text-zinc-600" title={row.role || ''}>
                     {row.role || '—'}
                   </td>
-                  <td className="max-w-[12rem] break-all px-3 py-2 text-zinc-700" title={row.email || ''}>
-                    {row.email || '—'}
+                  <td className="px-3 py-2 text-center">
+                    <YesNo ok={hasEmail} title={hasEmail ? 'Hay email (sin mostrar)' : 'Sin email'} />
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-zinc-700">
-                    {row.phone ? (
-                      <span title={row.phone_source || undefined}>{row.phone}</span>
-                    ) : (
-                      '—'
-                    )}
+                  <td className="px-3 py-2 text-center">
+                    <YesNo
+                      ok={hasWa}
+                      title={
+                        hasWa
+                          ? String(row?.phone || row?.whatsapp_number || '').trim()
+                            ? 'Hay WhatsApp/celular'
+                            : 'Hay celular disponible (aún no revelado)'
+                          : 'Sin señal de celular'
+                      }
+                    />
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-zinc-700">
-                    {row.whatsapp_number || row.whatsapp || '—'}
-                  </td>
-                  <td className="px-3 py-2">
-                    <LinkedInCell url={row.linkedin_url} valid={row.linkedin_valid} />
+                  <td className="px-3 py-2 text-center">
+                    <YesNo ok={hasLi} title={hasLi ? 'Hay LinkedIn' : 'Sin LinkedIn'} />
                   </td>
                   <td className="px-3 py-2 text-center">
                     <OutreachReadyBadge ready={row.outreach_ready} missingFields={row.missing_fields} />

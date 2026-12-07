@@ -9,7 +9,7 @@ export function ConfiguracionLayout() {
       <PageHeader
         kicker="Cuenta"
         title="Configuración"
-        description="Instalá la extensión Chrome e integrá Gmail y Calendar. Cada persona configura sus propios canales."
+        description="Conectá Gmail, Calendar y WhatsApp. Cada persona configura sus propios canales."
       />
 
       <nav className="mb-6 flex gap-1 border-b border-nx-border/80 pb-px" aria-label="Secciones de configuración">

@@ -47,7 +47,7 @@ def test_outreach_ready_requires_email_and_linkedin():
     assert prospecting_missing_fields(lead) == []
 
     low_score = _person(compatibility_score=0, fit_tier="low_fit")
-    assert is_prospecting_outreach_ready(low_score, fit_threshold=70) is True
+    assert is_prospecting_outreach_ready(low_score, fit_threshold=70) is False
 
     no_li = _person(linkedin_url=None, has_linkedin=False)
     assert "LinkedIn personal" in prospecting_missing_fields(no_li)

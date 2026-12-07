@@ -94,6 +94,7 @@ export function ManualProspectInsertCard({
   products = [],
   companyId,
   onDone,
+  onError,
 }) {
   const productOptions = useMemo(
     () => (Array.isArray(products) ? products : []).filter((p) => p?.id != null),
@@ -104,8 +105,6 @@ export function ManualProspectInsertCard({
     productOptions[0]?.id != null ? String(productOptions[0].id) : '',
   )
   const [sequencePlan, setSequencePlan] = useState(null)
-  const [followUpEnabled, setFollowUpEnabled] = useState('yes')
-  const [followUpDays, setFollowUpDays] = useState('')
   const [form, setForm] = useState(EMPTY)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -204,25 +203,12 @@ export function ManualProspectInsertCard({
       return
     }
 
-    let followup_delay_days = null
-    if (followUpEnabled === 'yes' && followUpDays.trim()) {
-      const n = Number(followUpDays)
-      if (!Number.isFinite(n) || n < 1 || n > 365) {
-        setError('Días hasta el follow-up: entre 1 y 365, o vacío para 30.')
-        return
-      }
-      followup_delay_days = n
-    }
-
     const plan = {
       ...sequencePlan,
       follow_up: {
         ...(sequencePlan.follow_up || {}),
-        enabled: followUpEnabled === 'yes',
-        channel:
-          followUpEnabled === 'yes'
-            ? sequencePlan.follow_up?.channel || 'auto'
-            : sequencePlan.follow_up?.channel || 'auto',
+        enabled: false,
+        channel: sequencePlan.follow_up?.channel || 'auto',
       },
     }
 
@@ -236,8 +222,8 @@ export function ManualProspectInsertCard({
       const result = await startIndividualProspectSequence(companyId, {
         product_id: pid,
         sequence_plan: plan,
-        post_sequence_followup_enabled: followUpEnabled === 'yes',
-        followup_delay_days: followUpEnabled === 'yes' ? followup_delay_days : null,
+        post_sequence_followup_enabled: false,
+        followup_delay_days: null,
         name: name || null,
         company_name: company_name || '—',
         role: form.role.trim() || null,
@@ -273,7 +259,7 @@ export function ManualProspectInsertCard({
           label: labels.length
             ? `Buscando información de canales (${labels.join(', ')})`
             : 'Buscando información de canales',
-          detail: 'Nexus consulta Prospeo. La secuencia arranca al terminar (hasta ~2 min).',
+          detail: 'Nexus completa los canales faltantes. La secuencia arranca al terminar (hasta ~2 min).',
         })
         setOk({
           text: 'Prospecto guardado. La secuencia está activa: buscando datos faltantes…',
@@ -329,6 +315,8 @@ export function ManualProspectInsertCard({
         }
       }
       setError(msg)
+      // Subir el error al banner de la página (el form puede estar colapsado).
+      onError?.(msg)
     } finally {
       setBusy(false)
     }
@@ -375,59 +363,10 @@ export function ManualProspectInsertCard({
           </select>
         </div>
 
-        <div className="space-y-3 rounded-lg border border-nx-border bg-nx-card-muted/30 px-3 py-3">
-          <div>
-            <p className="text-xs font-medium text-nx-ink">
-              ¿Generar follow-up después de la secuencia?
-            </p>
-            <div className="mt-2 flex flex-wrap gap-4">
-              <label className="flex cursor-pointer items-center gap-2 text-sm text-nx-ink">
-                <input
-                  type="radio"
-                  name="manual-post-sequence-followup"
-                  checked={followUpEnabled === 'yes'}
-                  onChange={() => setFollowUpEnabled('yes')}
-                  disabled={busy || Boolean(enrichJob)}
-                />
-                Sí
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-sm text-nx-ink">
-                <input
-                  type="radio"
-                  name="manual-post-sequence-followup"
-                  checked={followUpEnabled === 'no'}
-                  onChange={() => setFollowUpEnabled('no')}
-                  disabled={busy || Boolean(enrichJob)}
-                />
-                No
-              </label>
-            </div>
-          </div>
-          {followUpEnabled === 'yes' ? (
-            <div>
-              <label className="text-xs font-medium text-nx-muted" htmlFor="manual-followup-days">
-                Días hasta el follow-up (vacío = 30)
-              </label>
-              <input
-                id="manual-followup-days"
-                type="number"
-                min={1}
-                max={365}
-                className="mt-1 w-full rounded-md border border-nx-border bg-white px-2.5 py-1.5 text-sm"
-                value={followUpDays}
-                onChange={(e) => setFollowUpDays(e.target.value)}
-                disabled={busy || Boolean(enrichJob)}
-                placeholder="30"
-              />
-            </div>
-          ) : null}
-        </div>
-
         <SequenceTemplatePicker
           companyId={companyId}
           value={sequencePlan}
           onChange={setSequencePlan}
-          campaignFollowupEnabled={followUpEnabled === 'yes'}
         />
 
         <div className="grid gap-3 sm:grid-cols-2">

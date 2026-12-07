@@ -53,7 +53,12 @@ class ContactEnrichmentProvider(LeadSourcingProvider):
         raise NotImplementedError
 
     @abstractmethod
-    def enrich_contact(self, lead: LeadCandidateRead) -> LeadCandidateRead:
+    def enrich_contact(
+        self,
+        lead: LeadCandidateRead,
+        *,
+        allow_mobile: bool = False,
+    ) -> LeadCandidateRead:
         raise NotImplementedError
 
 

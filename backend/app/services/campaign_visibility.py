@@ -40,15 +40,14 @@ def prospect_is_visible_to_user(user: User, campaign: Campaign, prospect: Prospe
         return False
     if not campaign_is_visible_to_user(user, campaign):
         return False
-    if user_can_view_team_campaigns(user):
-        return True
     from app.services.manual_sequence_kickoff import is_individual_container_campaign
 
     if not is_individual_container_campaign(campaign):
         return True
+    # Secuencias individuales: son de cada vendedor, no compartidas (también para directores).
     owner = getattr(prospect, "owner_user_id", None)
     if owner is None:
-        return False
+        return user_can_view_team_campaigns(user)
     return int(owner) == int(user.id)
 
 

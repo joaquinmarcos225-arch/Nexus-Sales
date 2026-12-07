@@ -44,6 +44,7 @@ class TeamMemberRead(BaseModel):
     is_active: bool
     metrics: TeamMemberMetrics | None = None
     is_self: bool = False
+    can_offboard: bool = False
 
 
 class EquipoCapabilities(BaseModel):
@@ -52,9 +53,20 @@ class EquipoCapabilities(BaseModel):
     can_assign_team: bool = False
     can_change_role: bool = False
     can_toggle_active: bool = False
+    can_offboard: bool = False
     show_email_all: bool = False
     show_metrics: bool = False
     show_all_teams: bool = False
+
+
+class UserOffboardRequest(BaseModel):
+    reassign_to_user_id: int
+
+
+class UserOffboardResult(BaseModel):
+    prospects_reassigned: int
+    campaigns_reassigned: int
+    credits_returned: int
 
 
 class EquipoWorkspaceRead(BaseModel):

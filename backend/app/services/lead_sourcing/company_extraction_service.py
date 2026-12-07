@@ -124,6 +124,14 @@ class CompanyExtractionService:
             if c.result_kind == "company"
         ]
         merged = merge_company_candidates(direct + extracted_rows)
+        from app.services.lead_sourcing.firmographics import annotate_companies_for_icp
+
+        merged = annotate_companies_for_icp(
+            merged,
+            campaign_industry=campaign.target_industry,
+            campaign_company_size=campaign.target_company_size,
+            drop_contradictory=True,
+        )
         run.total_after_dedupe = len(merged)
 
         _logger.info(
@@ -168,12 +176,30 @@ class CompanyExtractionService:
         canonical = canonical_company_key(classified_hit_url, classified_name)
         ext = hashlib.sha256(classified_hit_url.encode()).hexdigest()[:16]
 
+        from app.services.lead_sourcing.firmographics import (
+            extract_brave_observed_industry,
+            observed_industry,
+        )
+
+        snippet = " ".join(row.tags or [])
+        extracted_ind = extract_brave_observed_industry(
+            title=classified_name,
+            snippet=snippet,
+            campaign_industry=campaign.target_industry,
+        )
+        row_ind = observed_industry(
+            row.industry,
+            origin=None,
+            campaign_industry=campaign.target_industry,
+        )
+        industry = extracted_ind or row_ind
         return CompanyCandidateRead(
             external_id=f"extract-{ext}",
             provider="company_extraction",
             name=classified_name,
             website_url=classified_hit_url,
-            industry=row.industry or campaign.target_industry,
+            industry=industry,
+            industry_origin="brave" if industry else None,
             country=row.location or campaign.target_country,
             city=row.location,
             result_kind="company",

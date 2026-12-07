@@ -77,3 +77,47 @@ def test_build_campaign_mail_queue_filters_sent_only():
     assert out.items[0].gmail_message_id == "mid-1"
     assert "mid-1" in (out.items[0].gmail_web_link or "")
     del draft  # documents that drafts are excluded by SQL filter
+
+
+def test_mail_queue_shows_sent_inbound_and_our_reply():
+    from datetime import timedelta
+
+    from tests.test_explorar import _campaign, _prospect, _session, _setup
+
+    from app.models.outreach import OutreachMessage
+
+    db = _session()
+    cid, uid = _setup(db)
+    camp = _campaign(db, cid, uid, prospect_count=5)
+    ana = _prospect(db, camp, name="Ana", email="ana@acme.com")
+    t0 = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+
+    def msg(direction, text, minutes, *, gid=None, sender="ai", channel="email"):
+        db.add(
+            OutreachMessage(
+                prospect_id=ana.id,
+                campaign_id=camp.id,
+                sender_type=sender,
+                message=text,
+                channel=channel,
+                direction=direction,
+                gmail_message_id=gid,
+                created_at=t0 + timedelta(minutes=minutes),
+            )
+        )
+
+    msg("outbound", "[Gmail · envío real]\nAsunto: Hola Ana\n\nPrimer mail", 0, gid="g1")
+    msg("inbound", "[Gmail · respuesta real]\nAsunto: Re: Hola Ana\n\nMe interesa", 30, gid="g2", sender="prospect")
+    msg("outbound", "[Gmail · envío real]\nAsunto: Re: Hola Ana\n\n¿Martes 10?", 60, gid="g3")
+    msg("outbound", "[Borrador]\nAsunto: X\n\nborrador", 90)
+    msg("outbound", "Hola por WhatsApp", 120, channel="whatsapp")
+    db.flush()
+
+    out = build_campaign_mail_queue(db, camp.id, viewer=None)
+    kinds = [(i.kind, i.body) for i in out.items]
+    assert kinds == [
+        ("reply", "¿Martes 10?"),
+        ("inbound", "Me interesa"),
+        ("sent", "Primer mail"),
+    ]
+    assert out.items[1].subject == "Re: Hola Ana"

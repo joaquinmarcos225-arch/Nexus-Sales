@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
-Channel = Literal["email", "linkedin", "whatsapp"]
+Channel = Literal["email", "linkedin", "whatsapp", "call"]
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,9 @@ class PlaybookStepDef:
     objective: str
 
 
-# Playbook Nexus aprobado — días 1, 4, 7, 10, 13, 16, 19
+# Playbook Nexus — días 1, 4, 7, 10, 13, 16, 19
+# B (COGS): primer WhatsApp un toque más tarde (día 10, no 7) → menos enrich móvil
+# en leads que caen antes. WA sigue en el plan (mail+LI+WA).
 DEFAULT_MVP_PLAYBOOK: tuple[PlaybookStepDef, ...] = (
     PlaybookStepDef(
         day=1,
@@ -40,18 +42,18 @@ DEFAULT_MVP_PLAYBOOK: tuple[PlaybookStepDef, ...] = (
     ),
     PlaybookStepDef(
         day=7,
-        channel="whatsapp",
+        channel="email",
         objective=(
-            "Día 7 — WhatsApp seguimiento ultra corto: facilitar agenda "
-            "(esta tarde vs lunes / 5 min). Sin reproche."
+            "Día 7 — Email mismo hilo: dejar arriba + caso/dato nuevo + CTA reunión 10 min. "
+            "Sin repetir pitch del Día 1. (WA se reserva para más adelante.)"
         ),
     ),
     PlaybookStepDef(
         day=10,
-        channel="email",
+        channel="whatsapp",
         objective=(
-            "Día 10 — Email mismo hilo: dejar arriba + caso/dato nuevo + CTA reunión 10 min. "
-            "Sin repetir pitch del Día 1."
+            "Día 10 — WhatsApp seguimiento ultra corto: facilitar agenda "
+            "(esta tarde vs lunes / 5 min). Sin reproche."
         ),
     ),
     PlaybookStepDef(
@@ -64,16 +66,17 @@ DEFAULT_MVP_PLAYBOOK: tuple[PlaybookStepDef, ...] = (
     ),
     PlaybookStepDef(
         day=16,
-        channel="whatsapp",
+        channel="email",
         objective=(
-            "Día 16 — WhatsApp break-up suave: otras prioridades; puerta abierta. Sin culpa."
+            "Día 16 — Email: otro ángulo o break-up suave por correo; puerta abierta. "
+            "Sin culpa."
         ),
     ),
     PlaybookStepDef(
         day=19,
-        channel="email",
+        channel="whatsapp",
         objective=(
-            "Día 19 — Email cierre: último mensaje, no ocupar bandeja, recontacto si cambian prioridades."
+            "Día 19 — WhatsApp break-up suave: otras prioridades; puerta abierta. Sin culpa."
         ),
     ),
 )
@@ -102,7 +105,14 @@ def lead_available_channels(
     mobile = sanitize_whatsapp_mobile(whatsapp_number) or sanitize_whatsapp_mobile(phone)
     if mobile:
         channels.add("whatsapp")
-    # landline_phone remains an enrichment/contact field; call is not a sequence channel.
+    from app.services.call_assisted_service import callable_phone_from_fields
+
+    if callable_phone_from_fields(
+        landline_phone=landline_phone,
+        phone=phone,
+        whatsapp=whatsapp_number,
+    ):
+        channels.add("call")
     return channels
 
 

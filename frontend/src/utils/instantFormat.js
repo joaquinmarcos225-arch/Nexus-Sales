@@ -38,3 +38,22 @@ export function formatLocalDateTime(iso, locale = 'es-AR') {
     return d.toLocaleString(locale)
   }
 }
+
+/** Fecha+hora corta para tablas compactas (evita que se superponga con la columna de al lado). */
+export function formatLocalDateTimeCompact(iso, locale = 'es-AR') {
+  const d = parseApiInstant(iso)
+  if (!d) {
+    return '—'
+  }
+  try {
+    return d.toLocaleString(locale, {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+  } catch {
+    return formatLocalDateTime(iso, locale)
+  }
+}

@@ -82,9 +82,9 @@ export default function LoginPage() {
         <div className="nx-login-card rounded-2xl px-6 py-6 sm:px-8 sm:py-7">
           <form className="space-y-4" onSubmit={handleSubmit}>
             <label className="block text-sm font-medium text-nx-ink">
-              Email
+              Usuario
               <input
-                type="email"
+                type="text"
                 autoComplete="username"
                 required
                 disabled={isMorphing}
@@ -93,13 +93,11 @@ export default function LoginPage() {
                 onChange={(e) => {
                   const value = e.target.value
                   setEmail(value)
-                  if (value.includes('@')) {
-                    const stored = getStoredLoginDisplayName(value)
-                    if (stored) setDisplayName(stored)
-                  }
+                  const stored = getStoredLoginDisplayName(value)
+                  if (stored) setDisplayName(stored)
                 }}
                 onBlur={(e) => applyStoredNameForEmail(e.target.value)}
-                placeholder="sdr@tuempresa.com"
+                placeholder="Joan.Garcia o sdr@tuempresa.com"
               />
             </label>
             <label className="block text-sm font-medium text-nx-ink">

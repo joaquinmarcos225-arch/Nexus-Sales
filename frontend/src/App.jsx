@@ -20,6 +20,7 @@ import ForgotPasswordPage from './pages/ForgotPasswordPage.jsx'
 import RegisterWorkspacePage from './pages/RegisterWorkspacePage.jsx'
 import ExtensionPrivacyPage from './pages/ExtensionPrivacyPage.jsx'
 import PrivacyPage from './pages/PrivacyPage.jsx'
+import TermsPage from './pages/TermsPage.jsx'
 import ProductHomePage from './pages/ProductHomePage.jsx'
 import MiPerfilPage from './pages/MiPerfilPage.jsx'
 import SoportePage from './pages/SoportePage.jsx'
@@ -27,6 +28,7 @@ import ProductosPage from './pages/ProductosPage.jsx'
 import DashboardLayout from './pages/dashboard/DashboardLayout.jsx'
 import DashboardOverview from './pages/dashboard/DashboardOverview.jsx'
 import DashboardSectionGoLive from './pages/dashboard/DashboardSectionGoLive.jsx'
+import DashboardSectionOutreach from './pages/dashboard/DashboardSectionOutreach.jsx'
 import DashboardSectionResponder from './pages/dashboard/DashboardSectionResponder.jsx'
 import DashboardPipelinePage from './pages/dashboard/DashboardPipelinePage.jsx'
 import { TutorialProvider } from './context/TutorialContext.jsx'
@@ -63,6 +65,8 @@ export default function App() {
           <Route path="/inicio" element={<ProductHomePage />} />
           <Route path="/privacidad" element={<PrivacyPage />} />
           <Route path="/privacy" element={<PrivacyPage />} />
+          <Route path="/terminos" element={<TermsPage />} />
+          <Route path="/terms" element={<TermsPage />} />
           <Route path="/privacidad-extension" element={<ExtensionPrivacyPage />} />
           <Route
             path="/"
@@ -85,7 +89,7 @@ export default function App() {
               <Route path="sourcing" element={<Navigate to="/dashboard" replace />} />
               <Route path="prospectos" element={<Navigate to="/campanas" replace />} />
               <Route path="responder" element={<DashboardSectionResponder />} />
-              <Route path="outreach" element={<Navigate to="/dashboard" replace />} />
+              <Route path="outreach" element={<DashboardSectionOutreach />} />
               <Route path="reuniones" element={<Navigate to="/dashboard" replace />} />
             </Route>
             <Route path="dashboard/pipeline" element={<Navigate to="/explorar/pipeline" replace />} />

@@ -43,7 +43,8 @@ def test_role_enrich_requests_mobile_when_missing(monkeypatch):
         "person_id": "pid-2",
         "full_name": "Bob",
         "company": {"name": "Acme"},
-        # sin email ni móvil usable
+        "email": {"email": "bob@acme.test", "revealed": True},
+        # móvil ausente → L3 permite pedir móvil porque ya hay email
     }
     role._maybe_enrich_if_needed(person, require_mobile=True)
     assert captured["require_mobile"] is True

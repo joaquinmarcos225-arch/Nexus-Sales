@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from app.schemas.lead_sourcing import CompanyCandidateRead
-from app.services.lead_sourcing.icp_import_gate import MIN_ROLE_MATCH_FOR_IMPORT
+from app.services.lead_sourcing.icp_import_gate import role_match_passes
 from app.services.lead_sourcing.linkedin_identity import (
     is_personal_linkedin_url,
     normalize_linkedin_url,
@@ -19,7 +19,6 @@ from app.services.lead_sourcing.linkedin_identity import (
 from app.services.lead_sourcing.providers.prospeo_mvp import enrich_person_record
 from app.services.lead_sourcing.providers.web_search_backends import search_web
 from app.services.lead_sourcing.role_alignment import (
-    best_icp_role_match,
     person_role_from_hit,
     prospeo_role_title_includes,
 )
@@ -44,12 +43,8 @@ def _country_hint(company: CompanyCandidateRead, campaign_country: str | None) -
 
 
 def _role_query_bits(role_hint: str | None) -> list[str]:
-    titles = prospeo_role_title_includes(role_hint)[:4]
-    bits = [t for t in titles if t]
-    for alias in _ROLE_QUERY_ALIASES:
-        if alias not in bits:
-            bits.append(alias)
-    return bits[:5]
+    titles = [t for t in prospeo_role_title_includes(role_hint)[:5] if t]
+    return titles or list(_ROLE_QUERY_ALIASES)
 
 
 def _build_queries(company: CompanyCandidateRead, role_hint: str | None) -> list[str]:
@@ -274,23 +269,8 @@ def find_executives_via_web_enrich(
                 domain=company.company_domain,
             ):
                 continue
-            if (role_hint or "").strip():
-                score, _ = best_icp_role_match(role_hint, role)
-                if score < MIN_ROLE_MATCH_FOR_IMPORT:
-                    # Título Brave a veces alcanza (Fundador / CEO en title).
-                    if not any(
-                        tok in blob_post
-                        for tok in (
-                            "ceo",
-                            "founder",
-                            "fundador",
-                            "director general",
-                            "gerente general",
-                            "owner",
-                            "propietario",
-                        )
-                    ):
-                        continue
+            if (role_hint or "").strip() and not role_match_passes(role_hint, role):
+                continue
             people.append(detail)
 
     diag["prospeo_results"] = len(people)

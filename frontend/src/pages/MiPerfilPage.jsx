@@ -55,10 +55,7 @@ export default function MiPerfilPage() {
     <div className="mx-auto max-w-2xl space-y-5 p-4 lg:p-6">
       <div>
         <h1 className="text-xl font-bold text-nx-ink">Mi perfil</h1>
-        <p className="mt-1 text-sm text-nx-muted">
-          Cómo te ven dentro de {companyName}. La foto es solo interna: no cambia los mensajes a
-          prospectos.
-        </p>
+        <p className="mt-1 text-sm text-nx-muted">Datos de tu cuenta en Nexus.</p>
       </div>
 
       <section className="overflow-hidden rounded-2xl border border-nx-border bg-white shadow-sm">

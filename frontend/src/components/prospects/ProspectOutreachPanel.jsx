@@ -624,7 +624,7 @@ export function ProspectOutreachPanel({ prospect, open, mode = 'view', onClose, 
       setLinkedinInboundText('')
       setTouchNotice(
         result.reply_draft_ready
-          ? 'Respuesta LinkedIn registrada. Revisá Centro de outreach → cola LinkedIn para responder.'
+          ? 'Respuesta LinkedIn registrada. El borrador está en Responder (no es Handoff).'
           : result.detail || 'Respuesta registrada.',
       )
       notifyLinkedInQueueChanged({ inbound: true, prospectId: prospect.id })
@@ -643,12 +643,15 @@ export function ProspectOutreachPanel({ prospect, open, mode = 'view', onClose, 
       return
     }
     setBusy(true)
+    setTouchNotice('Iniciando secuencia… puede tardar unos segundos (mensaje + envío por WhatsApp).')
     try {
       setError(null)
       await startProspectSequence(prospect.id)
+      setTouchNotice('Secuencia iniciada.')
       await onUpdated?.()
       onClose?.()
     } catch (e) {
+      setTouchNotice(null)
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setBusy(false)
@@ -693,6 +696,11 @@ export function ProspectOutreachPanel({ prospect, open, mode = 'view', onClose, 
   return (
     <Modal title={`${titleByMode[mode] || 'Nexus Outreach'} — ${prospect.name}`} onClose={onClose}>
       <AlertBanner message={error} onDismiss={() => setError(null)} />
+      {context?.start_sequence_block_reason && !canStart ? (
+        <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+          {context.start_sequence_block_reason}
+        </div>
+      ) : null}
       {touchNotice ? (
         <div className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
           <p className="flex-1">{touchNotice}</p>
@@ -1053,7 +1061,7 @@ export function ProspectOutreachPanel({ prospect, open, mode = 'view', onClose, 
                 onClick={() => void handleStart()}
                 className="nx-btn nx-btn-primary px-3 py-2 text-sm"
               >
-                Iniciar secuencia
+                {busy ? 'Iniciando…' : 'Iniciar secuencia'}
               </button>
             </div>
           ) : null}

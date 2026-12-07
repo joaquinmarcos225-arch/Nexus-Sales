@@ -2,6 +2,7 @@ import { NavLink, Outlet } from 'react-router-dom'
 
 const TABS = [
   { to: '/dashboard', label: 'Resumen', end: true },
+  { to: '/dashboard/outreach', label: 'Outreach', end: true },
   { to: '/dashboard/go-live', label: 'Go-live' },
 ]
 

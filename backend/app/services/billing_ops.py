@@ -148,6 +148,13 @@ def get_or_create_cycle(
             db.flush()
         return row
 
+    if custom_credits is None:
+        custom_credits = db.scalar(
+            select(BillingOpsCycle.credits_to_grant)
+            .where(BillingOpsCycle.company_id == company_id, BillingOpsCycle.cycle_key < key)
+            .order_by(BillingOpsCycle.cycle_key.desc())
+            .limit(1)
+        )
     snap = _snapshot_from_company(company, custom_credits=custom_credits)
     row = BillingOpsCycle(company_id=company_id, cycle_key=key, **snap)
     db.add(row)

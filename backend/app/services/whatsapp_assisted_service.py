@@ -1,7 +1,8 @@
-"""WhatsApp Assisted — cola humana vía WhatsApp Web (sin Meta Cloud API)."""
+"""WhatsApp — envío nativo (Meow) + réplicas automáticas. Cola manual opcional vía env."""
 
 from __future__ import annotations
 
+import os
 import re
 import uuid
 from datetime import UTC, datetime
@@ -29,11 +30,22 @@ STATUS_SUGGESTED = "suggested"
 STATUS_PREPARED = "prepared"
 STATUS_OPENED = "opened"
 STATUS_SENT = "sent"
+STATUS_AUTO_PENDING = "auto_pending"
+
+
+def whatsapp_manual_queue_enabled() -> bool:
+    """Cola SDR + WhatsApp Web. Off por defecto (producto = automatización Meow/API)."""
+    return (os.getenv("NEXUS_WHATSAPP_ASSISTED_QUEUE") or "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def read_assist_status(prospect: Prospect) -> str:
     raw = (getattr(prospect, "whatsapp_assist_status", None) or "").strip().lower()
-    if raw in {STATUS_SUGGESTED, STATUS_PREPARED, STATUS_OPENED, STATUS_SENT}:
+    if raw in {STATUS_SUGGESTED, STATUS_PREPARED, STATUS_OPENED, STATUS_SENT, STATUS_AUTO_PENDING}:
         return raw
     if getattr(prospect, "whatsapp_sdr_marked_sent_at", None) and not (
         prospect.whatsapp_assisted_draft or ""
@@ -142,16 +154,32 @@ def mark_draft_suggested(
     log_event: bool = True,
 ) -> None:
     del db
-    prospect.whatsapp_assisted_draft = draft
+    text = (draft or "").strip()
+    if not text:
+        return
+    prospect.whatsapp_assisted_draft = text
     prospect.whatsapp_sdr_marked_sent_at = None
-    _set_assist_status(prospect, STATUS_SUGGESTED)
-    if log_event:
-        name = prospect.name or f"Prospecto #{prospect.id}"
-        _log_activity(
-            campaign,
-            f"Borrador WhatsApp listo para enviar · {name}.",
-            kind="whatsapp_draft",
-        )
+    if whatsapp_manual_queue_enabled():
+        _set_assist_status(prospect, STATUS_SUGGESTED)
+        if log_event:
+            name = prospect.name or f"Prospecto #{prospect.id}"
+            _log_activity(
+                campaign,
+                f"Borrador WhatsApp listo para enviar · {name}.",
+                kind="whatsapp_draft",
+            )
+    else:
+        _set_assist_status(prospect, STATUS_AUTO_PENDING)
+
+
+def stash_inbound_reply_draft(
+    prospect: Prospect,
+    draft: str,
+) -> None:
+    """Texto para auto-envío / worker — no aparece en cola manual."""
+    prospect.whatsapp_assisted_draft = (draft or "").strip() or None
+    prospect.whatsapp_sdr_marked_sent_at = None
+    _set_assist_status(prospect, STATUS_AUTO_PENDING)
 
 
 def prepare_whatsapp_reply_after_inbound(
@@ -172,7 +200,10 @@ def prepare_whatsapp_reply_after_inbound(
     history = list(
         db.scalars(
             select(OutreachMessage)
-            .where(OutreachMessage.prospect_id == prospect.id)
+            .where(
+                OutreachMessage.prospect_id == prospect.id,
+                OutreachMessage.channel == "whatsapp",
+            )
             .order_by(OutreachMessage.created_at.asc(), OutreachMessage.id.asc())
         ).all()
     )
@@ -198,7 +229,17 @@ def prepare_whatsapp_reply_after_inbound(
 
     from app.services import conversation_intelligence as ci
     from app.services.inbound_turn_orchestrator import resolve_inbound_scheduling_reply
-    from app.services.whatsapp_reply_compose import compose_whatsapp_inbound_reply
+    from app.services.whatsapp_reply_compose import (
+        _CRM_INTEGRATION_RE,
+        _extract_time_hint,
+        _looks_like_cold_open,
+        compose_whatsapp_inbound_reply,
+        draft_claims_unverified_booking,
+        draft_confirms_unverified_slot,
+        draft_off_topic_for_inbound,
+        strip_whatsapp_email_signature,
+        whatsapp_inbound_offline_draft,
+    )
 
     # Limpiar borrador viejo: la réplica es al mensaje nuevo.
     prospect.whatsapp_assisted_draft = None
@@ -206,15 +247,10 @@ def prepare_whatsapp_reply_after_inbound(
     prospect.whatsapp_last_assisted_at = None
     prospect.whatsapp_sdr_marked_sent_at = None
     if read_assist_status(prospect) != STATUS_SENT:
-        _set_assist_status(prospect, STATUS_SUGGESTED)
-
-    draft = compose_whatsapp_inbound_reply(
-        db,
-        prospect=prospect,
-        campaign=campaign,
-        inbound_text=inbound_text,
-        history=history,
-    )
+        if whatsapp_manual_queue_enabled():
+            _set_assist_status(prospect, STATUS_SUGGESTED)
+        else:
+            _set_assist_status(prospect, STATUS_NONE)
 
     prior_interest = (prospect.interest_level or "low").strip() or "low"
     try:
@@ -233,24 +269,75 @@ def prepare_whatsapp_reply_after_inbound(
             sig=sig,
             response_class=response_class,
         )
-    decision = resolve_inbound_scheduling_reply(
-        db,
-        campaign=campaign,
-        prospect=prospect,
-        inbound_text=inbound_text,
-        reply_objective=reply_objective,
-        sig=sig,
-        suggested_reply=draft or "",
-        testing=False,
-    )
+
+    # Agenda PRIMERO (mail + Calendar + Meet). El LLM no puede inventar «agendada».
+    from app.services.commercial_conversation_state import inbound_requires_orchestrator
+
+    from app.services.inbound_reply_limits import prospect_commercial_testing
+
+    qa_testing = prospect_commercial_testing(prospect)
+    needs_orchestrator = inbound_requires_orchestrator(prospect, inbound_text)
+    if needs_orchestrator:
+        decision = resolve_inbound_scheduling_reply(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_text=inbound_text,
+            reply_objective=reply_objective,
+            sig=sig,
+            suggested_reply="",
+            testing=qa_testing,
+            channel="whatsapp",
+        )
+    else:
+        from app.services.inbound_turn_orchestrator import InboundTurnDecision
+
+        decision = InboundTurnDecision(
+            action="normal_reply",
+            reply_objective=reply_objective or "seguimiento",
+            response_class=response_class,
+            reply_body=None,
+            notes="Mensaje no es turno de agenda",
+        )
+
+    if needs_orchestrator and qa_testing:
+        from app.services.commercial_conversation_state import try_advance_meeting_booking
+        from app.services import meeting_scheduling_extras as extras
+
+        mb_early = getattr(decision, "meeting_booking", None) or {}
+        if extras.extract_email(inbound_text) or decision.action in (
+            "normal_reply",
+            "booking_failed",
+            "ask_email",
+            "ask_slot",
+        ) or (decision.action == "booked" and not bool(mb_early.get("calendar_created"))):
+            with extras.booking_channel("whatsapp"):
+                advanced = try_advance_meeting_booking(
+                    db,
+                    campaign=campaign,
+                    prospect=prospect,
+                    inbound_text=inbound_text,
+                    testing=True,
+                )
+            if advanced is not None and (advanced.reply_body or "").strip():
+                decision = advanced
+                mb = getattr(decision, "meeting_booking", None) or {}
     if decision.action == "skip_autoresponder":
         return None, True, meta
-    # Calendar necesita reconexión: no generar borrador para el prospecto.
     mb = getattr(decision, "meeting_booking", None) or {}
     if (
         getattr(decision, "notes", None) == "calendar_reconnect_required"
         or bool(mb.get("requires_calendar_reconnect"))
     ):
+        if qa_testing:
+            draft = strip_whatsapp_email_signature(
+                whatsapp_inbound_offline_draft(
+                    prospect, campaign, inbound_text=inbound_text, db=db
+                )
+            )
+            if (draft or "").strip():
+                mark_draft_suggested(db, prospect, campaign, draft.strip(), log_event=True)
+                return draft.strip(), False, meta
         alert = (getattr(decision, "skip_reason", None) or "").strip() or (
             "Google Calendar necesita reconexión. "
             "Andá a Configuración → Integraciones."
@@ -266,14 +353,39 @@ def prepare_whatsapp_reply_after_inbound(
             "operator_message": alert,
         }
         return None, True, meta
-    if decision.reply_body:
+
+    scheduling_actions = {
+        "ask_email",
+        "ask_slot",
+        "booked",
+        "alternatives",
+        "booking_failed",
+        "offer_hours",
+        "calendar_link",
+        "canceled",
+    }
+    draft: str | None = None
+    if decision.action in scheduling_actions and (decision.reply_body or "").strip():
         draft = decision.reply_body
-    from app.services.whatsapp_reply_compose import (
-        _extract_time_hint,
-        _looks_like_cold_open,
-        strip_whatsapp_email_signature,
-        whatsapp_inbound_offline_draft,
-    )
+    elif decision.action == "booked" and not bool(mb.get("calendar_created")):
+        # Nunca confirmar sin evento real.
+        draft = None
+    elif decision.action in scheduling_actions:
+        draft = (decision.reply_body or "").strip() or None
+    else:
+        draft = compose_whatsapp_inbound_reply(
+            db,
+            prospect=prospect,
+            campaign=campaign,
+            inbound_text=inbound_text,
+            history=history,
+        )
+        if decision.reply_body:
+            draft = decision.reply_body
+        if decision.action == "normal_reply":
+            from app.services.defer_timing import defer_ack_if_postergado
+
+            draft = defer_ack_if_postergado(prospect, inbound_text) or draft
 
     if not (draft or "").strip() or _looks_like_cold_open(draft or ""):
         draft = whatsapp_inbound_offline_draft(
@@ -295,6 +407,21 @@ def prepare_whatsapp_reply_after_inbound(
             draft = whatsapp_inbound_offline_draft(
                 prospect, campaign, inbound_text=inbound_text, db=db
             )
+    # Cinturón: jamás dejar un borrador que finja reunión agendada o «sí, puedo a esa hora» sin Calendar.
+    booked_for_real = decision.action == "booked" and bool(mb.get("calendar_created"))
+    calendar_backed = decision.action in ("booked", "alternatives", "ask_email") and bool(
+        (decision.reply_body or "").strip()
+    )
+    if (draft_claims_unverified_booking(draft) and not booked_for_real) or (
+        draft_confirms_unverified_slot(draft) and not calendar_backed and not booked_for_real
+    ):
+        draft = whatsapp_inbound_offline_draft(
+            prospect, campaign, inbound_text=inbound_text, db=db
+        )
+    if (draft or "").strip() and draft_off_topic_for_inbound(inbound_text, draft or ""):
+        draft = whatsapp_inbound_offline_draft(
+            prospect, campaign, inbound_text=inbound_text, db=db
+        )
     draft = strip_whatsapp_email_signature(draft or "")
     # Nunca encolar texto de operador (Integraciones / reconexión).
     low_final = draft.lower()
@@ -311,7 +438,7 @@ def prepare_whatsapp_reply_after_inbound(
         }
     if not (draft or "").strip():
         return None, False, meta
-    mark_draft_suggested(db, prospect, campaign, draft.strip(), log_event=True)
+    mark_draft_suggested(db, prospect, campaign, draft.strip(), log_event=whatsapp_manual_queue_enabled())
     return draft.strip(), False, meta
 
 
@@ -322,19 +449,58 @@ def queue_whatsapp_sequence_touch(
     draft_body: str,
     *,
     log_event: bool = True,
+    day: int | None = None,
+    user=None,
 ) -> str:
-    """Encola un toque WhatsApp asistido. Devuelve 'message' o 'skip'."""
+    """Toque secuencia WA: envío nativo (Meow). Cola manual solo si NEXUS_WHATSAPP_ASSISTED_QUEUE=1."""
     if not prospect_whatsapp_digits(prospect):
         return "skip"
     draft = (draft_body or "").strip()
     if not draft:
         return "skip"
-    # Un solo canal asistido vivo: al pasar a WA, LinkedIn sale de la bandeja.
     from app.services.prospect_sequence import _clear_assisted_live_queue
 
     _clear_assisted_live_queue(prospect, "linkedin")
-    mark_draft_suggested(db, prospect, campaign, draft, log_event=log_event)
-    return "message"
+
+    if whatsapp_manual_queue_enabled():
+        mark_draft_suggested(db, prospect, campaign, draft, log_event=log_event)
+        return "message"
+
+    from app.models.user import User
+    from app.services.whatsapp_meow_sequence import (
+        deliver_sequence_whatsapp_touch_native,
+        sequence_whatsapp_touch_uses_native_meow,
+    )
+
+    if not sequence_whatsapp_touch_uses_native_meow(
+        db, campaign=campaign, day=int(day or 0), channel="whatsapp", prospect=prospect, user=user
+    ):
+        _log_activity(
+            campaign,
+            f"Toque WhatsApp no enviado · {prospect.name or prospect.id} "
+            "(conectá Meow en Integraciones; cola manual desactivada).",
+            kind="info",
+        )
+        return "skip"
+
+    seller_id = int(getattr(campaign, "seller_id", 0) or 0)
+    actor = user if user is not None else (db.get(User, seller_id) if seller_id else None)
+    if actor is None:
+        return "skip"
+    touch_day = int(day or 0)
+    if touch_day <= 0:
+        from app.services.prospect_sequence import last_sent_touch_day
+
+        touch_day = int(last_sent_touch_day(prospect) or 1)
+    deliver_sequence_whatsapp_touch_native(
+        db,
+        user=actor,
+        campaign=campaign,
+        prospect=prospect,
+        day=touch_day,
+        body=draft,
+    )
+    return "sent"
 
 
 def ensure_whatsapp_draft(db: Session, prospect: Prospect, campaign: Campaign) -> str:
@@ -446,6 +612,9 @@ def confirm_whatsapp_sent(db: Session, prospect: Prospect) -> str:
             prospect,
             campaign_calendar_link=campaign.calendar_link or "",
             outbound_text=draft,
+            closes_inbound_review=followup_engine.should_close_inbound_review_on_outbound(
+                prospect
+            ),
         )
 
     if prospect.status in {
@@ -483,23 +652,65 @@ def is_queue_eligible(prospect: Prospect, campaign=None) -> bool:
         return False
     if not (prospect.whatsapp_assisted_draft or "").strip():
         return False
-    if read_assist_status(prospect) == STATUS_SENT:
+    if read_assist_status(prospect) in {STATUS_SENT, STATUS_AUTO_PENDING}:
         return False
     try:
         from app.services.prospect_sequence import (
             _sequence_held_for_conversation,
-            next_executable_channel,
+            next_touch_due_for_channel,
         )
 
         # Réplica tras inbound: secuencia pausada pero el borrador debe verse en cola.
         if _sequence_held_for_conversation(prospect):
             return True
-        ch = next_executable_channel(prospect, campaign)
-        if ch != "whatsapp":
+        if not next_touch_due_for_channel(prospect, "whatsapp", campaign):
             return False
     except Exception:  # noqa: BLE001
         pass
     return True
+
+
+def _maybe_refresh_unverified_company_draft(
+    db: Session,
+    prospect: Prospect,
+    campaign: Campaign | None,
+) -> bool:
+    """Regenera borrador WA si cita empresa CRM/Prospeo no verificada (ej. empleador viejo)."""
+    draft = (prospect.whatsapp_assisted_draft or "").strip()
+    if not draft or campaign is None:
+        return False
+    if read_assist_status(prospect) == STATUS_SENT or getattr(
+        prospect, "whatsapp_sdr_marked_sent_at", None
+    ):
+        return False
+    from app.services.linkedin_assisted_service import _draft_mentions_unverified_company
+
+    if not _draft_mentions_unverified_company(draft, prospect):
+        return False
+    try:
+        from app.services.ai_instruction_context import campaign_education_blob
+        from app.services.sdr_outreach_compose import (
+            generate_playbook_touch_for_prospect,
+            prior_touches_from_history,
+        )
+
+        education = campaign_education_blob(db, campaign)
+        history = list(prospect.outreach_messages or [])
+        prior = prior_touches_from_history(history)
+        _subj, body = generate_playbook_touch_for_prospect(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            education=education,
+            channel="whatsapp",
+            prior_touches=prior,
+        )
+        if body and body.strip() != draft:
+            prospect.whatsapp_assisted_draft = body.strip()
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def build_task_read(prospect: Prospect) -> WhatsAppAssistTaskRead:
@@ -527,6 +738,31 @@ def build_task_read(prospect: Prospect) -> WhatsAppAssistTaskRead:
 def build_campaign_queue(
     db: Session, campaign_id: int, viewer=None
 ) -> WhatsAppAssistQueueRead:
+    from app.schemas.whatsapp_assisted import WhatsAppAssistDayBucket
+
+    if not whatsapp_manual_queue_enabled():
+        return WhatsAppAssistQueueRead(
+            campaign_id=int(campaign_id),
+            tasks=[],
+            days=[
+                WhatsAppAssistDayBucket(
+                    day_offset=0,
+                    label="Hoy",
+                    actionable=False,
+                    limit=0,
+                    scheduled=0,
+                    tasks=[],
+                )
+            ],
+            total_pending=0,
+            limit=0,
+            effective_limit_today=0,
+            bonus_from_replies=0,
+            remaining_today=0,
+            hidden_by_cap=0,
+            automation_native=True,
+        )
+
     from app.services import daily_send_limits as dsl
     from app.services import queue_day_schedule as qds
     from app.schemas.whatsapp_assisted import WhatsAppAssistDayBucket
@@ -554,6 +790,8 @@ def build_campaign_queue(
                 changed = True
         except Exception:  # noqa: BLE001
             pass
+        if _maybe_refresh_unverified_company_draft(db, p, campaign):
+            changed = True
         if not is_queue_eligible(p, campaign):
             continue
         tasks.append(build_task_read(p))
@@ -605,4 +843,5 @@ def build_campaign_queue(
         remaining_today=wa_remaining,
         hidden_by_cap=hidden,
         days=day_buckets,
+        automation_native=False,
     )

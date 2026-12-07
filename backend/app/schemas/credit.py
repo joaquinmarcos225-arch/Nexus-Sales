@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -103,3 +104,18 @@ class CreditPurchaseRequestRead(BaseModel):
     support_thread_id: int
     payment_instructions: str
     message: str
+
+
+class CreditPurchaseCheckoutCreate(BaseModel):
+    pack_key: str = Field(min_length=1, max_length=8)
+    provider: Literal["mercadopago", "stripe", "dev"] = "mercadopago"
+
+
+class CreditPurchaseCheckoutRead(BaseModel):
+    ok: bool = True
+    provider: str
+    checkout_url: str | None = None
+    session_id: str | None = None
+    activated: bool = False
+    credits: int = 0
+    message: str | None = None

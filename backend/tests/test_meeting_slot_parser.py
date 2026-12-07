@@ -7,7 +7,7 @@ from app.services.conversation_intelligence import (
     meeting_acceptance_detected,
     resolve_reply_objective,
 )
-from app.services.meeting_slot_parser import parse_meeting_slot
+from app.services.meeting_slot_parser import parse_meeting_slot, parse_meeting_slots
 from app.services.commercial_conversation_agent import simulation_reply_needs_openai
 from app.models.campaign import Campaign
 
@@ -23,6 +23,20 @@ def _sig() -> InboundSignals:
         prospect_timing_hold=False,
         defer_resume_at_iso=None,
     )
+
+
+def test_parse_two_offered_slots():
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 11, 2, 8, 0, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires"))
+    slots = parse_meeting_slots(
+        "puede ser el lunes a las 11 o el martes a las 15",
+        now=now,
+        timezone="America/Argentina/Buenos_Aires",
+    )
+    assert len(slots) == 2
+    hours = [s.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).hour for s in slots]
+    assert 11 in hours and 15 in hours
 
 
 def test_parse_agendame_manana_15hrs():
@@ -234,3 +248,57 @@ def test_parse_manana_15_me_queda_comodo():
     assert parse_meeting_slot(msg) is not None
     assert meeting_acceptance_detected(msg)
     assert resolve_reply_objective(text=msg, sig=_sig(), response_class="interesado") == "agendar"
+
+
+def test_day_preference_without_clock_time():
+    from zoneinfo import ZoneInfo
+
+    from app.services.meeting_slot_parser import parse_meeting_day_preference
+
+    now = datetime(2026, 11, 10, 10, 0, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires"))  # martes
+    pref = parse_meeting_day_preference(
+        "¿Te sirve el jueves?",
+        now=now,
+        timezone="America/Argentina/Buenos_Aires",
+    )
+    assert pref is not None
+    assert pref.window == "any"
+    assert pref.same_day_only is True
+    assert "jueves" in pref.label
+    local = pref.around.astimezone(ZoneInfo("America/Argentina/Buenos_Aires"))
+    assert local.weekday() == 3
+
+    tarde = parse_meeting_day_preference(
+        "Mejor el viernes a la tarde",
+        now=now,
+        timezone="America/Argentina/Buenos_Aires",
+    )
+    assert tarde is not None
+    assert tarde.window == "afternoon"
+    assert parse_meeting_slot("Mejor el viernes a la tarde", now=now) is None
+
+    exact = parse_meeting_day_preference(
+        "Jueves a las 15 hs",
+        now=now,
+        timezone="America/Argentina/Buenos_Aires",
+    )
+    assert exact is None
+    assert parse_meeting_slot("Jueves a las 15 hs", now=now) is not None
+
+    assert parse_meeting_day_preference("Buenas tardes, ¿cómo funciona?") is None
+    assert parse_meeting_day_preference("Escribime más tarde") is None
+
+    from app.services.inbound_auto_reply import should_force_draft_only
+
+    low = InboundSignals(
+        objection_type=None,
+        interest_level="low",
+        prospect_wants_meeting=False,
+        explicit_meeting_commitment=False,
+        asks_concrete_questions=False,
+        is_brushoff=False,
+        prospect_timing_hold=False,
+        defer_resume_at_iso=None,
+    )
+    assert should_force_draft_only(low, "¿Te sirve el jueves?") is False
+    assert should_force_draft_only(low, "ok") is True

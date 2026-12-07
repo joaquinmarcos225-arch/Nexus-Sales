@@ -23,11 +23,21 @@ function normalizeProxyTarget(raw) {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const proxyTarget = normalizeProxyTarget(env.VITE_PROXY_TARGET || env.VITE_API_URL)
+  const e2eBuild = mode === 'e2e'
 
   return {
     /** SPA: todas las rutas deben responder con index.html (dev + preview lo manejan con appType). */
     appType: 'spa',
     plugins: [react(), tailwindcss()],
+    ...(e2eBuild
+      ? {
+          define: {
+            'import.meta.env.VITE_API_URL': JSON.stringify('same'),
+            'import.meta.env.VITE_DEV_PROXY': JSON.stringify('0'),
+            'import.meta.env.VITE_NEXUS_WHATSAPP_SIMULATE': JSON.stringify('1'),
+          },
+        }
+      : {}),
     server: {
       // Bind IPv4 so Google OAuth redirect (NEXUS_FRONTEND_URL=http://127.0.0.1:5173) works.
       host: '0.0.0.0',

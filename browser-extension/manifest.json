@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Nexus Sales — Outreach Assist",
-  "version": "0.18.74",
-  "description": "WA paste full draft (no ?text= truncate) + watch many.",
+  "version": "0.18.76",
+  "description": "WA paste + inbound store + transcripción de notas de voz (local).",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

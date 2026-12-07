@@ -1,4 +1,4 @@
-"""Revelar en Explorar deja el contacto en la base de prospectos."""
+"""Revelar en Explorar deja el contacto en «Base de prospectos», no en Secuencias individuales."""
 
 from sqlalchemy import select
 
@@ -7,6 +7,7 @@ from app.models.product import Product
 from app.models.prospect import Prospect
 from app.services import explorar as svc
 from app.services.manual_sequence_kickoff import INDIVIDUAL_CAMPAIGN_NAME
+from app.services.prospect_base_campaign import PROSPECT_BASE_KIND, PROSPECT_BASE_NAME
 
 
 def test_ensure_prospect_from_reveal_creates_base_row():
@@ -53,7 +54,9 @@ def test_ensure_prospect_from_reveal_creates_base_row():
 
     camp = db.get(Campaign, int(row.campaign_id))
     assert camp is not None
-    assert camp.name == INDIVIDUAL_CAMPAIGN_NAME
+    assert camp.name == PROSPECT_BASE_NAME
+    assert camp.kind == PROSPECT_BASE_KIND
+    assert camp.name != INDIVIDUAL_CAMPAIGN_NAME
 
     # Idempotente: no duplica.
     again = svc.ensure_prospect_from_reveal(

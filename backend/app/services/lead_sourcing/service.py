@@ -23,7 +23,7 @@ from app.schemas.prospect import ProspectCreate
 from app.services.lead_sourcing import pipeline as pipe
 from app.services.lead_sourcing import pipeline_store as store
 from app.services.lead_sourcing.env_config import refresh_lead_sourcing_env
-from app.services.lead_sourcing.mapper import to_prospect_create
+from app.services.lead_sourcing.mapper import apply_contact_verification_sources, to_prospect_create
 from app.services.lead_sourcing.providers.base import ProviderAPIError, ProviderNotConfiguredError
 from app.services.lead_sourcing.diag_trace import DiagTrace
 from app.services.lead_sourcing.mvp_pipeline import MVP_PIPELINE_STEPS
@@ -158,6 +158,7 @@ def import_people(
     existing = _existing_external_ids(db, campaign.id)
 
     result = LeadSourcingImportRead()
+    in_use = None
     for eid in external_ids:
         eid = eid.strip()
         if not eid:
@@ -193,6 +194,11 @@ def import_people(
             icp_import_gate_reason,
         )
 
+        emp = getattr(c, "employee_count", None)
+        try:
+            emp_i = int(emp) if emp is not None else None
+        except (TypeError, ValueError):
+            emp_i = None
         gate_reason = icp_import_gate_reason(
             campaign_role=campaign.target_role,
             campaign_industry=campaign.target_industry,
@@ -206,7 +212,9 @@ def import_people(
             linkedin_url=c.linkedin_url,
             email=c.email,
             company_size=getattr(c, "company_size", None),
-            employee_count=getattr(c, "employee_count", None),
+            employee_count=emp_i,
+            industry_origin=getattr(c, "industry_origin", None),
+            size_origin=getattr(c, "size_origin", None),
             compatibility_score=c.compatibility_score,
             fit_threshold=fit,
         )
@@ -231,24 +239,67 @@ def import_people(
         if blocked is not None:
             result.skipped_duplicates += 1
             continue
-        try:
-            from app.services.nexus_contact_cache import contact_delivered_to_tenant
+        if in_use is None:
+            from app.services.prospect_in_use import build_in_use_index
 
-            if contact_delivered_to_tenant(
+            in_use = build_in_use_index(db, int(campaign.company_id), exclude_campaign_id=campaign.id)
+        if in_use.company_match(
+            company_domain=c.company_domain or c.company_website,
+            company_name=c.company_name,
+            email=c.email,
+        ) is not None:
+            result.skipped_duplicates += 1
+            result.errors.append(
+                f"{eid}: otra campaña de la empresa ya está prospectando a alguien de {c.company_name or 'esa empresa'}."
+            )
+            continue
+        from app.services.nexus_contact_cache import (
+            DELIVERY_DELIVERED,
+            DeliveryCheckError,
+            check_contact_delivered_to_tenant,
+        )
+
+        try:
+            delivery_status = check_contact_delivered_to_tenant(
                 db,
                 int(campaign.company_id),
                 email=c.email,
                 linkedin_url=c.linkedin_url,
                 phone=getattr(c, "phone", None),
                 whatsapp=getattr(c, "whatsapp", None) or getattr(c, "whatsapp_number", None),
-            ):
-                result.skipped_duplicates += 1
-                continue
-        except Exception:  # noqa: BLE001
-            pass
+                source_person_id=getattr(c, "source_person_id", None),
+            )
+        except DeliveryCheckError:
+            _logger.warning(
+                "delivery check failed campaign=%s skip_import=1",
+                getattr(campaign, "id", None),
+            )
+            result.skipped_missing += 1
+            result.errors.append(
+                f"{eid}: no se pudo verificar si ya está en el cliente."
+            )
+            continue
+        if delivery_status == DELIVERY_DELIVERED:
+            result.skipped_duplicates += 1
+            try:
+                from app.services.lead_sourcing.cogs_runtime_metrics import record_central_repo
+
+                record_central_repo(skipped_already_delivered=1)
+            except Exception:  # noqa: BLE001
+                pass
+            continue
         payload = to_prospect_create(c)
         try:
             p_row = persist_fn(db, campaign, payload)
+            apply_contact_verification_sources(p_row, c)
+            try:
+                from app.services import intent_signals
+
+                signals = intent_signals.build_signals(getattr(c, "company_signals", None), campaign=campaign)
+                if signals:
+                    intent_signals.save(p_row, signals)
+            except Exception:  # noqa: BLE001
+                pass
             result.imported += 1
             result.prospect_ids.append(p_row.id)
             try:
@@ -258,12 +309,21 @@ def import_people(
             except Exception:  # noqa: BLE001
                 pass
             try:
-                from app.services.nexus_contact_cache import safe_upsert_from_prospect
+                from app.services.nexus_contact_cache import upsert_contact_from_import
 
-                safe_upsert_from_prospect(
+                upsert_contact_from_import(
                     db,
-                    p_row,
                     tenant_company_id=int(campaign.company_id),
+                    campaign_id=campaign.id,
+                    prospect=p_row,
+                    employee_count=getattr(c, "employee_count", None),
+                    company_domain=getattr(c, "company_domain", None),
+                    company_country=getattr(c, "company_country", None),
+                    country_origin="person" if getattr(c, "country", None) else None,
+                    industry_origin=getattr(c, "industry_origin", None),
+                    size_origin=getattr(c, "size_origin", None),
+                    source_person_id=getattr(c, "source_person_id", None)
+                    or getattr(p_row, "source_person_id", None),
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -272,6 +332,12 @@ def import_people(
 
             if isinstance(exc, HTTPException) and exc.status_code == 409:
                 result.skipped_duplicates += 1
+                try:
+                    from app.services.lead_sourcing.cogs_runtime_metrics import record_central_repo
+
+                    record_central_repo(skipped_duplicates=1)
+                except Exception:  # noqa: BLE001
+                    pass
                 continue
             detail = getattr(exc, "detail", None) or str(exc)
             result.errors.append(f"{eid}: {detail}")

@@ -24,6 +24,21 @@ def test_latam_con_brasil_includes_br():
     assert "BR" in ctx.brave_country_codes
 
 
+def test_plain_latam_matches_prospeo_without_brazil():
+    for label in ("LATAM", "Latinoamérica", "América Latina"):
+        ctx = resolve_region_search_context(label)
+        assert ctx is not None, label
+        assert "BR" not in ctx.brave_country_codes, label
+        assert "MX" in ctx.brave_country_codes, label
+
+
+def test_explicit_brasil_is_not_treated_as_latam_minus():
+    ctx = resolve_region_search_context("Brasil")
+    assert ctx is not None
+    score, _ = score_region_alignment("Brasil", "Brazil")
+    assert score >= 70
+
+
 def test_brave_country_rotates():
     ctx = resolve_region_search_context("EMEA")
     assert brave_country_for_query(ctx, 0) == "GB"

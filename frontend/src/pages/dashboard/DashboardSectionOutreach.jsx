@@ -21,6 +21,10 @@ import {
   ZAxis,
 } from 'recharts'
 import { NX_CHART, NX_CHART_GRID, NX_CHART_LEGEND, NX_CHART_SERIES, NX_CHART_TOOLTIP, averageBy, chartAvgCaption, enrichSlicesWithPct, formatPctRate, pieTooltipWithPct } from '../../utils/chartTheme.js'
+import { ChannelFunnelTable } from '../../components/dashboard/ChannelFunnelTable.jsx'
+import { VariantFunnelTable } from '../../components/dashboard/VariantFunnelTable.jsx'
+import { MessageLearningPanel } from '../../components/dashboard/MessageLearningPanel.jsx'
+import { InboundReplyLearningPanel } from '../../components/dashboard/InboundReplyLearningPanel.jsx'
 
 export default function DashboardSectionOutreach() {
   const { data, loading, error, refresh } = useDashboardAnalytics()
@@ -57,7 +61,7 @@ export default function DashboardSectionOutreach() {
     <>
       <PageHeader
         title="Outreach"
-        description="Volumen outbound, canales y relación mensajes vs respuestas por campaña."
+        description="Volumen outbound y qué canal convierte (respuestas y reuniones)."
       />
       <AlertBanner message={error} onDismiss={() => void refresh()} />
 
@@ -104,6 +108,34 @@ export default function DashboardSectionOutreach() {
               </div>
             </div>
           ) : null}
+
+          <div className="nx-card mb-4 p-4">
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">
+              Conversión por canal
+            </p>
+            <ChannelFunnelTable rows={data?.channel_funnel ?? []} />
+          </div>
+
+          <div className="nx-card mb-4 p-4">
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">
+              Conversión por variante A/B
+            </p>
+            <VariantFunnelTable rows={data?.variant_funnel ?? []} />
+          </div>
+
+          <div className="nx-card mb-4 p-4">
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">
+              Qué está funcionando
+            </p>
+            <MessageLearningPanel rows={data?.message_learning ?? []} />
+          </div>
+
+          <div className="nx-card mb-4 p-4">
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">
+              Respuestas a inbound: qué funciona
+            </p>
+            <InboundReplyLearningPanel rows={data?.inbound_reply_learning ?? []} />
+          </div>
 
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="h-72 w-full rounded-xl border border-nx-border bg-nx-card p-4">

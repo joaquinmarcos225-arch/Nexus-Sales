@@ -12,7 +12,7 @@ class OutreachMessageRead(BaseModel):
     campaign_id: int
     sender_type: Literal["ai", "prospect", "system", "user"]
     message: str
-    channel: Literal["linkedin", "email", "whatsapp"]
+    channel: Literal["linkedin", "email", "whatsapp", "calendar", "call"]
     direction: Literal["outbound", "inbound"]
     testing: bool = Field(default=False, alias="is_testing")
     created_at: datetime
@@ -66,6 +66,10 @@ class OutreachCampaignRead(BaseModel):
     progress_note: str | None = Field(
         default=None,
         description="Último aviso operativo (búsqueda / secuencia / espera).",
+    )
+    outreach_activity_log: list[dict] | None = Field(
+        default=None,
+        description="Log de actividad de campaña para el feed live (sin depender de F5).",
     )
 
 
@@ -123,6 +127,16 @@ class FollowupPreviewRead(BaseModel):
 class ManualFollowupActionRead(BaseModel):
     ok: bool
     detail: str
+
+
+class PipelineFollowupRead(BaseModel):
+    ok: bool = True
+    prospect_id: int
+    delivery: str
+    channel: str
+    detail: str
+    credits_charged: int = 1
+    followup_count: int = 0
 
 
 class ProspectReanalysisRead(BaseModel):
@@ -194,6 +208,7 @@ class ProspectConversationWorkspaceRead(BaseModel):
     commercial_state: str = "prospeccion"
     commercial_state_label: str = "Prospección"
     commercial_state_is_testing: bool = False
+    conversation_summary: str | None = None
     messages: list[ConversationMessageRead] = Field(default_factory=list)
     meetings: list[ConversationMeetingRead] = Field(default_factory=list)
     turns: list[ConversationTurnRead] = Field(default_factory=list)

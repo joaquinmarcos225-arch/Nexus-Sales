@@ -3,28 +3,32 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.deps import get_current_user, user_session_payload
 from app.core.permissions import normalize_role, permission_codes_for_role
 from app.core.security import create_access_token, verify_password
+from app.services.support import is_nexus_support_ops
 from app.database.session import get_db
 from app.models.campaign import Campaign
 from app.models.user import User
+from app.schemas.product import ProductDocumentExtractRead
+from app.schemas.user_outreach_style import UserOutreachStyleRead, UserOutreachStyleUpdate
 from app.services import user_avatar as avatar_svc
 from app.services.password_reset import (
     confirm_password_reset,
     request_password_reset,
     verify_password_reset_code,
 )
-from app.services.support import is_nexus_support_ops
+from app.services.user_outreach_style import read_style, update_style
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    email: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=1, max_length=256)
     first_name: str = Field(min_length=1, max_length=128)
 
@@ -80,6 +84,7 @@ class AuthUserRead(BaseModel):
     permissions: list[str]
     is_support_ops: bool = False
     avatar_url: str | None = None
+    connection_alerts: list[dict] = []
     access_token: str | None = None
 
 
@@ -90,7 +95,10 @@ class LoginResponse(BaseModel):
 
 
 def _authenticate_user(db: Session, email: str, password: str) -> User:
-    user = db.scalars(select(User).where(User.email == email)).first()
+    ident = (email or "").strip()
+    user = db.scalars(
+        select(User).where(func.lower(User.email) == ident.lower())
+    ).first()
     if user is None or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Email o contraseña incorrectos")
     if not user.password_hash or not verify_password(password, user.password_hash):
@@ -109,7 +117,7 @@ def _login_response(user: User, db: Session | None = None) -> LoginResponse:
 
 @router.post("/login", response_model=LoginResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
-    email = str(payload.email).strip().lower()
+    email = str(payload.email).strip()
     user = _authenticate_user(db, email, payload.password)
     _apply_login_display_name(db, user, payload.first_name)
     db.commit()
@@ -128,6 +136,14 @@ def support_login(payload: SupportLoginRequest, db: Session = Depends(get_db)) -
             detail="Esta cuenta no pertenece al equipo de Nexus Support.",
         )
     return _login_response(user, db=db)
+
+
+@router.post("/verify-login", response_model=AuthUserRead)
+def verify_login(payload: SupportLoginRequest, db: Session = Depends(get_db)) -> AuthUserRead:
+    """Confirma mail + contraseña para apps internas (Agenda). No emite token ni muta el usuario."""
+    email = str(payload.email).strip().lower()
+    user = _authenticate_user(db, email, payload.password)
+    return AuthUserRead.model_validate(user_session_payload(user, db=db))
 
 
 @router.post("/password-reset/request")
@@ -195,6 +211,54 @@ def delete_my_avatar(
     db.commit()
     db.refresh(user)
     return AuthUserRead.model_validate(user_session_payload(user, db=db))
+
+
+@router.get("/me/outreach-style", response_model=UserOutreachStyleRead)
+def get_my_outreach_style(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserOutreachStyleRead:
+    """Mi estilo — solo afecta mensajes de campañas donde vos sos el seller."""
+    return read_style(db, int(user.id))
+
+
+@router.patch("/me/outreach-style", response_model=UserOutreachStyleRead)
+def update_my_outreach_style(
+    payload: UserOutreachStyleUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserOutreachStyleRead:
+    updated = update_style(db, int(user.id), payload)
+    db.commit()
+    return updated
+
+
+@router.post(
+    "/me/outreach-style/extract-example",
+    response_model=ProductDocumentExtractRead,
+)
+async def extract_my_outreach_style_example(
+    user: User = Depends(get_current_user),
+    file: UploadFile = File(...),
+) -> ProductDocumentExtractRead:
+    """Extrae texto de documento o captura (PDF, DOCX, TXT, JPG, PNG…) para Mi estilo."""
+    from app.services.product_document_extract import DocumentExtractError, extract_document_text
+
+    data = await file.read()
+    try:
+        extracted = extract_document_text(
+            filename=file.filename or "ejemplo",
+            data=data,
+            content_type=file.content_type,
+        )
+    except DocumentExtractError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
+    return ProductDocumentExtractRead(
+        text=extracted.text,
+        filename=extracted.filename,
+        format=extracted.format,
+        chars=extracted.chars,
+    )
 
 
 @router.get("/permissions")

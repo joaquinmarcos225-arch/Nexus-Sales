@@ -4,7 +4,8 @@
  * Inyectado por background con chrome.scripting (world: MAIN).
  */
 (() => {
-  const READER_VER = 67
+  const READER_VER = 69
+  const VOICE_NOTE_PLACEHOLDER = '[Mandó una nota de voz]'
   if (globalThis.__NEXUS_WA_STORE_READER_VER__ === READER_VER) return
   globalThis.__NEXUS_WA_STORE_READER_VER__ = READER_VER
   globalThis.__NEXUS_WA_STORE_READER__ = true
@@ -218,16 +219,30 @@
   }
 
   function msgBody(msg) {
-    if (!msg) return ''
-    const t = String(msg.type || '')
-    if (t && t !== 'chat' && t !== 'text') {
-      // Ignorar media pura por ahora (paso 1 = texto).
-      if (!msg.body && !msg.caption) return ''
-    }
-    const body = String(msg.body || msg.caption || msg.text || '')
+    const meta = msgMeta(msg)
+    return meta?.text || ''
+  }
+
+  /** Texto + flag de nota de voz (para que el background baje el audio y el backend lo transcriba). */
+  function msgMeta(msg) {
+    if (!msg) return null
+    const type = String(msg.type || '')
+    const isAudio = type === 'ptt' || type === 'audio'
+    let text = String(msg.body || msg.caption || msg.text || '')
       .replace(/\s+/g, ' ')
       .trim()
-    return body.slice(0, 500)
+    if (!text && isAudio) text = VOICE_NOTE_PLACEHOLDER
+    if (!text) return null
+    // Otras medias (foto/video/doc) sin caption: se ignoran, igual que antes.
+    if (type && type !== 'chat' && type !== 'text' && !isAudio && !msg.body && !msg.caption) {
+      return null
+    }
+    return {
+      text: text.slice(0, 500),
+      audio: isAudio,
+      msgId: String(msg?.id?._serialized || msg?.id?.id || ''),
+      dur: Number(msg.duration || 0) || 0,
+    }
   }
 
   function isFromMe(msg) {
@@ -273,49 +288,57 @@
     return msgs
   }
 
-  function extractInboundAfterOut(msgs, outboundHint) {
+  // Reloj de la PC vs. hora del servidor de WhatsApp.
+  const CLOCK_SKEW_MS = 2 * 60 * 1000
+
+  /**
+   * Solo mensajes del prospecto posteriores a nuestro envío: por hora (since) si la conocemos,
+   * si no, los que vienen después de nuestro último mensaje en el chat. Nunca mensajes viejos.
+   */
+  function extractInboundAfterOut(msgs, sinceMs) {
     if (!Array.isArray(msgs) || !msgs.length) return []
     const ordered = msgs
-      .map((m) => ({
-        fromMe: isFromMe(m),
-        text: msgBody(m),
-        t: Number(m.t || m.timestamp || 0) || 0,
-      }))
-      .filter((m) => m.text)
+      .map((m) => {
+        const meta = msgMeta(m)
+        if (!meta?.text) return null
+        return {
+          fromMe: isFromMe(m),
+          text: meta.text,
+          audio: Boolean(meta.audio),
+          msgId: meta.msgId || '',
+          dur: meta.dur || 0,
+          t: Number(m.t || m.timestamp || 0) || 0,
+        }
+      })
+      .filter(Boolean)
       .sort((a, b) => a.t - b.t)
 
     if (!ordered.length) return []
-    let lastOut = -1
-    const hint = String(outboundHint || '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase()
-      .slice(0, 40)
+    if (ordered[ordered.length - 1]?.fromMe) return []
 
+    const since = Number(sinceMs || 0) || 0
+    const pick = (list) =>
+      list.map((m) => ({
+        text: m.text,
+        audio: Boolean(m.audio),
+        msgId: m.msgId || '',
+        dur: m.dur || 0,
+      }))
+
+    if (since > 0) {
+      return pick(
+        ordered
+          .filter((m) => !m.fromMe && m.t > 0 && m.t * 1000 >= since - CLOCK_SKEW_MS)
+          .slice(-3),
+      )
+    }
+
+    let lastOut = -1
     for (let i = 0; i < ordered.length; i += 1) {
       if (ordered[i].fromMe) lastOut = i
-      if (hint && ordered[i].fromMe && ordered[i].text.toLowerCase().includes(hint.slice(0, 24))) {
-        lastOut = i
-      }
     }
-    if (ordered[ordered.length - 1]?.fromMe) return []
-    const slice = lastOut >= 0 ? ordered.slice(lastOut + 1) : ordered.slice(-2)
-    return slice.filter((m) => !m.fromMe && m.text).map((m) => m.text).slice(-3)
-  }
-
-  /** Si hay unreadCount, tomar últimos inbound aunque el orden fromMe falle. */
-  function extractByUnread(chat, msgs) {
-    const unread = Number(chat?.unreadCount || chat?.unread_count || 0)
-    if (unread < 1) return []
-    const ordered = (msgs || [])
-      .map((m) => ({
-        fromMe: isFromMe(m),
-        text: msgBody(m),
-        t: Number(m.t || m.timestamp || 0) || 0,
-      }))
-      .filter((m) => m.text && !m.fromMe)
-      .sort((a, b) => a.t - b.t)
-    return ordered.slice(-Math.min(3, Math.max(1, unread))).map((m) => m.text)
+    if (lastOut < 0) return []
+    return pick(ordered.slice(lastOut + 1).filter((m) => !m.fromMe).slice(-3))
   }
 
   function matchWatchToChat(watch, chat, contactsByPhone) {
@@ -433,27 +456,18 @@
         msgs = msgsOfChat(chat)
       }
 
-      let texts = extractInboundAfterOut(msgs, w.outboundText || '')
-      if (!texts.length) texts = extractByUnread(chat, msgs)
-      // Último recurso: último mensaje no-fromMe del chat (si no es eco del outbound).
-      if (!texts.length && msgs.length) {
-        const ordered = msgs
-          .map((m) => ({
-            fromMe: isFromMe(m),
-            text: msgBody(m),
-            t: Number(m.t || m.timestamp || 0) || 0,
-          }))
-          .filter((m) => m.text)
-          .sort((a, b) => a.t - b.t)
-        const last = ordered[ordered.length - 1]
-        if (last && !last.fromMe) texts = [last.text]
-      }
+      const items = extractInboundAfterOut(msgs, w.since)
 
-      for (const text of texts) {
+      for (const item of items) {
+        const text = typeof item === 'string' ? item : String(item?.text || '')
+        if (!text) continue
         diag.inbound += 1
         rows.push({
           phone: digits(w.phone) || chatUserDigits(chat) || '',
           text,
+          audio: Boolean(item?.audio),
+          msgId: String(item?.msgId || ''),
+          dur: Number(item?.dur || 0) || 0,
           prospectId: Number(w.prospectId || 0) || undefined,
           source: 'wa-store',
         })

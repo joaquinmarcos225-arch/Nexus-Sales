@@ -8,15 +8,16 @@ export default function ExtensionPrivacyPage() {
         <h1 className="mt-2 text-3xl font-bold text-slate-950">
           Política de privacidad de la extensión
         </h1>
-        <p className="mt-2 text-sm text-slate-500">Última actualización: 14 de agosto de 2026</p>
+        <p className="mt-2 text-sm text-slate-500">Última actualización: 2 de octubre de 2026</p>
 
         <div className="mt-8 space-y-7 text-sm leading-relaxed">
           <section>
             <h2 className="text-lg font-semibold text-slate-950">Finalidad</h2>
             <p className="mt-2">
               Nexus Sales — Outreach Assist conecta la aplicación Nexus con WhatsApp Web para que
-              un usuario autenticado abra conversaciones, copie mensajes preparados y confirme
-              manualmente las acciones realizadas. LinkedIn se opera mediante apertura de perfiles
+              un usuario autenticado abra conversaciones, copie mensajes preparados, confirme
+              manualmente las acciones realizadas y registre en Nexus las respuestas de los
+              prospectos que ya contactó. LinkedIn se opera mediante apertura de perfiles
               y confirmación humana; la extensión no obtiene grados de conexión ni lee
               automáticamente el inbox.
             </p>
@@ -29,6 +30,12 @@ export default function ExtensionPrivacyPage() {
               <li>Identificadores de prospectos y números necesarios para abrir WhatsApp Web.</li>
               <li>
                 Estado de tareas asistidas y mensajes que el usuario decide registrar en Nexus.
+              </li>
+              <li>
+                Mensajes recibidos en WhatsApp Web, únicamente en chats individuales cuyo número
+                corresponde a un prospecto que la empresa ya contactó desde Nexus, y solo los
+                posteriores a ese primer contacto. No se leen grupos, otros chats ni contactos
+                personales.
               </li>
               <li>Telemetría técnica mínima para diagnosticar errores de la integración.</li>
             </ul>
@@ -48,7 +55,8 @@ export default function ExtensionPrivacyPage() {
             <h2 className="text-lg font-semibold text-slate-950">Permisos del navegador</h2>
             <p className="mt-2">
               La extensión solicita acceso a Nexus Sales, su API y WhatsApp Web para el flujo
-              asistido iniciado por el usuario. No realiza envíos silenciosos ni instala software
+              asistido iniciado por el usuario y para registrar las respuestas de esos prospectos
+              mientras WhatsApp Web está abierto. No realiza envíos silenciosos ni instala software
               adicional. LinkedIn se abre desde la aplicación Nexus con un clic humano; este
               paquete de Chrome no lee el inbox ni el grado de conexión.
             </p>

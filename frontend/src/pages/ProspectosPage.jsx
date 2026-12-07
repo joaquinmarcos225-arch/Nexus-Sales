@@ -37,6 +37,7 @@ import {
   pipelineChipToneClass,
   testingBadgeClass,
 } from '../utils/commercialUi.js'
+import { ProspectStoredChannels } from '../components/prospects/ProspectStoredChannels.jsx'
 
 const OWNERSHIP_FILTER_OPTIONS = [
   { value: '', label: 'Todos (ownership)' },
@@ -175,6 +176,7 @@ export default function ProspectosPage() {
         p.email,
         p.linkedin_url,
         p.phone,
+        p.whatsapp,
         p.owner_name,
         p.owner_team_name,
         ownershipStatusLabel(p.ownership_status),
@@ -401,7 +403,7 @@ export default function ProspectosPage() {
         <>
           {commercialSummary ? (
             <PageSection
-              title="Pipeline comercial"
+              title="Base comercial"
               description="Tocá un chip para filtrar la tabla."
               defaultOpen={false}
               className="mb-4"
@@ -476,7 +478,7 @@ export default function ProspectosPage() {
                         <td className="px-3 py-3 text-nx-ink">{p.company_name || '—'}</td>
                         <td className="px-3 py-3">
                           <p className="font-medium text-nx-ink">{p.name || '—'}</p>
-                          <p className="text-xs text-nx-subtle">{p.email || '—'}</p>
+                          <ProspectStoredChannels prospect={p} className="mt-0.5" />
                         </td>
                         <td className="px-3 py-3">
                           <span

@@ -84,8 +84,11 @@ def test_build_campaign_sourcing_status_complete():
     db.get.return_value = campaign
 
     with patch(
-        "app.services.campaign_prospects.count_campaign_prospects",
+        "app.services.campaign_prospects.get_campaign_prospects_found_total",
         return_value=10,
+    ), patch(
+        "app.services.campaign_prospects.count_campaign_prospects",
+        return_value=8,
     ), patch(
         "app.services.lead_sourcing.sourcing_efficiency.is_sourcing_stalled",
         return_value=(False, None),

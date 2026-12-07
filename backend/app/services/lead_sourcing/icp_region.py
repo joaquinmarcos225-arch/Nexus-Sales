@@ -161,7 +161,16 @@ def _is_empty_region(value: str | None) -> bool:
 
 def _latam_variant(raw: str) -> str | None:
     low = raw.lower()
-    if not any(x in low for x in ("latam", "latin america", "latinoam")):
+    if not any(
+        x in low
+        for x in (
+            "latam",
+            "latin america",
+            "latinoam",
+            "america latina",
+            "américa latina",
+        )
+    ):
         return None
     if "+" in raw or " más " in f" {low} " or " mas " in f" {low} ":
         return "plus"
@@ -169,7 +178,8 @@ def _latam_variant(raw: str) -> str | None:
         return "minus"
     if "brasil" in low or "brazil" in low:
         return "plus"
-    return "plus"
+    # Ambiguo «LATAM» / «Latinoamérica»: misma lista que Prospeo/Explorar (sin Brasil).
+    return "minus"
 
 
 def resolve_region_search_context(region: str | None) -> RegionSearchContext | None:
@@ -348,6 +358,130 @@ def text_has_conflicting_country(text: str | None, campaign_region: str | None) 
     return False
 
 
+_SPANISH_COUNTRY_NAMES: dict[str, str] = {
+    "espana": "Spain",
+    "brasil": "Brazil",
+    "estados unidos": "United States",
+    "eeuu": "United States",
+    "ee.uu": "United States",
+    "ee uu": "United States",
+    "reino unido": "United Kingdom",
+    "inglaterra": "United Kingdom",
+    "alemania": "Germany",
+    "francia": "France",
+    "italia": "Italy",
+    "paises bajos": "Netherlands",
+    "holanda": "Netherlands",
+    "irlanda": "Ireland",
+    "suecia": "Sweden",
+    "suiza": "Switzerland",
+    "belgica": "Belgium",
+    "republica dominicana": "Dominican Republic",
+    "japon": "Japan",
+    "nueva zelanda": "New Zealand",
+    "sudafrica": "South Africa",
+    "emiratos arabes": "United Arab Emirates",
+}
+
+# Ciudades sin ambigüedad de país (no «Córdoba», «Valencia», «San José»).
+_CITY_COUNTRIES: dict[str, str] = {
+    "buenos aires": "Argentina",
+    "caba": "Argentina",
+    "capital federal": "Argentina",
+    "rosario": "Argentina",
+    "mendoza": "Argentina",
+    "cdmx": "Mexico",
+    "ciudad de mexico": "Mexico",
+    "guadalajara": "Mexico",
+    "monterrey": "Mexico",
+    "bogota": "Colombia",
+    "medellin": "Colombia",
+    "santiago de chile": "Chile",
+    "lima": "Peru",
+    "montevideo": "Uruguay",
+    "quito": "Ecuador",
+    "guayaquil": "Ecuador",
+    "asuncion": "Paraguay",
+    "santo domingo": "Dominican Republic",
+    "sao paulo": "Brazil",
+    "rio de janeiro": "Brazil",
+    "madrid": "Spain",
+    "barcelona": "Spain",
+    "lisboa": "Portugal",
+    "lisbon": "Portugal",
+    "london": "United Kingdom",
+    "londres": "United Kingdom",
+    "berlin": "Germany",
+    "paris": "France",
+    "amsterdam": "Netherlands",
+    "dublin": "Ireland",
+    "toronto": "Canada",
+    "miami": "United States",
+    "new york": "United States",
+    "nueva york": "United States",
+    "san francisco": "United States",
+    "sydney": "Australia",
+    "tokyo": "Japan",
+    "mumbai": "India",
+}
+
+_SOUTH_AMERICA = ("Argentina", "Chile", "Uruguay", "Paraguay", "Bolivia", "Peru", "Ecuador", "Colombia", "Venezuela", "Brazil")
+_CENTRAL_AMERICA = ("Costa Rica", "Panama", "Guatemala", "Honduras", "El Salvador", "Nicaragua")
+_EUROPE = (
+    "Spain", "Portugal", "United Kingdom", "Ireland", "France", "Germany", "Italy", "Netherlands",
+    "Belgium", "Switzerland", "Austria", "Sweden", "Norway", "Denmark", "Finland", "Poland",
+    "Czechia", "Czech Republic", "Greece", "Romania", "Hungary",
+)
+_REGION_WORD_COUNTRIES: dict[str, tuple[str, ...]] = {
+    "europa": _EUROPE,
+    "europe": _EUROPE,
+    "norteamerica": ("United States", "Canada"),
+    "north america": ("United States", "Canada"),
+    "america del norte": ("United States", "Canada"),
+    "centroamerica": _CENTRAL_AMERICA,
+    "central america": _CENTRAL_AMERICA,
+    "america central": _CENTRAL_AMERICA,
+    "sudamerica": _SOUTH_AMERICA,
+    "suramerica": _SOUTH_AMERICA,
+    "south america": _SOUTH_AMERICA,
+    "america del sur": _SOUTH_AMERICA,
+    "cono sur": ("Argentina", "Chile", "Uruguay", "Paraguay"),
+    "asia": ("India", "China", "Japan", "South Korea", "Singapore", "Philippines", "Indonesia", "Malaysia", "Thailand", "Vietnam"),
+}
+
+
+def _term_in(term: str, blob: str) -> bool:
+    return re.search(rf"(?<![a-z]){re.escape(term)}(?![a-z])", blob) is not None
+
+
+def region_countries(text: str | None) -> set[str]:
+    """Países que nombra un texto libre de región/ubicación (castellano o inglés, ciudades, regiones)."""
+    from app.services.lead_sourcing.location_check import _norm as _loc_norm, countries_in
+
+    blob = _loc_norm(text)
+    if not blob:
+        return set()
+    found = set(countries_in(blob))
+    for table in (_SPANISH_COUNTRY_NAMES, _CITY_COUNTRIES):
+        for term, country in table.items():
+            if _term_in(term, blob):
+                found.add(country)
+    for term, countries in _REGION_WORD_COUNTRIES.items():
+        if _term_in(term, blob):
+            found.update(countries)
+    return found
+
+
+def _icp_region_countries(ctx: RegionSearchContext) -> set[str]:
+    wanted: set[str] = set()
+    for name in ctx.country_names:
+        wanted |= region_countries(name)
+    for code in ctx.brave_country_codes:
+        if code in _ISO_COUNTRY_LABELS:
+            wanted.add(_ISO_COUNTRY_LABELS[code])
+    return wanted
+
+
 def score_region_alignment(
     campaign_region: str | None,
     prospect_country: str | None,
@@ -389,5 +523,10 @@ def score_region_alignment(
 
     if ctx.label.upper() == pc.upper() and len(pc) == 2:
         return 100, "Código país coincide con ICP"
+
+    wanted = _icp_region_countries(ctx)
+    have = region_countries(prospect_country)
+    if wanted and have & wanted:
+        return 100, f"País del prospecto en región ICP ({ctx.label})"
 
     return 0, f"País fuera de región ICP ({ctx.label})"

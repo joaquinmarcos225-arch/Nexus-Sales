@@ -116,6 +116,10 @@ def build_conversation_workspace(
     conv_state = getattr(prospect, "conversation_state", None) or "sin_conversacion"
     commercial = pcs.commercial_fields(prospect, db=db, include_testing=include_testing)
 
+    from app.services.conversation_summary import ensure_conversation_summary
+
+    summary = ensure_conversation_summary(db, prospect)
+
     return {
         "prospect_id": prospect.id,
         "prospect_name": prospect.name,
@@ -123,6 +127,8 @@ def build_conversation_workspace(
         "prospect_email": prospect.email,
         "conversation_state": conv_state,
         "conversation_state_label": conversation_state_label(conv_state),
+        "conversation_summary": summary or None,
+        "conversation_summary_updated_at": getattr(prospect, "conversation_summary_updated_at", None),
         **commercial,
         "messages": messages,
         "meetings": meetings,

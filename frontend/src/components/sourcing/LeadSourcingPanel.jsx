@@ -446,6 +446,16 @@ function LeadSourcingPanelInner({ campaignId, campaign, freeze = false, onImport
                   phone: p.phone,
                   whatsapp_number: p.whatsapp_number || p.whatsapp,
                   phone_source: p.phone_source,
+                  has_phone: Boolean(
+                    p.has_phone ||
+                      p.has_mobile ||
+                      p.phone ||
+                      p.whatsapp_number ||
+                      p.whatsapp ||
+                      String(p.phone_source || '')
+                        .toLowerCase()
+                        .endsWith('available'),
+                  ),
                   outreach_ready: isOutreachReady(p),
                   linkedin_valid: hasRealLinkedInUrl(p.linkedin_url),
                   missing_fields: [],

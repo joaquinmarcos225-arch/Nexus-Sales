@@ -1445,6 +1445,9 @@ async function handleWhatsAppInboundDetected({
   message,
   whatsappMessageId,
   prospectId: prospectIdHint,
+  audioBase64 = null,
+  audioMime = null,
+  prepareReplyDraft = true,
 }) {
   const auth = await getAuth()
   if (!auth) {
@@ -1503,17 +1506,23 @@ async function handleWhatsAppInboundDetected({
   }
 
   // Registrar inbound + generar borrador de réplica → cola WhatsApp assisted.
+  // Si viene audio_base64, el backend transcribe y reemplaza el placeholder.
+  const inboundBody = {
+    message: text,
+    whatsapp_message_id: whatsappMessageId || null,
+    prepare_reply_draft: Boolean(prepareReplyDraft),
+  }
+  if (audioBase64) {
+    inboundBody.audio_base64 = audioBase64
+    inboundBody.audio_mime = audioMime || 'audio/ogg; codecs=opus'
+  }
   const res = await fetch(`${auth.apiBaseUrl}/prospects/${prospectId}/whatsapp-inbound`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${auth.token}`,
     },
-    body: JSON.stringify({
-      message: text,
-      whatsapp_message_id: whatsappMessageId || null,
-      prepare_reply_draft: true,
-    }),
+    body: JSON.stringify(inboundBody),
   })
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
@@ -1990,7 +1999,8 @@ async function armOpenWhatsApp({ sendUrl, prospectId, message, phoneDigits, pros
       prospectId: pid,
       phoneDigits: digits,
       prospectName: name,
-      skipAutoPaste: true,
+      // Content script también puede pegar si MAIN falla (claim evita doble).
+      skipAutoPaste: false,
     })
     void armWhatsAppInboundWatchBurst()
   }
@@ -2116,7 +2126,8 @@ async function pasteWhatsAppMainWorldOnce(tabId, text) {
     const injected = await chrome.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
-      func: (msg) => {
+      func: async (msg) => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
         const el =
           document.querySelector('#main footer [contenteditable="true"][data-lexical-editor="true"]') ||
           document.querySelector('#main footer [contenteditable="true"][role="textbox"]') ||
@@ -2130,6 +2141,7 @@ async function pasteWhatsAppMainWorldOnce(tabId, text) {
             .trim()
             .toLowerCase()
         const wantN = norm(msg)
+        const readCur = () => String(el.innerText || el.textContent || '')
         const looksComplete = (raw) => {
           const c = norm(raw)
           if (!c || !wantN) return false
@@ -2142,36 +2154,64 @@ async function pasteWhatsAppMainWorldOnce(tabId, text) {
             c.includes(wantN.slice(0, Math.min(40, wantN.length)))
           )
         }
-        el.focus()
-        try {
-          document.execCommand('selectAll', false, undefined)
-          document.execCommand('delete', false, undefined)
-        } catch {
-          /* ignore */
+        const arm = () => {
+          try {
+            el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }))
+            el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }))
+            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }))
+          } catch {
+            /* ignore */
+          }
+          try {
+            el.focus()
+          } catch {
+            /* ignore */
+          }
         }
-        try {
+        const clear = () => {
+          arm()
+          try {
+            document.execCommand('selectAll', false, undefined)
+            document.execCommand('delete', false, undefined)
+          } catch {
+            /* ignore */
+          }
+        }
+        const dispatchPaste = () => {
           const dt = new DataTransfer()
           dt.setData('text/plain', msg)
           dt.setData('text', msg)
-          el.dispatchEvent(
-            new ClipboardEvent('paste', {
-              clipboardData: dt,
-              bubbles: true,
-              cancelable: true,
-            }),
-          )
-        } catch {
-          /* try insertText below */
+          let ev
+          try {
+            ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt })
+          } catch {
+            ev = new Event('paste', { bubbles: true, cancelable: true })
+          }
+          try {
+            Object.defineProperty(ev, 'clipboardData', { get: () => dt, configurable: true })
+          } catch {
+            /* ignore */
+          }
+          el.dispatchEvent(ev)
         }
-        if (looksComplete(el.innerText || el.textContent || '')) return true
+
+        clear()
+        await sleep(50)
+        arm()
+        dispatchPaste()
+        await sleep(150)
+        if (looksComplete(readCur())) return true
+
+        clear()
+        await sleep(50)
+        arm()
         try {
-          document.execCommand('selectAll', false, undefined)
-          document.execCommand('delete', false, undefined)
           document.execCommand('insertText', false, msg)
         } catch {
           return false
         }
-        return looksComplete(el.innerText || el.textContent || '')
+        await sleep(120)
+        return looksComplete(readCur())
       },
       args: [want],
     })
@@ -2922,7 +2962,7 @@ async function injectWaNotificationHook(tabId) {
 const WA_CONFIG_KEY = 'nexusWaExtConfig'
 const WA_CONFIG_AT_KEY = 'nexusWaExtConfigAt'
 const WA_CONFIG_TTL_MS = 60 * 60 * 1000
-const EXT_VERSION = '0.18.74'
+const EXT_VERSION = '0.18.75'
 
 /** Lee config OTA (JSON only). Cache 1h. */
 async function fetchWaExtConfig(force = false) {
@@ -2970,6 +3010,111 @@ async function postWaExtTelemetry(payload) {
 }
 
 /** Lee inbound de chats vigilados vía Store interno (MAIN), sin abrir chats. */
+const WA_AUDIO_MAX_BYTES = 6 * 1024 * 1024
+const WA_AUDIO_MAX_DURATION_S = 600
+
+/** MAIN world: baja y desencripta una nota de voz. Solo se usa si el row es audio. */
+async function downloadWhatsAppAudioMain(msgId, maxBytes) {
+  const tryRequire = (modId) => {
+    try {
+      return typeof window.require === 'function' ? window.require(modId) : null
+    } catch {
+      return null
+    }
+  }
+  const modelsOf = (col) => {
+    if (!col) return []
+    try {
+      if (typeof col.getModelsArray === 'function') return col.getModelsArray() || []
+    } catch {
+      /* ignore */
+    }
+    if (Array.isArray(col.models)) return col.models
+    if (col._models) return Object.values(col._models)
+    return []
+  }
+  const collections = tryRequire('WAWebCollections')
+  let msg = null
+  try {
+    msg = collections?.Msg?.get?.(msgId) || null
+  } catch {
+    msg = null
+  }
+  if (!msg) {
+    for (const chat of modelsOf(collections?.Chat)) {
+      msg = modelsOf(chat?.msgs).find((m) => String(m?.id?._serialized || '') === msgId) || null
+      if (msg) break
+    }
+  }
+  if (!msg) return { ok: false, error: 'msg_not_found' }
+
+  const mime = String(msg.mimetype || 'audio/ogg; codecs=opus')
+  let buffer = null
+
+  try {
+    if (typeof msg.downloadMedia === 'function') {
+      await msg.downloadMedia({ downloadEvenIfExpensive: true, rmr: true })
+    }
+  } catch {
+    /* ignore: seguimos con blob / DownloadManager */
+  }
+
+  try {
+    const blob = msg.mediaData?.mediaBlob
+    const raw = blob?.forceToBlob ? blob.forceToBlob() : blob?._blob || blob || null
+    if (raw && typeof raw.arrayBuffer === 'function') buffer = await raw.arrayBuffer()
+  } catch {
+    buffer = null
+  }
+  if (!buffer) {
+    const dm =
+      tryRequire('WAWebDownloadManager')?.downloadManager ||
+      tryRequire('WAWebDownloadManager')?.default?.downloadManager ||
+      null
+    if (!dm?.downloadAndMaybeDecrypt) return { ok: false, error: 'no_download_manager' }
+    if (!msg.directPath || !msg.mediaKey) return { ok: false, error: 'no_media_keys' }
+    try {
+      buffer = await dm.downloadAndMaybeDecrypt({
+        directPath: msg.directPath,
+        encFilehash: msg.encFilehash,
+        filehash: msg.filehash,
+        mediaKey: msg.mediaKey,
+        mediaKeyTimestamp: msg.mediaKeyTimestamp,
+        type: msg.type,
+        signal: new AbortController().signal,
+      })
+    } catch (err) {
+      return { ok: false, error: `download_failed: ${String(err?.message || err).slice(0, 80)}` }
+    }
+  }
+  if (!buffer) return { ok: false, error: 'empty_audio' }
+  const bytes = new Uint8Array(buffer)
+  if (!bytes.length || bytes.length > maxBytes) return { ok: false, error: 'audio_size' }
+  let bin = ''
+  const CHUNK = 0x8000
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK))
+  }
+  return { ok: true, base64: btoa(bin), mime }
+}
+
+async function fetchWhatsAppAudioFromTab(tabId, msgId, durationS) {
+  if (!msgId) return null
+  if (durationS && Number(durationS) > WA_AUDIO_MAX_DURATION_S) return null
+  try {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: downloadWhatsAppAudioMain,
+      args: [msgId, WA_AUDIO_MAX_BYTES],
+    })
+    const res = injected?.[0]?.result
+    return res?.ok ? { base64: res.base64, mime: res.mime } : null
+  } catch {
+    return null
+  }
+}
+
 async function readWhatsAppStoreWatched(tabId, watchList) {
   const id = Number(tabId || 0)
   if (!id) return { ok: false, error: 'no_tab', rows: [] }
@@ -2982,6 +3127,7 @@ async function readWhatsAppStoreWatched(tabId, watchList) {
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 240),
+      since: Number(w?.since || 0) || 0,
     }))
     .filter((w) => w.phone.length >= 8 || w.prospectId || w.name)
   if (!watches.length) return { ok: true, rows: [], diag: { emptyWatch: true } }
@@ -3239,11 +3385,19 @@ async function pollWhatsAppTabsForInbound() {
             )
             const ours = String(w?.outboundText || stored?.nexusWaLastOutboundText || '')
             if (isTextEchoOfOutbound(text, ours)) continue
+            // Audio: bajamos el ogg solo en esta rama; si falla, queda el placeholder y sin borrador.
+            let audioPayload = null
+            if (row.audio && row.msgId) {
+              audioPayload = await fetchWhatsAppAudioFromTab(tab.id, row.msgId, row.dur)
+            }
             await handleWhatsAppInboundDetected({
               phoneDigits: rowPhone || w?.phone || '',
               message: text,
-              whatsappMessageId: null,
+              whatsappMessageId: row.msgId ? `wa-web:${row.msgId}`.slice(0, 128) : null,
               prospectId: row.prospectId || w?.prospectId || null,
+              audioBase64: audioPayload?.base64 || null,
+              audioMime: audioPayload?.mime || null,
+              prepareReplyDraft: !row.audio || Boolean(audioPayload),
             })
           }
         }

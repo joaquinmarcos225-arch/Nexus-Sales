@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { MailboxHealthCard } from './MailboxHealthCard.jsx'
 import { QueueDayHeader } from './QueueDayHeader.jsx'
 
 function itemKey(item) {
@@ -17,8 +18,29 @@ function formatSentAt(iso) {
   }
 }
 
+const KIND_LOOK = {
+  sent: {
+    action: 'Mail enviado a',
+    badge: 'Enviado',
+    badgeClass: 'bg-orange-50 text-orange-900 ring-orange-200',
+    card: 'border-orange-200/80 bg-white ring-1 ring-orange-100',
+  },
+  reply: {
+    action: 'Respondimos a',
+    badge: 'Respondimos',
+    badgeClass: 'bg-emerald-50 text-emerald-900 ring-emerald-200',
+    card: 'border-emerald-200/80 bg-white ring-1 ring-emerald-100',
+  },
+  inbound: {
+    action: 'Te respondió',
+    badge: 'Recibido',
+    badgeClass: 'bg-sky-50 text-sky-900 ring-sky-200',
+    card: 'border-sky-200/80 bg-sky-50/30 ring-1 ring-sky-100',
+  },
+}
+
 /**
- * Cola Mail — notificación de mails enviados (sin acciones de envío).
+ * Cola Mail — mails enviados, respuestas del prospecto y nuestras respuestas (sin acciones de envío).
  * Tocar la card despliega asunto + cuerpo.
  */
 export function MailSentQueue({
@@ -27,6 +49,7 @@ export function MailSentQueue({
   pendingTotal = 0,
   limit = null,
   remainingToday = null,
+  mailbox = null,
 }) {
   const [expandedId, setExpandedId] = useState(null)
 
@@ -38,9 +61,12 @@ export function MailSentQueue({
 
   if (!items.length && !pendingTotal) {
     return (
-      <p className="rounded-lg border border-dashed border-orange-200 bg-orange-50/40 px-3 py-4 text-center text-[12px] text-nx-muted">
-        Todavía no se envió ningún mail en esta campaña.
-      </p>
+      <div className="space-y-3">
+        <MailboxHealthCard mailbox={mailbox} />
+        <p className="rounded-lg border border-dashed border-orange-200 bg-orange-50/40 px-3 py-4 text-center text-[12px] text-nx-muted">
+          Todavía no se envió ningún mail en esta campaña.
+        </p>
+      </div>
     )
   }
 
@@ -53,13 +79,14 @@ export function MailSentQueue({
     const id = itemKey(item)
     const expanded = Number(expandedId) === id
     const sentLabel = formatSentAt(item.sent_at)
+    const look = KIND_LOOK[item.kind] || KIND_LOOK.sent
 
     return (
       <article
         className={[
           'flex flex-col rounded-xl border p-2.5 shadow-sm transition-shadow',
           'min-h-[5.5rem]',
-          'border-orange-200/80 bg-white ring-1 ring-orange-100',
+          look.card,
           expanded ? 'shadow-md ring-2 ring-orange-300/50' : 'hover:shadow-md',
         ].join(' ')}
       >
@@ -70,6 +97,7 @@ export function MailSentQueue({
           onClick={() => openOnly(id)}
         >
           <div className="min-w-0 flex-1">
+            <p className="text-[10px] font-medium text-nx-muted">{look.action}</p>
             <p className="truncate text-sm font-semibold leading-tight text-nx-ink">
               {item.prospect_name}
             </p>
@@ -83,8 +111,8 @@ export function MailSentQueue({
             ) : null}
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
-            <span className="rounded-full bg-orange-50 px-2 py-0.5 text-[10px] font-semibold text-orange-900 ring-1 ring-orange-200">
-              Enviado
+            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ${look.badgeClass}`}>
+              {look.badge}
             </span>
             {sentLabel ? (
               <span className="text-[10px] tabular-nums text-nx-muted">{sentLabel}</span>
@@ -145,6 +173,7 @@ export function MailSentQueue({
 
   return (
     <div className="space-y-4">
+      <MailboxHealthCard mailbox={mailbox} />
       {limit != null ? (
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-nx-muted">
           <span className="rounded-full bg-orange-50 px-2.5 py-1 font-medium text-orange-950 ring-1 ring-orange-200">
@@ -190,7 +219,7 @@ export function MailSentQueue({
 
       {items.length ? (
         <div>
-          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">Enviados</h3>
+          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">Mails</h3>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
             {items.map((item) => (
               <ItemCard key={`mail-${itemKey(item)}`} item={item} />

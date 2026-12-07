@@ -83,11 +83,30 @@ def auto_people_limit(remaining_slots: int) -> int:
 
 
 def brave_search_limits(*, n_region_locs: int = 1) -> tuple[int, int]:
-    """(max_queries, per_query_limit) — cap bajo para no quemar Brave."""
+    """(max_queries, per_query_limit) — L6: cap bajo (≤2) para COGS Brave."""
     n_locs = max(1, int(n_region_locs))
-    max_q = min(5, max(3, 2 + n_locs // 2))
-    per_query = 6
+    max_q = min(2, max(1, 1 + (n_locs // 4)))
+    per_query = 5
     return max_q, per_query
+
+
+def search_pages_for_need(*, exclude_pressure: int = 0) -> tuple[int, ...]:
+    """L5: páginas Prospeo search-person. Default 1; 2 solo con mucha presión de exclusiones."""
+    pressure = max(0, int(exclude_pressure))
+    if pressure >= 12:
+        return (1, 2, 3)
+    if pressure >= 5:
+        return (1, 2)
+    return (1,)
+
+
+def search_cap_for_need(*, limit: int, exclude_pressure: int = 0) -> int:
+    """L5: techo de personas crudas a juntar antes de filtrar/fit."""
+    need = max(1, int(limit))
+    pressure = max(0, int(exclude_pressure))
+    # Antes: limit*2 .. limit*3+pressure (hasta 120). Ahora más chato.
+    base = max(need + 2, min(40, need * 2 + min(pressure, 8)))
+    return int(base)
 
 
 def _stall_blob(meta: dict[str, Any]) -> dict[str, Any]:
@@ -207,7 +226,10 @@ def build_campaign_sourcing_status(
 ) -> dict[str, Any]:
     """Estado legible para UI: cupo, pausa por créditos o stall ICP."""
     from app.models.campaign import Campaign
-    from app.services.campaign_prospects import count_campaign_prospects
+    from app.services.campaign_prospects import (
+        count_campaign_prospects,
+        get_campaign_prospects_found_total,
+    )
     from app.services.provider_guard import sourcing_providers_blocked
 
     campaign = db.get(Campaign, int(campaign_id))
@@ -223,13 +245,15 @@ def build_campaign_sourcing_status(
             "target": 0,
             "remaining": 0,
             "quota_met": True,
+            "active": count_campaign_prospects(db, int(campaign_id)),
         }
 
     current = (
         max(0, int(imported_count))
         if imported_count is not None
-        else count_campaign_prospects(db, int(campaign_id))
+        else get_campaign_prospects_found_total(db, int(campaign_id), campaign=campaign)
     )
+    active = count_campaign_prospects(db, int(campaign_id))
     remaining = max(0, target - current)
     quota_met = current >= target
 
@@ -274,6 +298,7 @@ def build_campaign_sourcing_status(
         "target": target,
         "remaining": remaining,
         "quota_met": quota_met,
+        "active": active,
         "stalled": bool(stalled or stall.get("stalled")),
         "provider_blocked": bool(blocked),
         "provider_block_reason": block_reason,

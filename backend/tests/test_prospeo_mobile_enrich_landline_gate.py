@@ -31,6 +31,7 @@ def test_decide_enrich_allows_masked_mobile_preview():
     person = {
         "person_id": "p2",
         "mobile": {"mobile": "+54 9 11 2**-****", "revealed": False},
+        "email": {"email": "a@b.com", "revealed": True},
     }
     assert pp.preview_looks_like_mobile("+54 9 11 2**-****") is True
     assert pp.decide_enrich_mobile(person, want_mobile=True) is True

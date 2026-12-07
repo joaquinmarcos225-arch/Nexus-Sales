@@ -19,6 +19,10 @@ from app.services.lead_sourcing.company_relevance import (
 )
 from app.services.lead_sourcing.company_search_classifier import classify_company_hit
 from app.services.lead_sourcing.company_search_queries import build_company_search_queries
+from app.services.lead_sourcing.firmographics import (
+    annotate_companies_for_icp,
+    extract_brave_observed_industry,
+)
 from app.services.lead_sourcing.icp_intelligence import parse_company_icp
 from app.services.lead_sourcing.icp_region import (
     brave_country_for_query,
@@ -170,6 +174,11 @@ class WebSearchCompanyProvider(CompanySearchProvider):
                 )
                 ext = hashlib.sha256(classified.url.encode()).hexdigest()[:16]
                 display = classified.normalized_name or classified.name
+                observed_industry = extract_brave_observed_industry(
+                    title=title,
+                    snippet=snippet,
+                    campaign_industry=campaign.target_industry,
+                )
                 raw_candidates.append(
                     CompanyCandidateRead(
                         external_id=f"websearch-{ext}",
@@ -177,7 +186,9 @@ class WebSearchCompanyProvider(CompanySearchProvider):
                         name=display,
                         website_url=classified.url,
                         # País solo si hay evidencia en snippet/título/URL (no hint rotativo).
-                        industry=None,
+                        # Industria solo si el contenido la nombra; no se copia el ICP de la query.
+                        industry=observed_industry,
+                        industry_origin="brave" if observed_industry else None,
                         country=inferred_country,
                         city=None,
                         result_kind=classified.kind.value,
@@ -198,6 +209,12 @@ class WebSearchCompanyProvider(CompanySearchProvider):
             for c in merged
             if passes_web_search_company_row(c, min_relevance=relevance_floor)
         ]
+        companies = annotate_companies_for_icp(
+            companies,
+            campaign_industry=campaign.target_industry,
+            campaign_company_size=campaign.target_company_size,
+            drop_contradictory=True,
+        )
         directories = [
             c
             for c in merged

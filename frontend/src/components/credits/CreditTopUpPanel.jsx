@@ -6,13 +6,14 @@ import { AlertBanner } from '../AlertBanner.jsx'
 import { isCompanyAdmin, normalizeRole, ROLES } from '../../data/navigation.js'
 import { formatContactCredits } from '../../utils/format.js'
 import {
+  createCreditPurchaseCheckout,
   fetchCreditPacks,
   fetchCreditPacksInfo,
   requestCreditPurchase,
 } from '../../utils/api.js'
 
 /**
- * Self-serve top-up: elige paquete → solicitud a Nexus Support → Ops acredita tras pago.
+ * Self-serve top-up: elige paquete → checkout MP/Stripe o solicitud a Soporte.
  */
 export function CreditTopUpPanel({ availableBalance = 0, className = '' }) {
   const { companyId } = useCompany()
@@ -26,11 +27,14 @@ export function CreditTopUpPanel({ availableBalance = 0, className = '' }) {
   const [selected, setSelected] = useState('m')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [busyMode, setBusyMode] = useState(null)
   const [error, setError] = useState(null)
   const [success, setSuccess] = useState(null)
 
   const threshold = Number(info?.low_credit_threshold) || 10
   const low = Number(availableBalance) <= threshold
+  const checkoutAvailable = Boolean(info?.checkout_available)
+  const preferredProvider = info?.preferred_provider || 'mercadopago'
 
   useEffect(() => {
     let cancelled = false
@@ -60,9 +64,10 @@ export function CreditTopUpPanel({ availableBalance = 0, className = '' }) {
 
   const selectedPack = packs.find((p) => p.key === selected)
 
-  const submit = useCallback(async () => {
+  const submitSupport = useCallback(async () => {
     if (!companyId || !selectedPack) return
     setBusy(true)
+    setBusyMode('support')
     setError(null)
     setSuccess(null)
     try {
@@ -72,8 +77,42 @@ export function CreditTopUpPanel({ availableBalance = 0, className = '' }) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setBusy(false)
+      setBusyMode(null)
     }
   }, [companyId, selectedPack])
+
+  const submitCheckout = useCallback(async () => {
+    if (!companyId || !selectedPack) return
+    setBusy(true)
+    setBusyMode('checkout')
+    setError(null)
+    setSuccess(null)
+    try {
+      const res = await createCreditPurchaseCheckout(
+        companyId,
+        selectedPack.key,
+        preferredProvider,
+      )
+      if (res?.activated) {
+        setSuccess(
+          res.message ||
+            `Paquete acreditado: ${formatContactCredits(res.credits || selectedPack.credits)}.`,
+        )
+        return
+      }
+      const url = res?.checkout_url
+      if (url) {
+        window.location.href = url
+        return
+      }
+      setError('No se recibió URL de checkout.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+      setBusyMode(null)
+    }
+  }, [companyId, selectedPack, preferredProvider])
 
   if (loading) {
     return <p className="text-sm text-nx-muted">Cargando paquetes…</p>
@@ -111,15 +150,17 @@ export function CreditTopUpPanel({ availableBalance = 0, className = '' }) {
       {success ? (
         <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-950">
           <p>{success}</p>
-          {info?.payment_instructions ? (
+          {info?.payment_instructions && busyMode === 'support' ? (
             <p className="mt-2 text-xs opacity-90">{info.payment_instructions}</p>
           ) : null}
-          <Link
-            to="/soporte"
-            className="mt-3 inline-flex rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
-          >
-            Ver conversación en Soporte
-          </Link>
+          {busyMode === 'support' ? (
+            <Link
+              to="/soporte"
+              className="mt-3 inline-flex rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+            >
+              Ver conversación en Soporte
+            </Link>
+          ) : null}
         </div>
       ) : null}
 
@@ -161,16 +202,39 @@ export function CreditTopUpPanel({ availableBalance = 0, className = '' }) {
 
           {selectedPack ? (
             <div className="mt-4 flex flex-wrap items-center gap-3">
+              {checkoutAvailable ? (
+                <button
+                  type="button"
+                  disabled={busy || !companyId}
+                  onClick={() => void submitCheckout()}
+                  className="rounded-lg bg-nx-brand px-4 py-2 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  {busy && busyMode === 'checkout'
+                    ? 'Redirigiendo…'
+                    : `Pagar ahora · USD ${selectedPack.price_usd}`}
+                </button>
+              ) : null}
               <button
                 type="button"
                 disabled={busy || !companyId}
-                onClick={() => void submit()}
-                className="rounded-lg bg-nx-ink px-4 py-2 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                onClick={() => void submitSupport()}
+                className={[
+                  'rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50',
+                  checkoutAvailable
+                    ? 'border border-nx-border bg-white text-nx-ink hover:bg-nx-bg/50'
+                    : 'bg-nx-ink text-white hover:opacity-90',
+                ].join(' ')}
               >
-                {busy ? 'Enviando…' : `Solicitar ${selectedPack.label} · USD ${selectedPack.price_usd}`}
+                {busy && busyMode === 'support'
+                  ? 'Enviando…'
+                  : checkoutAvailable
+                    ? 'Solicitar por Soporte'
+                    : `Solicitar ${selectedPack.label} · USD ${selectedPack.price_usd}`}
               </button>
               <p className="text-[11px] text-nx-muted">
-                Enviamos la solicitud a Nexus Support. Acreditamos tras confirmar el pago.
+                {checkoutAvailable
+                  ? 'Pago con tarjeta acredita automáticamente. Soporte queda como alternativa manual.'
+                  : 'Enviamos la solicitud a Nexus Support. Acreditamos tras confirmar el pago.'}
               </p>
             </div>
           ) : null}

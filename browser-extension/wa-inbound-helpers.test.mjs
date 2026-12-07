@@ -73,15 +73,9 @@ function extractInboundAfterOurOutbound(ordered) {
   for (let i = 0; i < ordered.length; i += 1) {
     if (ordered[i].kind === 'out') lastOut = i
   }
+  if (lastOut < 0) return []
   if (ordered[ordered.length - 1]?.kind === 'out') return []
   const out = []
-  if (lastOut < 0) {
-    const last = ordered[ordered.length - 1]
-    if (last?.kind === 'in' && last.text) {
-      out.push({ text: last.text.slice(0, 500), phone: last.phone || '' })
-    }
-    return out
-  }
   for (const row of ordered.slice(lastOut + 1)) {
     if (row.kind !== 'in' || !row.text) continue
     out.push({ text: row.text.slice(0, 500), phone: row.phone || '' })
@@ -141,6 +135,40 @@ const msgs = [
 const got = extractInboundAfterOurOutbound(msgs)
 assert(got.length === 2 && got[1].text.includes('15'), 'inbounds after outbound')
 assert(extractInboundAfterOurOutbound([...msgs, { kind: 'out', text: 'Dale' }]).length === 0, 'no inbound if we spoke last')
+assert(
+  extractInboundAfterOurOutbound([{ kind: 'in', text: 'Mensaje de hace meses' }]).length === 0,
+  'without our message in view, old inbound is never taken',
+)
+
+// Mirror of wa-store-reader.js extractInboundAfterOut (since en ms, t en segundos).
+const CLOCK_SKEW_MS = 2 * 60 * 1000
+function storeInboundAfterOut(ordered, sinceMs) {
+  if (!ordered.length || ordered[ordered.length - 1].fromMe) return []
+  if (sinceMs > 0) {
+    return ordered
+      .filter((m) => !m.fromMe && m.t > 0 && m.t * 1000 >= sinceMs - CLOCK_SKEW_MS)
+      .map((m) => m.text)
+      .slice(-3)
+  }
+  let lastOut = -1
+  ordered.forEach((m, i) => {
+    if (m.fromMe) lastOut = i
+  })
+  if (lastOut < 0) return []
+  return ordered.slice(lastOut + 1).filter((m) => !m.fromMe).map((m) => m.text).slice(-3)
+}
+const sentAt = 1_760_000_000_000
+const chat = [
+  { fromMe: false, text: 'Mensaje viejo de marzo', t: sentAt / 1000 - 90 * 86400 },
+  { fromMe: true, text: 'Hola, te escribo de Nexus', t: sentAt / 1000 },
+  { fromMe: false, text: 'Dale, contame', t: sentAt / 1000 + 3 * 86400 },
+]
+assert(
+  JSON.stringify(storeInboundAfterOut(chat, sentAt)) === JSON.stringify(['Dale, contame']),
+  'store: only replies after our send',
+)
+assert(storeInboundAfterOut(chat.slice(0, 1), sentAt).length === 0, 'store: old message alone is ignored')
+assert(storeInboundAfterOut(chat.slice(0, 1), 0).length === 0, 'store: no send time and no outbound → nothing')
 
 console.log('wa-inbound-helpers.test.mjs: ok')
 

@@ -48,12 +48,19 @@ class WhatsAppInboundRegisterBody(BaseModel):
         default=True,
         description="Si False, solo persiste el inbound (sin generar borrador de réplica).",
     )
+    audio_base64: str | None = Field(
+        default=None,
+        max_length=12_000_000,
+        description="Nota de voz en base64 (extensión WhatsApp Web) para transcribir.",
+    )
+    audio_mime: str | None = Field(default=None, max_length=80)
 
 
 class WhatsAppInboundRegisterRead(BaseModel):
     ok: bool = True
     inserted: bool = False
     duplicate: bool = False
+    upgraded: bool = False
     sequence_paused: bool = False
     reply_draft_ready: bool = False
     reply_draft: str | None = None
@@ -106,3 +113,7 @@ class WhatsAppAssistQueueRead(BaseModel):
     remaining_today: int = 0
     hidden_by_cap: int = 0
     days: list[WhatsAppAssistDayBucket] = Field(default_factory=list)
+    automation_native: bool = Field(
+        default=False,
+        description="True si la cola manual está off (envío Meow/API automático).",
+    )

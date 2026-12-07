@@ -44,3 +44,11 @@ export function stripAutoReplyMarker(text) {
   }
   return body
 }
+
+/** Quita prefijos de canal ([WhatsApp · respuesta real], [LinkedIn · enviado por SDR], …). */
+export function stripChannelMarker(text) {
+  return stripAutoReplyMarker(text)
+    .replace(/^\[[^\]]+\]\s*/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}

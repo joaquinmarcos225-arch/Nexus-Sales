@@ -64,9 +64,8 @@ def test_begin_enrich_marks_searching_when_missing_channels():
     assert out["enriching"] is True
     assert p.channel_enrich_status == STATUS_SEARCHING
     assert p.channel_enrich_deadline_at is not None
-    assert "email" in (p.channel_enrich_message or "").lower() or "whatsapp" in (
-        p.channel_enrich_message or ""
-    ).lower()
+    msg = (p.channel_enrich_message or "").lower()
+    assert "email" in msg or "gmail" in msg or "whatsapp" in msg or "linkedin" in msg
 
 
 def test_begin_enrich_skips_when_nothing_missing():

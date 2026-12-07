@@ -73,30 +73,31 @@ Delivery guarda `status` (default `delivered`) y `outcome` opcional (replied/mee
 ### Investigación progresiva (paso 5)
 
 - **Import / enrich:** sin Brave ni brief profundo.
-- **Primer compose (día 1):** `light` = caché + fetch sitio; **Brave** solo si light vacío y prospecto vale la pena (score ≥72 o campaña WA).
-- **Follow-ups (día >1):** reusa brief guardado (`research_skipped` en métricas).
-- Override: `NEXUS_RESEARCH_DEPTH=light|full|crm|skip`, `NEXUS_RESEARCH_ESCALATE_BRAVE=0`.
+- **Primer compose (día 1, sin brief previo):** `light` = caché snippets (7d) + fetch sitio público; **sin Brave** en el camino normal (`allow_brave=False`).
+- **Escalada Brave (opt-in):** solo con `NEXUS_RESEARCH_ESCALATE_BRAVE=1` si light quedó vacío y el prospecto vale la pena (score ≥72 o campaña WA).
+- **Follow-ups / re-compose con brief:** reusa notes (`research_skipped` en métricas); **sin brief:** brief CRM honesto (`dato no confirmado`), sin web automática.
+- Override rollback: `NEXUS_RESEARCH_DEPTH=skip` desactiva investigación al compose.
 
-## Planes vigentes (precio fijo · cupo = precio / 0,50)
+## Planes vigentes (sep 2026)
 
-| Plan | Precio USD | Créditos / mes | $/crédito | COGS lista (0,30) | COGS efectivo (~0,20) | Margen efectivo |
-|------|------------|----------------|-----------|-------------------|------------------------|-----------------|
-| Starter | **$300** | **600** | $0,50 | $180 | **~$120** | **~$180** |
-| Growth | **$500** | **1.000** | $0,50 | $300 | **~$200** | **~$300** |
-| Scaler | **$700** | **1.400** | $0,50 | $420 | **~$280** | **~$420** |
-| Elite | **$900** | **1.800** | $0,50 | $540 | **~$360** | **~$540** |
-| Customized | a medida | a medida | **$0,50** | ~$0,30 | **~$0,20** | **~$0,30** |
+1 crédito = 1 secuencia mail+WA+LI. COGS modelado ~**$0,15**/crédito (peak WA enrich ~$0,28).
 
-Ops sigue presupuestando tools con COGS lista (~0,30) por seguridad; el efectivo se valida con `/health/cogs-metrics`.
+| Plan | Precio USD | Créditos / mes | $/crédito | COGS (~0,15) | Margen |
+|------|------------|----------------|-----------|--------------|--------|
+| Starter | **$300** | **600** | $0,50 | ~$90 | **~$210** |
+| Growth | **$500** | **1.000** | $0,50 | ~$150 | **~$350** |
+| Scaler | **$700** | **2.000** | $0,35 | ~$300 | **~$400** |
+| Elite | **$900** | **3.000** | $0,30 | ~$450 | **~$450** |
+| Customized | a medida | a medida | $0,50 (&lt;600) / cotización (&gt;Elite) | ~$0,15×n | ≥~$200 |
 
-### Prospeo detrás de cada plan (triple canal, peor caso ÷12)
+### Prospeo detrás de cada plan (orden de magnitud, amortizado)
 
-| Plan | ≈ créditos Prospeo / mes | ≈ USD Prospeo |
-|------|--------------------------|---------------|
-| Starter 600 | ~7.200 | ~$176 |
-| Growth 1.000 | ~12.000 | ~$294 |
-| Scaler 1.400 | ~16.800 | ~$412 |
-| Elite 1.800 | ~21.600 | ~$529 |
+| Plan | ≈ créditos Prospeo / mes (×6) | ≈ USD Prospeo (@$0,0245) |
+|------|-------------------------------|--------------------------|
+| Starter 600 | ~3.600 | ~$88 |
+| Growth 1.000 | ~6.000 | ~$147 |
+| Scaler 2.000 | ~12.000 | ~$294 |
+| Elite 3.000 | ~18.000 | ~$441 |
 
 Con lazy mobile, el gasto Prospeo real suele ser **menor** (solo quien llega a WA o no traía número en search).
 

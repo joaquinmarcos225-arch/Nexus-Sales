@@ -25,7 +25,7 @@ export const COMMERCIAL_FILTER_OPTIONS = [
 /** Chips del pipeline CRM (orden visual). Tones: zinc | red | black. */
 export const COMMERCIAL_PIPELINE_CHIPS = [
   { key: 'prospeccion', summaryKey: 'prospeccion', label: 'Prospección', tone: 'zinc' },
-  { key: 'interesado', summaryKey: 'interesados', label: 'Interesados', tone: 'red' },
+  { key: 'interesado', summaryKey: 'interesados', label: 'Interesados', tone: 'emerald' },
   {
     key: 'reunion_pendiente',
     summaryKey: 'reuniones_pendientes',
@@ -53,7 +53,7 @@ export function commercialStateBadgeClass(state) {
   const key = String(state || 'prospeccion').toLowerCase()
   const map = {
     prospeccion: 'bg-zinc-100 text-zinc-700 ring-zinc-500/20',
-    interesado: 'bg-red-50 text-red-800 ring-red-600/20',
+    interesado: 'bg-emerald-50 text-emerald-900 ring-emerald-600/25',
     reunion_pendiente: 'bg-red-50/80 text-zinc-900 ring-red-400/25',
     reunion_agendada: 'bg-zinc-900 text-white ring-zinc-900/30',
     no_prioridad: 'bg-zinc-100 text-zinc-800 ring-zinc-500/20',
@@ -85,15 +85,15 @@ export function pipelineChipToneClass(tone, active = false) {
     black: active
       ? 'bg-black text-white ring-black'
       : 'bg-zinc-900 text-zinc-100 ring-zinc-800 hover:bg-zinc-800',
-    // aliases legacy → paleta unificada
-    emerald: null,
+    emerald: active
+      ? 'bg-emerald-700 text-white ring-emerald-700'
+      : 'bg-emerald-50 text-emerald-900 ring-emerald-600/20 hover:bg-emerald-100',
     indigo: null,
     violet: null,
     teal: null,
     orange: null,
     amber: null,
   }
-  map.emerald = map.red
   map.indigo = map.redSoft
   map.violet = map.black
   map.teal = map.red

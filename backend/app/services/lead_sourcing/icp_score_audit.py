@@ -13,6 +13,7 @@ from app.services.lead_sourcing.prospeo_contact_validation import (
     is_directory_host,
     is_forbidden_email,
 )
+from app.services.lead_sourcing.fit_refinement import refine_fit_score
 from app.services.lead_sourcing.role_alignment import best_icp_role_match
 
 
@@ -32,60 +33,52 @@ def _score_country(prospect_country: str | None, campaign_country: str | None) -
     return score_region_alignment(campaign_country, prospect_country)
 
 
-def _score_industry(prospect_industry: str | None, campaign_industry: str | None) -> tuple[int, str]:
+def _dim_rank_score(status: str | None, reason: str) -> tuple[int, str]:
+    from app.services.lead_sourcing.icp_import_gate import _FIRMO_STATUS_SCORE
+
+    if status is None:
+        return 0, reason
+    return int(_FIRMO_STATUS_SCORE.get(status, 0)), reason
+
+
+def _score_industry(
+    prospect_industry: str | None,
+    campaign_industry: str | None,
+    *,
+    origin: str | None = None,
+) -> tuple[int, str]:
+    """Ranking de industria: mismos estados que el clasificador, no substring del ICP."""
     if not _icp_active(campaign_industry):
         return 0, "ICP industria no configurado"
-    pi = _norm(prospect_industry)
-    ci = _norm(campaign_industry)
-    if not pi:
-        return 0, "Industria del contacto/empresa desconocida"
-    if not ci:
-        return 0, "ICP industria vacío"
-    if pi == ci:
-        return 100, "Industria coincide"
-    if ci in pi or pi in ci:
-        return 75, "Industria parcialmente alineada"
-    ci_tokens = {t for t in re.split(r"[\s,/\-]+", ci) if len(t) > 2}
-    hits = sum(1 for t in ci_tokens if t in pi)
-    if ci_tokens and hits:
-        ratio = hits / len(ci_tokens)
-        if ratio >= 0.5:
-            return int(40 + ratio * 50), f"Industria: {hits}/{len(ci_tokens)} términos ICP"
-    return 0, "Industria no alineada"
+    from app.services.lead_sourcing.firmographics import assess_company_firmographics
+
+    firm = assess_company_firmographics(
+        campaign_industry=campaign_industry,
+        industry=prospect_industry,
+        industry_origin=origin,
+    )
+    return _dim_rank_score(firm.industry.status, firm.industry.reason)
 
 
 def _score_company_size(
     company_size: str | None,
     employee_count: int | None,
     campaign_size: str | None,
+    *,
+    origin: str | None = None,
 ) -> tuple[int, str]:
+    """Ranking de tamaño: mismos estados que el clasificador (1000+ es intervalo)."""
     if not _icp_active(campaign_size):
         return 0, "ICP tamaño no configurado"
-    blob = " ".join(
-        filter(
-            None,
-            [
-                _norm(company_size),
-                str(employee_count) if employee_count is not None else "",
-            ],
-        )
+    from app.services.lead_sourcing.firmographics import assess_company_firmographics
+
+    firm = assess_company_firmographics(
+        campaign_company_size=campaign_size,
+        company_size=company_size,
+        employee_count=employee_count,
+        size_origin=origin,
     )
-    if not blob.strip():
-        return 0, "Tamaño de empresa desconocido"
-    cs = _norm(campaign_size)
-    if cs in blob or blob in cs:
-        return 100, "Tamaño alineado"
-    size_tokens = re.findall(r"\d+", cs)
-    emp_tokens = re.findall(r"\d+", blob)
-    if size_tokens and emp_tokens:
-        target = int(size_tokens[0])
-        actual = int(emp_tokens[0])
-        if target and abs(actual - target) / max(target, 1) <= 0.35:
-            return 85, "Tamaño numérico cercano al ICP"
-    for hint in ("startup", "enterprise", "mid", "pequeñ", "mediana", "grande"):
-        if hint in cs and hint in blob:
-            return 80, f"Segmento '{hint}' alineado"
-    return 0, "Tamaño no alineado con ICP"
+    return _dim_rank_score(firm.size.status, firm.size.reason)
 
 
 def _score_role(prospect_role: str | None, campaign_role: str | None) -> tuple[int, str]:
@@ -140,6 +133,8 @@ def compute_icp_score_breakdown(
     prospect_role: str | None,
     company_size: str | None = None,
     employee_count: int | None = None,
+    industry_origin: str | None = None,
+    size_origin: str | None = None,
     email: str | None = None,
     linkedin_url: str | None = None,
     company_domain: str | None = None,
@@ -150,10 +145,14 @@ def compute_icp_score_breakdown(
     Score ICP a nivel contacto (no solo empresa).
     El rol tiene peso alto; mismatch fuerte limita el score final.
     """
-    industry_score, industry_note = _score_industry(prospect_industry, campaign_industry)
+    industry_score, industry_note = _score_industry(
+        prospect_industry, campaign_industry, origin=industry_origin
+    )
     role_score, role_note = _score_role(prospect_role, campaign_role)
     country_score, country_note = _score_country(prospect_country, campaign_country)
-    size_score, size_note = _score_company_size(company_size, employee_count, campaign_company_size)
+    size_score, size_note = _score_company_size(
+        company_size, employee_count, campaign_company_size, origin=size_origin
+    )
     additional_score, additional_note = _score_additional_signals(
         email=email,
         linkedin_url=linkedin_url,
@@ -208,6 +207,36 @@ def compute_icp_score_breakdown(
             )
             final = capped
 
+    refined, refine_notes = refine_fit_score(
+        final,
+        prospect_role=prospect_role,
+        campaign_role=campaign_role if _icp_active(campaign_role) else None,
+        prospect_industry=prospect_industry,
+        campaign_industry=campaign_industry if _icp_active(campaign_industry) else None,
+        email=email,
+        linkedin_url=linkedin_url,
+    )
+    if refined != final:
+        notes.append(f"Ajuste fino {final}% → {refined}%: " + " · ".join(refine_notes))
+        final = refined
+
+    from app.services.lead_sourcing.firmographics import assess_company_firmographics
+
+    firm = assess_company_firmographics(
+        campaign_industry=campaign_industry,
+        campaign_company_size=campaign_company_size,
+        industry=prospect_industry,
+        industry_origin=industry_origin,
+        company_size=company_size,
+        employee_count=employee_count,
+        size_origin=size_origin,
+    )
+    if firm.contradicts_icp and final >= 70:
+        notes.append(
+            f"Tope por contradicción firmográfica: {final}% → 69% ({firm.combined_reason})"
+        )
+        final = 69
+
     if legacy_compatibility_score is not None and legacy_compatibility_score > final + 15:
         notes.append(
             f"Score legacy ({legacy_compatibility_score}%) sobrevaloraba el contacto "
@@ -250,6 +279,8 @@ def breakdown_from_profile_and_campaign(
         prospect_role=person.role if person else None,
         company_size=getattr(row, "company_size", None) if row else (company.size if company else None),
         employee_count=getattr(row, "employee_count", None) if row else None,
+        industry_origin=getattr(row, "industry_origin", None) if row else None,
+        size_origin=getattr(row, "size_origin", None) if row else None,
         email=person.email if person else None,
         linkedin_url=person.linkedin_url if person else None,
         company_domain=company.domain if company else None,

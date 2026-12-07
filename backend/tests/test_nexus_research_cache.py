@@ -36,6 +36,20 @@ def test_outreach_snippets_cache_key_normalizes():
     assert outreach_snippets_cache_key(mode="b2b", company_name="—", country=None) is None
 
 
+def test_outreach_snippets_prefers_domain_key():
+    from app.services.nexus_research_cache import outreach_snippets_cache_keys
+
+    keys = outreach_snippets_cache_keys(
+        mode="b2b",
+        company_name="Acme SA",
+        country="AR",
+        company_domain="www.acme.com",
+    )
+    assert keys[0].startswith("outreach_snippets:v2:")
+    assert "acme.com" in keys[0]
+    assert any(k.startswith("outreach_snippets:v1:") for k in keys)
+
+
 def test_research_cache_hit_miss_and_ttl():
     db = _session()
     key = outreach_snippets_cache_key(mode="b2b", company_name="Acme", country="AR")

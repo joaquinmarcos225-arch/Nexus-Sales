@@ -44,10 +44,30 @@ def _schedule_individual_kickoffs_background(
 
             for pid in ids:
                 prospect = db.get(Prospect, pid)
-                if prospect is None or prospect.sequence_started_at is not None:
+                if prospect is None:
+                    continue
+                from app.services.manual_sequence_kickoff import (
+                    _prospect_has_delivered_sequence_touch,
+                )
+
+                if (
+                    prospect.sequence_started_at is not None
+                    and _prospect_has_delivered_sequence_touch(prospect, campaign)
+                ):
                     continue
                 try:
-                    kickoff_individual_sequence_for_prospect(
+                    who = prospect.name or prospect.email or prospect.phone or f"#{pid}"
+                    try:
+                        camp_row = db.get(Campaign, campaign_id)
+                        mseq._append_log(
+                            camp_row,
+                            f"Mandando el primer toque a {who}…",
+                            kind="sequence",
+                        )
+                        db.commit()
+                    except Exception:  # noqa: BLE001
+                        db.rollback()
+                    out = kickoff_individual_sequence_for_prospect(
                         db,
                         actor=actor,
                         campaign=campaign,
@@ -55,14 +75,51 @@ def _schedule_individual_kickoffs_background(
                         wait_for_enrich=False,
                     )
                     db.commit()
+                    who = prospect.name or prospect.email or prospect.phone or f"#{pid}"
+                    summary = (out.get("message") or "").strip()
+                    if out.get("whatsapp_sent"):
+                        line = f"Secuencia de {who} iniciada: WhatsApp enviado."
+                    elif out.get("linkedin_assisted"):
+                        line = f"Secuencia de {who} iniciada: LinkedIn en cola."
+                    elif out.get("gmail_sent"):
+                        line = f"Secuencia de {who} iniciada: email enviado."
+                    elif out.get("waiting_calendar"):
+                        line = f"Secuencia de {who} iniciada: primer toque queda para el calendario."
+                    else:
+                        line = f"Secuencia de {who} iniciada. {summary}".strip()
+                    try:
+                        from app.services import multichannel_sequence as mseq
+
+                        camp_row = db.get(Campaign, campaign_id)
+                        mseq._append_log(camp_row, line, kind="sequence")
+                        db.commit()
+                    except Exception:  # noqa: BLE001
+                        db.rollback()
                 except Exception as exc:  # noqa: BLE001
                     db.rollback()
+                    reason = str(getattr(exc, "detail", None) or exc)[:300]
                     _logger.warning(
                         "[campaign-activation] bg kickoff failed campaign=%s prospect=%s: %s",
                         campaign_id,
                         pid,
-                        str(getattr(exc, "detail", None) or exc)[:300],
+                        reason,
                     )
+                    try:
+                        from app.services import multichannel_sequence as mseq
+                        from app.services.manual_sequence_kickoff import _humanize_kickoff_failure
+
+                        campaign = db.get(Campaign, campaign_id)
+                        prospect = db.get(Prospect, pid)
+                        who = (prospect.name or prospect.email or prospect.phone) if prospect else f"#{pid}"
+                        human = _humanize_kickoff_failure(reason)
+                        mseq._append_log(
+                            campaign,
+                            f"No se pudo iniciar la secuencia de {who}: {human}",
+                            kind="info",
+                        )
+                        db.commit()
+                    except Exception:  # noqa: BLE001
+                        db.rollback()
         finally:
             db.close()
 
@@ -120,11 +177,66 @@ def activate_campaign(db: Session, campaign_id: int) -> dict[str, Any]:
 
     gmail_ok = seller_has_gmail(db, campaign.company_id, int(campaign.seller_id))
 
+    from app.services.postergados_campaign import is_postergados_campaign
+
+    if is_postergados_campaign(campaign):
+        # Solo reanuda re-contactos y reactivaciones: sin búsqueda, sin Prospeo, sin día 1.
+        campaign.status = CampaignStatus.running.value
+        campaign.automation_paused = False
+        if getattr(campaign, "updated_at", None) is not None:
+            campaign.updated_at = datetime.now(UTC)
+        seq = _get_or_create_sequence(db, campaign_id)
+        seq.is_running = True
+        mseq._append_log(campaign, "Postergados en marcha: re-contactos y reactivaciones reanudados.", kind="sequence")
+        return {
+            "ok": True,
+            "sequence": seq,
+            "campaign": campaign,
+            "gmail_connected": gmail_ok,
+            "contacted_now": 0,
+            "drafts": 0,
+            "sent": 0,
+            "skipped": 0,
+            "errors": 0,
+            "error_messages": [],
+            "used_gmail": gmail_ok,
+            "simulated": False,
+            "sourcing_ran": False,
+            "sourcing_queued": False,
+            "defer_sourcing": False,
+            "sourcing_imported": 0,
+            "sourcing_quota_met": False,
+            "sourcing_prospect_count_after": 0,
+            "sourcing_prospect_count_target": 0,
+            "sourcing_message": None,
+            "channel_enrich_pending": 0,
+        }
+
     sourcing: dict[str, Any] = {}
     defer_sourcing = False
     from app.services.manual_sequence_kickoff import is_individual_container_campaign
+    from app.services.prospect_base_campaign import is_prospect_base_campaign
 
-    if is_individual_container_campaign(campaign):
+    if is_prospect_base_campaign(campaign):
+        count = 0
+        try:
+            from app.services.campaign_prospects import count_campaign_prospects
+
+            count = count_campaign_prospects(db, campaign.id)
+        except Exception:  # noqa: BLE001
+            count = 0
+        sourcing = {
+            "ran": False,
+            "skipped": True,
+            "ok": True,
+            "reason": "prospect_base",
+            "imported": 0,
+            "prospect_count_before": count,
+            "prospect_count_after": count,
+            "prospect_count_target": int(campaign.prospect_count or 0),
+            "message": "Base de prospectos: sin búsqueda ni secuencia automática.",
+        }
+    elif is_individual_container_campaign(campaign):
         # Ya tiene el prospecto cargado a mano: solo secuencia de envíos, sin buscar más.
         count = 0
         try:
@@ -200,14 +312,18 @@ def activate_campaign(db: Session, campaign_id: int) -> dict[str, Any]:
         from app.models.enums import ProspectStatus
         from app.models.prospect import Prospect
         from app.models.user import User
-        from app.services.manual_sequence_kickoff import kickoff_individual_sequence_for_prospect
+        from app.services.manual_sequence_kickoff import (
+            _prospect_has_delivered_sequence_touch,
+            kickoff_individual_sequence_for_prospect,
+        )
 
         actor = db.get(User, int(campaign.seller_id)) if campaign.seller_id else None
         # Manuales pueden quedar not_compatible por ICP vacío: igual hay que arrancarlos.
-        pending = db.scalars(
+        # También retomar si quedó sequence_started_at de un kickoff fallido (sin toque entregado).
+
+        candidates = db.scalars(
             select(Prospect).where(
                 Prospect.campaign_id == campaign.id,
-                Prospect.sequence_started_at.is_(None),
                 Prospect.status.notin_(
                     [
                         ProspectStatus.not_interested.value,
@@ -217,6 +333,12 @@ def activate_campaign(db: Session, campaign_id: int) -> dict[str, Any]:
                 ),
             )
         ).all()
+        pending = [
+            p
+            for p in candidates
+            if p.sequence_started_at is None
+            or not _prospect_has_delivered_sequence_touch(p, campaign)
+        ]
 
         # Antes de kickoff: arrancar búsqueda de canales faltantes si hace falta.
         enrich_id_set: set[int] = set()
@@ -239,7 +361,10 @@ def activate_campaign(db: Session, campaign_id: int) -> dict[str, Any]:
                         enrich_ids.append(int(prospect.id))
                     continue
                 meta = begin_manual_channel_enrich(
-                    db, prospect, sequence_plan=plan if isinstance(plan, dict) else None
+                    db,
+                    prospect,
+                    sequence_plan=plan if isinstance(plan, dict) else None,
+                    campaign=campaign,
                 )
                 if meta.get("enriching"):
                     enrich_ids.append(int(prospect.id))
@@ -359,7 +484,10 @@ def activate_campaign(db: Session, campaign_id: int) -> dict[str, Any]:
                         enrich_ids.append(int(prospect.id))
                     continue
                 meta = begin_manual_channel_enrich(
-                    db, prospect, sequence_plan=plan if isinstance(plan, dict) else None
+                    db,
+                    prospect,
+                    sequence_plan=plan if isinstance(plan, dict) else None,
+                    campaign=campaign,
                 )
                 if meta.get("enriching"):
                     enrich_ids.append(int(prospect.id))

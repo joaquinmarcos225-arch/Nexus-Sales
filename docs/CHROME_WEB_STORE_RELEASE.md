@@ -59,12 +59,14 @@ El empaquetador:
 **Nombre:** Nexus Sales — Outreach Assist
 
 **Resumen (132 caracteres máx):**
-Asiste outreach iniciado en Nexus Sales: abre WhatsApp Web, pega el mensaje preparado y confirma el envío con un clic humano.
+Outreach de Nexus Sales en WhatsApp Web: pega el mensaje preparado, confirma el envío y registra las respuestas del prospecto.
 
 **Descripción detallada:**
 Nexus Sales — Outreach Assist is the Chrome companion for CostGuard's Nexus Sales product.
 
 A signed-in seller starts a task in Nexus. The extension opens WhatsApp Web, fills the prepared message, and waits for the seller to press Enter or click Send. It never sends on its own.
+
+While WhatsApp Web is open, the extension records in Nexus the replies from prospects the seller already contacted from Nexus, so Nexus can pause the sequence and prepare a suggested answer. It only reads 1:1 chats whose phone number matches one of those prospects, and only messages received after the first contact. Groups and any other chats are never read.
 
 Use it only with a Nexus Sales account (https://nexus.costguard.com.ar). Updates are delivered by Chrome Web Store.
 
@@ -83,7 +85,7 @@ Use it only with a Nexus Sales account (https://nexus.costguard.com.ar). Updates
 - **https://web.whatsapp.com/** — Operar el chat que el vendedor ya tiene abierto.
 - **https://nexus.costguard.com.ar/** y API — Detectar la extensión y devolver el resultado (enviado / no enviado) a Nexus.
 
-**Single purpose (inglés, para la revisión):** Assist user-initiated WhatsApp Web outreach from the Nexus Sales app. No background scraping. No automatic send.
+**Single purpose (inglés, para la revisión):** Assist WhatsApp Web outreach started from the Nexus Sales app: fill prepared messages and record replies from prospects the seller already contacted. No automatic send. Only 1:1 chats of contacted prospects are read.
 
 ## Activar el botón en Nexus
 

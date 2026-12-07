@@ -37,20 +37,44 @@ function authHeaders(extra = {}) {
 }
 
 async function parseErrorResponse(res) {
-  let body = null
+  // Leer como texto primero: si el proxy Vite cae (502 vacío) o el body no es JSON,
+  // no queremos perder el status ni inventar un mensaje genérico a ciegas.
+  let text = ''
   try {
-    body = await res.json()
+    text = await res.text()
   } catch {
-    // ignore
+    text = ''
+  }
+  let body = null
+  if (text) {
+    try {
+      body = JSON.parse(text)
+    } catch {
+      body = null
+    }
   }
   const detail = body?.detail
-  let message = 'No se pudo completar la acción. Reintentá en unos segundos.'
-  if (typeof detail === 'string') {
+  let message = ''
+  if (typeof detail === 'string' && detail.trim()) {
+    message = detail.trim()
+  } else if (Array.isArray(detail) && detail.length) {
     message = detail
-  } else if (Array.isArray(detail)) {
-    message = detail.map((d) => d.msg || d).join(', ')
+      .map((d) => (typeof d === 'string' ? d : d?.msg || d?.message || ''))
+      .filter(Boolean)
+      .join(', ')
   } else if (detail && typeof detail === 'object') {
-    message = detail.summary || detail.message || message
+    message = String(detail.summary || detail.message || detail.detail || '').trim()
+  }
+
+  const rawText = String(text || '').trim()
+  if (
+    !message &&
+    rawText &&
+    rawText.length < 400 &&
+    !rawText.startsWith('<') &&
+    !rawText.toLowerCase().startsWith('<!doctype')
+  ) {
+    message = rawText
   }
 
   // No mostrar jerga técnica / infra al usuario final
@@ -83,11 +107,23 @@ async function parseErrorResponse(res) {
       res.status === 504
         ? 'La operación sigue en curso en el servidor. Esperá un momento; no hace falta reintentar de inmediato.'
         : 'Nexus no responde un momento (servidor ocupado o reiniciando). Esperá unos segundos y volvé a intentar.'
-  } else if (!raw || raw === 'Error' || /^[A-Z][a-z]+(\s+[A-Z][a-z]+)+$/.test(raw)) {
+  } else if (!message) {
+    if (res.status >= 500) {
+      message = 'Nexus tuvo un error interno. Esperá unos segundos y volvé a intentar.'
+    } else if (res.status > 0) {
+      message = `No se pudo completar la acción (error ${res.status}). Revisá los datos e intentá de nuevo.`
+    } else {
+      message = 'No se pudo completar la acción. Reintentá en unos segundos.'
+    }
+  } else if (raw === 'Error' || /^[A-Z][a-z]+(\s+[A-Z][a-z]+)+$/.test(raw)) {
     // statusText genéricos tipo "Bad Gateway", "Internal Server Error"
     if (res.status >= 500) {
       message = 'Nexus no responde un momento. Esperá unos segundos y volvé a intentar.'
     }
+  }
+
+  if (import.meta.env.DEV && res.status >= 400) {
+    console.warn('[Nexus API]', res.status, message, body || rawText.slice(0, 200))
   }
 
   const structuredDetail =
@@ -100,25 +136,72 @@ async function parseErrorMessage(res) {
   return message
 }
 
+async function sleep(ms) {
+  await new Promise((resolve) => window.setTimeout(resolve, ms))
+}
+
+function shouldRetryHttpStatus(status) {
+  return status === 502 || status === 503 || status === 504
+}
+
 async function request(path, options = {}) {
   const url = `${API_BASE_URL}${path}`
-  const { formData, headers: extraHeaders, body, ...rest } = options
+  const {
+    formData,
+    headers: extraHeaders,
+    body,
+    retries: retriesOpt,
+    retryOnServerError = true,
+    ...rest
+  } = options
+  const method = String(rest.method || 'GET').toUpperCase()
+  // Reintentos: blips de red / cold start (Railway). GET por defecto; mutaciones 1 reintento de red.
+  const retries =
+    typeof retriesOpt === 'number' ? retriesOpt : method === 'GET' || method === 'HEAD' ? 3 : 1
   const isForm = formData === true || (typeof FormData !== 'undefined' && body instanceof FormData)
+
   let res
-  try {
-    res = await fetch(url, {
-      ...rest,
-      body,
-      headers: {
-        ...(body && !isForm ? { 'Content-Type': 'application/json' } : {}),
-        ...authHeaders(extraHeaders),
-      },
-    })
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw err
+  let lastNetworkError = null
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      res = await fetch(url, {
+        ...rest,
+        body,
+        headers: {
+          ...(body && !isForm ? { 'Content-Type': 'application/json' } : {}),
+          ...authHeaders(extraHeaders),
+        },
+      })
+      if (
+        retryOnServerError &&
+        shouldRetryHttpStatus(res.status) &&
+        attempt < retries &&
+        (method === 'GET' || method === 'HEAD')
+      ) {
+        await sleep(500 * (attempt + 1))
+        continue
+      }
+      lastNetworkError = null
+      break
+    } catch (err) {
+      lastNetworkError = err
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err
+      }
+      if (attempt < retries) {
+        await sleep(500 * (attempt + 1))
+        continue
+      }
     }
-    throw new Error('No se pudo conectar con Nexus. Revisá tu conexión o esperá unos segundos si el servidor está reiniciando.')
+  }
+
+  if (!res) {
+    if (lastNetworkError instanceof Error && lastNetworkError.name === 'AbortError') {
+      throw lastNetworkError
+    }
+    throw new Error(
+      'No se pudo conectar con Nexus. Revisá tu conexión o esperá unos segundos si el servidor está reiniciando.',
+    )
   }
 
   if (res.status === 204) {
@@ -143,7 +226,11 @@ async function request(path, options = {}) {
 }
 
 export async function fetchCompanies() {
-  return request('/companies')
+  const data = await request('/companies')
+  // Algunos clientes JSON deserializan `[empresa]` como objeto suelto.
+  if (Array.isArray(data)) return data
+  if (data && typeof data === 'object' && data.id != null) return [data]
+  return []
 }
 
 export async function login(email, password, firstName) {
@@ -231,6 +318,42 @@ export async function uploadMyAvatar(file) {
 
 export async function deleteMyAvatar() {
   return request('/auth/me/avatar', { method: 'DELETE' })
+}
+
+/** @typedef {{ country: string | null, examples_linkedin: string[], examples_email: string[], examples_whatsapp: string[], max_examples?: number }} UserOutreachStyle */
+/** @typedef {{ country?: string | null, examples_linkedin?: string[], examples_email?: string[], examples_whatsapp?: string[] }} UserOutreachStyleUpdate */
+
+export async function fetchMyOutreachStyle() {
+  return request('/auth/me/outreach-style')
+}
+
+export async function updateMyOutreachStyle(payload) {
+  return request('/auth/me/outreach-style', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+/** Extrae texto de PDF/DOCX/captura para un ejemplo de Mi estilo. */
+export async function extractOutreachStyleExample(file) {
+  const form = new FormData()
+  form.append('file', file)
+  const url = `${API_BASE_URL}/auth/me/outreach-style/extract-example`
+  let res
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: form,
+    })
+  } catch (err) {
+    throw new Error(err instanceof Error ? err.message : 'Error de red')
+  }
+  if (!res.ok) {
+    const { message } = await parseErrorResponse(res)
+    throw new ApiRequestError(message, { status: res.status })
+  }
+  return res.json()
 }
 
 export async function fetchProspectsOwnership(companyId, { includeTesting = false } = {}) {
@@ -335,6 +458,17 @@ export async function updateUser(userId, payload) {
   })
 }
 
+export async function offboardUser(userId, reassignToUserId) {
+  return request(`/users/${userId}/offboard`, {
+    method: 'POST',
+    body: JSON.stringify({ reassign_to_user_id: reassignToUserId }),
+  })
+}
+
+export async function fetchWhatsAppUsage(companyId) {
+  return request(`/companies/${companyId}/whatsapp-usage`)
+}
+
 export async function fetchExplorarUsage(companyId) {
   return request(`/companies/${companyId}/explorar/usage`)
 }
@@ -360,6 +494,8 @@ export async function explorarSearch(companyId, payload, options = {}) {
     return await request(`/companies/${companyId}/explorar/search`, {
       method: 'POST',
       body: JSON.stringify(payload),
+      retries: 0,
+      retryOnServerError: false,
       signal: controller.signal,
       ...rest,
     })
@@ -385,6 +521,7 @@ export async function explorarPotentialCustomers(companyId, productId, options =
     return await request(`/companies/${companyId}/explorar/potential-customers`, {
       method: 'POST',
       body: JSON.stringify({ product_id: productId }),
+      retries: 0,
       signal: controller.signal,
       ...rest,
     })
@@ -405,6 +542,7 @@ export async function explorarReveal(companyId, person) {
   return request(`/companies/${companyId}/explorar/reveal`, {
     method: 'POST',
     body: JSON.stringify(person),
+    retries: 0,
   })
 }
 
@@ -416,6 +554,7 @@ export async function explorarAddFavorite(companyId, person) {
   return request(`/companies/${companyId}/explorar/favorites`, {
     method: 'POST',
     body: JSON.stringify(person),
+    retries: 0,
   })
 }
 
@@ -423,6 +562,7 @@ export async function explorarRemoveFavorite(companyId, personId, ownerUserId = 
   const qs = ownerUserId ? `?owner_user_id=${encodeURIComponent(ownerUserId)}` : ''
   return request(`/companies/${companyId}/explorar/favorites/${encodeURIComponent(personId)}${qs}`, {
     method: 'DELETE',
+    retries: 0,
   })
 }
 
@@ -430,6 +570,7 @@ export async function explorarAddToCampaign(companyId, campaignId, people) {
   return request(`/companies/${companyId}/explorar/add-to-campaign`, {
     method: 'POST',
     body: JSON.stringify({ campaign_id: campaignId, people }),
+    retries: 0,
   })
 }
 
@@ -548,8 +689,11 @@ export async function requestCreditPurchase(companyId, packKey) {
   })
 }
 
-export async function applyPlanWalletCredits(companyId) {
-  return request(`/companies/${companyId}/wallet/apply-plan`, { method: 'POST' })
+export async function createCreditPurchaseCheckout(companyId, packKey, provider) {
+  return request(`/companies/${companyId}/credit-purchase-checkout`, {
+    method: 'POST',
+    body: JSON.stringify({ pack_key: packKey, provider: provider || 'mercadopago' }),
+  })
 }
 
 export async function fetchBillingOpsBoard(cycleKey) {
@@ -652,6 +796,29 @@ export async function fetchCompanyAnalytics(companyId) {
   return request(`/analytics?${qs.toString()}`)
 }
 
+export async function downloadAnalyticsCsv(companyId) {
+  const qs = new URLSearchParams({ company_id: String(companyId) })
+  const token = getStoredToken()
+  const res = await fetch(resolveApiUrl(`/analytics/export.csv?${qs.toString()}`), {
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new Error(text || `Export failed (${res.status})`)
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `nexus-analytics-company-${companyId}.csv`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
 export async function createCampaign(companyId, payload) {
   return request(`/companies/${companyId}/campaigns`, {
     method: 'POST',
@@ -672,6 +839,30 @@ export async function updateCampaign(campaignId, payload) {
 
 export async function deleteCampaign(campaignId) {
   return request(`/campaigns/${campaignId}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function fetchCampaignPresets(companyId) {
+  return request(`/companies/${companyId}/campaign-presets`)
+}
+
+export async function createCampaignPreset(companyId, payload) {
+  return request(`/companies/${companyId}/campaign-presets`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function saveCampaignAsPreset(companyId, campaignId, payload = {}) {
+  return request(`/companies/${companyId}/campaigns/${campaignId}/save-preset`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteCampaignPreset(companyId, presetId) {
+  return request(`/companies/${companyId}/campaign-presets/${presetId}`, {
     method: 'DELETE',
   })
 }
@@ -817,6 +1008,14 @@ export async function fetchLinkedInAssistQueue(campaignId) {
 
 export async function fetchWhatsAppAssistQueue(campaignId) {
   return request(`/campaigns/${campaignId}/whatsapp-assisted/queue`)
+}
+
+export async function fetchCallAssistQueue(campaignId) {
+  return request(`/campaigns/${campaignId}/calls/queue`)
+}
+
+export async function markCallAssistDone(prospectId) {
+  return request(`/prospects/${prospectId}/calls/mark-done`, { method: 'POST' })
 }
 
 export async function fetchMailQueue(campaignId) {
@@ -1085,6 +1284,12 @@ export async function generateProspectFollowupNow(prospectId) {
   })
 }
 
+export async function triggerPipelineFollowup(prospectId) {
+  return request(`/prospects/${prospectId}/outreach/pipeline-followup`, {
+    method: 'POST',
+  })
+}
+
 export async function sendProspectFollowupSimulated(prospectId) {
   return request(`/prospects/${prospectId}/outreach/send-followup-simulated`, {
     method: 'POST',
@@ -1142,7 +1347,7 @@ export async function acceptProspectMeetingSuggestion(prospectId) {
 /** Tareas de outreach por empresa (mock de “cron”: hasta que exista scheduler real). */
 export async function fetchCompanyOutreachTasks(
   companyId,
-  { status, campaignId, limit } = {},
+  { status, campaignId, limit, taskKind } = {},
 ) {
   const params = new URLSearchParams()
   if (status) {
@@ -1153,6 +1358,9 @@ export async function fetchCompanyOutreachTasks(
   }
   if (limit != null && limit !== '') {
     params.set('limit', String(limit))
+  }
+  if (taskKind) {
+    params.set('task_kind', String(taskKind))
   }
   const qs = params.toString() ? `?${params.toString()}` : ''
   return request(`/companies/${companyId}/outreach-tasks${qs}`)
@@ -1224,6 +1432,57 @@ export async function fetchWhatsAppIntegrationVerify(companyId, userId, { deep =
     deep: deep ? 'true' : 'false',
   })
   return request(`/users/${userId}/integrations/whatsapp/verify?${qs.toString()}`)
+}
+
+export async function fetchWhatsappMeowSessions(companyId, userId) {
+  return request(`/companies/${companyId}/users/${userId}/whatsapp/sessions`)
+}
+
+export async function fetchWhatsappMeowEngineStatus(companyId, userId) {
+  return request(`/companies/${companyId}/users/${userId}/whatsapp/engine-status`)
+}
+
+export async function fetchWhatsappMeowUsage(companyId, userId) {
+  return request(`/companies/${companyId}/users/${userId}/whatsapp/usage`)
+}
+
+export async function createWhatsappMeowSession(companyId, userId, body = {}) {
+  return request(`/companies/${companyId}/users/${userId}/whatsapp/sessions`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export async function fetchWhatsappMeowQr(companyId, userId, sessionUuid) {
+  return request(`/companies/${companyId}/users/${userId}/whatsapp/sessions/${sessionUuid}/qr`)
+}
+
+export async function cancelWhatsappMeowSession(companyId, userId, sessionUuid) {
+  return request(
+    `/companies/${companyId}/users/${userId}/whatsapp/sessions/${sessionUuid}/cancel`,
+    { method: 'POST' },
+  )
+}
+
+export async function disconnectWhatsappMeowSession(companyId, userId, sessionUuid) {
+  return request(
+    `/companies/${companyId}/users/${userId}/whatsapp/sessions/${sessionUuid}/disconnect`,
+    { method: 'POST' },
+  )
+}
+
+export async function simulateWhatsappMeowPair(companyId, userId, sessionUuid) {
+  return request(
+    `/companies/${companyId}/users/${userId}/whatsapp/sessions/${sessionUuid}/simulate-pair`,
+    { method: 'POST' },
+  )
+}
+
+export async function sendWhatsappMeowMessage(companyId, userId, sessionUuid, body) {
+  return request(
+    `/companies/${companyId}/users/${userId}/whatsapp/sessions/${sessionUuid}/messages`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
 }
 
 export async function fetchHubSpotIntegrationVerify(companyId, { deep = true } = {}) {

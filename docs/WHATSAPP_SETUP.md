@@ -13,8 +13,11 @@ Mientras Meta no confirme la cuenta, usá **dry run**: todo el flujo en Nexus fu
 ```env
 NEXUS_REAL_MODE=1
 NEXUS_ENABLE_SEQUENCE_TESTING=1
+WHATSAPP_USE_CLOUD_API=1
 WHATSAPP_DRY_RUN=1
 ```
+
+Con `WHATSAPP_USE_CLOUD_API=1` el toque de secuencia se envía **en el servidor** (como Gmail), no pasa por la cola Web asistida. Con dry-run no llama a Meta.
 
 ### Reiniciar backend
 
@@ -48,8 +51,9 @@ Luego en UI: **Prospectos → Test WhatsApp D7** → si falta borrador, **Genera
 ### Variables reales
 
 ```env
+WHATSAPP_USE_CLOUD_API=1
 # Quitar o poner en 0:
-# WHATSAPP_DRY_RUN=0
+WHATSAPP_DRY_RUN=0
 
 WHATSAPP_ACCESS_TOKEN=...
 WHATSAPP_PHONE_NUMBER_ID=...

@@ -11,10 +11,10 @@ from app.services import followup_engine
 from app.services.ai_behavior_policy import load_behavior_policy, resolve_booking_priority_from_signals
 from app.services.ai_instruction_context import campaign_education_blob
 from app.services.meeting_booking import (
-    attempt_auto_book_from_message,
     prepare_agendar_reply_with_calendar_link,
     prospect_has_calendar_confirmed_meeting,
 )
+from app.services.meeting_slot_parser import parse_meeting_day_preference
 from app.services.openai_service import generate_gmail_draft_email
 
 
@@ -27,7 +27,7 @@ def _product_ctx(campaign: Campaign) -> dict:
 
 
 def _prospect_ctx(prospect: Prospect, email: str) -> dict:
-    return {
+    data = {
         "name": prospect.name,
         "company_name": prospect.company_name,
         "role": prospect.role or "",
@@ -35,6 +35,10 @@ def _prospect_ctx(prospect: Prospect, email: str) -> dict:
         "country": prospect.country or "",
         "email": email,
     }
+    summary = (getattr(prospect, "conversation_summary", None) or "").strip()
+    if summary:
+        data["conversation_summary"] = summary
+    return data
 
 
 def compose_gmail_subject_and_body(
@@ -62,7 +66,12 @@ def compose_gmail_subject_and_body(
     if not raw_inbound:
         raw_inbound = extract_prospect_inbound_plain(last_inbound_text)
 
-    education = campaign_education_blob(db, campaign)
+    education = campaign_education_blob(
+        db,
+        campaign,
+        inbound_reply_channel="email" if raw_inbound else None,
+        inbound_text=raw_inbound or None,
+    )
     policy = load_behavior_policy(db, campaign.company_id)
     norm_in = (
         ci.normalize_inbound_text_for_classification(raw_inbound) if raw_inbound else ""
@@ -100,32 +109,49 @@ def compose_gmail_subject_and_body(
             response_class=response_class,
         )
 
-    meeting_booking = None
     inbound_for_booking = norm_in
+    tz_name = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
+    day_pref = (
+        parse_meeting_day_preference(inbound_for_booking, timezone=tz_name)
+        if inbound_for_booking.strip()
+        else None
+    )
     if inbound_for_booking.strip() and (
         booking_priority
         or ci.inbound_has_explicit_meeting_slot(inbound_for_booking)
+        or day_pref is not None
         or (reply_objective or "").strip().lower() == "agendar"
     ):
-        meeting_booking = attempt_auto_book_from_message(
+        from app.services.inbound_turn_orchestrator import resolve_inbound_scheduling_reply
+
+        decision = resolve_inbound_scheduling_reply(
             db,
             campaign=campaign,
             prospect=prospect,
             inbound_text=inbound_for_booking,
             reply_objective=reply_objective,
             sig=reply_sig,
+            suggested_reply="",
             testing=False,
+            channel="email",
         )
-
-    if meeting_booking and meeting_booking.get("confirmation_reply"):
-        return "Re: reunión", str(meeting_booking["confirmation_reply"])
-    if meeting_booking and meeting_booking.get("requires_calendar_reconnect"):
-        # No enviar al prospecto un texto de Configuración/Integraciones.
-        raise RuntimeError("calendar_reconnect_required")
-    if meeting_booking and meeting_booking.get("booking_failed_reply"):
-        return "Re: reunión", str(meeting_booking["booking_failed_reply"])
-    if meeting_booking and meeting_booking.get("alternatives_reply"):
-        return "Re: horarios", str(meeting_booking["alternatives_reply"])
+        booking = decision.meeting_booking or {}
+        if booking.get("requires_calendar_reconnect"):
+            # No enviar al prospecto un texto de Configuración/Integraciones.
+            raise RuntimeError("calendar_reconnect_required")
+        if decision.action in (
+            "booked",
+            "alternatives",
+            "ask_email",
+            "ask_slot",
+            "offer_hours",
+            "calendar_link",
+            "booking_failed",
+            "canceled",
+        ) and (decision.reply_body or "").strip():
+            if decision.action in ("alternatives", "offer_hours"):
+                return "Re: horarios", str(decision.reply_body)
+            return "Re: reunión", str(decision.reply_body)
 
     meeting_confirmed = prospect_has_calendar_confirmed_meeting(db, prospect)
     if meeting_confirmed and not booking_priority:

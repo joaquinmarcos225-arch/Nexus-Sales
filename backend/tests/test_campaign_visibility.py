@@ -34,3 +34,14 @@ def test_individual_container_hides_others_prospects_from_sdr():
     theirs = SimpleNamespace(id=2, company_id=1, owner_user_id=5)
     assert prospect_is_visible_to_user(sdr, camp, mine) is True
     assert prospect_is_visible_to_user(sdr, camp, theirs) is False
+
+
+def test_individual_container_is_personal_for_directors_too():
+    boss = SimpleNamespace(id=6, company_id=1, role=UserRole.gerente.value)
+    camp = SimpleNamespace(id=3, company_id=1, seller_id=1, name=INDIVIDUAL_CAMPAIGN_NAME)
+    mine = SimpleNamespace(id=1, company_id=1, owner_user_id=6)
+    theirs = SimpleNamespace(id=2, company_id=1, owner_user_id=5)
+    legacy = SimpleNamespace(id=3, company_id=1, owner_user_id=None)
+    assert prospect_is_visible_to_user(boss, camp, mine) is True
+    assert prospect_is_visible_to_user(boss, camp, theirs) is False
+    assert prospect_is_visible_to_user(boss, camp, legacy) is True

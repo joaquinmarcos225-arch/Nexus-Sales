@@ -51,15 +51,30 @@ def campaign_dict_for_sdr(db: Session, campaign: Campaign) -> dict[str, str]:
 
 
 def prospect_dict_for_sdr(prospect: Prospect) -> dict[str, str]:
-    from app.services.outreach_display_names import prospect_company_display
+    from app.services.outreach_display_names import (
+        company_label_for_outreach,
+        prospect_company_for_outreach,
+        prospect_role_for_outreach,
+    )
     from app.services.outreach_prospect_research import research_context_for_prompt
 
     research = research_context_for_prompt(prospect)
-    return {
+    company = prospect_company_for_outreach(
+        company_name=prospect.company_name,
+        email=prospect.email,
+        website=prospect.company_website,
+        source_provider=prospect.source_provider,
+    )
+    company = company_label_for_outreach(company) or company
+    data = {
         "id": str(getattr(prospect, "id", "") or ""),
         "name": prospect.name or "",
-        "company_name": prospect_company_display(prospect.company_name) or "",
-        "role": prospect.role or "",
+        "company_name": company,
+        "role": prospect_role_for_outreach(
+            prospect.role,
+            prospect.name,
+            company_name=company,
+        ),
         "industry": prospect.industry or "",
         "country": prospect.country or "",
         "email": (prospect.email or "").strip(),
@@ -67,6 +82,10 @@ def prospect_dict_for_sdr(prospect: Prospect) -> dict[str, str]:
         "prospecting_context": research,
         "research_brief": research,
     }
+    summary = (getattr(prospect, "conversation_summary", None) or "").strip()
+    if summary:
+        data["conversation_summary"] = summary
+    return data
 
 
 def _extract_body_from_outbound_message(message: str) -> str:
@@ -152,6 +171,11 @@ def generate_playbook_touch_for_prospect(
 ) -> tuple[str | None, str]:
     prior = prior_touches or []
     step = resolve_playbook_step(channel, prior, campaign=campaign)
+    from app.services import prospect_referral
+
+    first_touch_referral = not prior and prospect_referral.referred_by(prospect) is not None
+    if first_touch_referral:
+        education = (education or "") + prospect_referral.referral_education(prospect)
 
     # Research progresiva: solo primer compose (día 1, sin toques previos).
     try:
@@ -185,6 +209,14 @@ def generate_playbook_touch_for_prospect(
     except Exception:
         pass
 
+    from app.services.user_outreach_style import style_record_for_user
+
+    seller_style = (
+        style_record_for_user(db, int(campaign.seller_id))
+        if getattr(campaign, "seller_id", None)
+        else None
+    )
+
     subject, body, _reason = generate_sdr_playbook_touch(
         channel=step.channel,
         prospect=prospect_dict_for_sdr(prospect),
@@ -195,18 +227,44 @@ def generate_playbook_touch_for_prospect(
         step_objective=step.objective,
         prior_touches=prior,
         tone=campaign.tone or "",
+        prospect_model=prospect,
+        campaign_model=campaign,
+        seller_style=seller_style,
     )
-    from app.services.outreach_display_names import scrub_generic_empresa_in_copy
+    from app.services.outreach_display_names import (
+        prospect_company_for_outreach,
+        scrub_generic_empresa_in_copy,
+    )
 
     brand = company_brand_name(campaign)
+    verified_company = prospect_company_for_outreach(
+        company_name=prospect.company_name,
+        email=prospect.email,
+        website=prospect.company_website,
+        source_provider=prospect.source_provider,
+    )
     if subject:
         subject = scrub_generic_empresa_in_copy(
-            subject, prospect_company=prospect.company_name, brand=brand
+            subject, prospect_company=verified_company or None, brand=brand
         )
     if body:
         body = scrub_generic_empresa_in_copy(
-            body, prospect_company=prospect.company_name, brand=brand
+            body, prospect_company=verified_company or None, brand=brand
         )
+        raw = (prospect.company_name or "").strip()
+        if raw and not verified_company and raw.lower() in body.lower():
+            import re
+
+            body = re.sub(re.escape(raw), "", body, flags=re.I)
+            body = re.sub(r"\s{2,}", " ", body)
+            body = re.sub(r"\s+\.", ".", body)
+            body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    if first_touch_referral and body:
+        body = prospect_referral.ensure_referral_mention(body, prospect)
+    elif step.day == 1 and not prior and body and verified_company and step.channel != "linkedin":
+        from app.services import intent_signals
+
+        body = intent_signals.apply_hiring_mention(prospect, body, company_name=verified_company)
     return subject, body
 
 

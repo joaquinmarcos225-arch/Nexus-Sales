@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
+from app.services.gupshup_webhook import ingest_gupshup_webhook
 from app.services.whatsapp_inbound_sync import ingest_meta_webhook_messages
 
 logger = logging.getLogger(__name__)
@@ -102,4 +103,53 @@ async def receive_whatsapp_webhook(
         stats.get("unmatched"),
         stats.get("duplicates"),
     )
+    return {"ok": True, **stats}
+
+
+def _parse_gupshup_body(raw: bytes, content_type: str) -> dict[str, Any]:
+    import json
+    from urllib.parse import parse_qs
+
+    text = (raw or b"").decode("utf-8", errors="replace")
+    ctype = (content_type or "").lower()
+    if "json" in ctype:
+        data = json.loads(text or "{}")
+        return data if isinstance(data, dict) else {}
+    if text.lstrip().startswith("{"):
+        data = json.loads(text)
+        return data if isinstance(data, dict) else {}
+    parsed = parse_qs(text, keep_blank_values=True)
+    out: dict[str, Any] = {}
+    for key, values in parsed.items():
+        out[key] = values[-1] if values else ""
+    payload = out.get("payload")
+    if isinstance(payload, str) and payload.lstrip().startswith("{"):
+        try:
+            out["payload"] = json.loads(payload)
+        except json.JSONDecodeError:
+            pass
+    return out
+
+
+@router.post("/webhooks/gupshup")
+async def receive_gupshup_webhook(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Callback Gupshup: message-event, billing-event e inbound. Siempre 200."""
+    if not _webhooks_enabled():
+        return {"ok": True, "skipped": "disabled"}
+    raw = await request.body()
+    try:
+        payload = _parse_gupshup_body(raw, request.headers.get("content-type") or "")
+    except Exception:
+        return {"ok": True, "skipped": "invalid_body"}
+    try:
+        stats = ingest_gupshup_webhook(db, payload)
+        db.commit()
+    except Exception:
+        logger.exception("gupshup webhook ingest failed")
+        db.rollback()
+        return {"ok": True, "error": "ingest_failed"}
+    logger.info("gupshup webhook %s", stats)
     return {"ok": True, **stats}

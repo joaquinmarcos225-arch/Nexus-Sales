@@ -126,7 +126,7 @@ def seller_channel_block(
             )
         else:
             error = (
-                "WhatsApp (extensión Nexus) necesita reconexión. "
+                "WhatsApp (número QR) necesita reconexión. "
                 f"Estado: {status}. Reconectá WhatsApp en Integraciones."
             )
         return {

@@ -22,6 +22,11 @@ from app.models.prospect import Prospect
 
 _logger = logging.getLogger(__name__)
 
+# Fuentes de lista/CRM: no gastar Prospeo si el cliente ya cargó los datos.
+LIST_CRM_SOURCE_PROVIDERS = frozenset(
+    {"manual", "csv", "list", "hubspot", "salesforce", "import"}
+)
+
 # Máximo de espera para Prospeo/Brave antes de arrancar con lo que haya.
 # Default 120s: 4 rondas densas (Prospeo∥Brave) bastan; antes 180s con 8×4s idle.
 MANUAL_CHANNEL_ENRICH_MAX_SECONDS = max(
@@ -41,6 +46,18 @@ _inflight_lock = threading.Lock()
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def is_list_or_crm_source(prospect: Any) -> bool:
+    """G: lista/CSV/manual/CRM → no pagar Prospeo por canales que el cliente no cargó."""
+    sp = (getattr(prospect, "source_provider", None) or "").strip().lower()
+    if sp in LIST_CRM_SOURCE_PROVIDERS:
+        return True
+    if getattr(prospect, "hubspot_contact_id", None) or getattr(
+        prospect, "salesforce_contact_id", None
+    ):
+        return True
+    return False
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -88,47 +105,82 @@ def begin_manual_channel_enrich(
     prospect: Prospect,
     *,
     sequence_plan: dict[str, Any] | None,
+    campaign: Any | None = None,
+    force_mobile: bool = False,
 ) -> dict[str, Any]:
     """
     Marca el prospecto en búsqueda si faltan canales del plan y hay ancla.
     No llama a Prospeo acá (eso va en background).
+
+    G: listas/CRM no disparan Prospeo — se usa lo cargado y se omiten toques sin dato.
     """
     from app.services.manual_prospect_channel_enrichment import (
         _missing_channels,
+        apply_linkedin_channel_gate,
+        apply_progressive_mobile_gate,
+        apply_whatsapp_channel_gate,
+        channels_needed_for_first_touch,
         channels_needed_from_sequence_plan,
         format_channel_search_message,
     )
 
-    needed = channels_needed_from_sequence_plan(sequence_plan)
+    def _skip(*, message: str | None = None, missing: list[str] | None = None) -> dict[str, Any]:
+        prospect.channel_enrich_status = STATUS_SKIPPED
+        prospect.channel_enrich_deadline_at = None
+        prospect.channel_enrich_message = message
+        return {
+            "enriching": False,
+            "status": STATUS_SKIPPED,
+            "missing": missing or [],
+            "message": message,
+            "max_seconds": MANUAL_CHANNEL_ENRICH_MAX_SECONDS,
+        }
+
+    # G: carga manual/lista/CRM — no gastar Prospeo buscando canales faltantes.
+    if is_list_or_crm_source(prospect) and not force_mobile:
+        return _skip(
+            message="Lista/CRM: se usan los datos cargados; toques sin canal se omiten.",
+        )
+
+    if force_mobile:
+        needed = channels_needed_from_sequence_plan(sequence_plan) or {"phone"}
+        needed.add("phone")
+    else:
+        # L8: solo canales del primer toque en kickoff.
+        needed = channels_needed_for_first_touch(sequence_plan, campaign=campaign)
+    needed = apply_whatsapp_channel_gate(needed, campaign=campaign)
+    needed = apply_linkedin_channel_gate(needed, campaign=campaign)
+    needed = apply_progressive_mobile_gate(
+        needed,
+        campaign=campaign,
+        sequence_plan=sequence_plan,
+        force_mobile=force_mobile,
+    )
+    # G: needed vacío no debe expandir a todos los missing (antes gastaba Prospeo).
+    if not needed and not force_mobile:
+        return _skip(message=None, missing=[])
+
     missing = _missing_channels(prospect)
-    if needed:
-        missing &= needed
+    missing &= needed
+    missing = apply_whatsapp_channel_gate(missing, campaign=campaign)
+    missing = apply_linkedin_channel_gate(missing, campaign=campaign)
+    missing = apply_progressive_mobile_gate(
+        missing,
+        campaign=campaign,
+        sequence_plan=sequence_plan,
+        force_mobile=force_mobile,
+    )
 
     if not missing:
-        prospect.channel_enrich_status = STATUS_SKIPPED
-        prospect.channel_enrich_deadline_at = None
-        prospect.channel_enrich_message = None
-        return {
-            "enriching": False,
-            "status": STATUS_SKIPPED,
-            "missing": [],
-            "message": None,
-            "max_seconds": MANUAL_CHANNEL_ENRICH_MAX_SECONDS,
-        }
+        return _skip(message=None, missing=[])
 
     if not has_enrich_anchor(prospect):
-        prospect.channel_enrich_status = STATUS_SKIPPED
-        prospect.channel_enrich_deadline_at = None
-        prospect.channel_enrich_message = (
-            "Falta un dato para buscar (email, LinkedIn, WhatsApp, o nombre y apellido)."
+        return _skip(
+            message=(
+                "Falta un dato para buscar (email, LinkedIn, WhatsApp, o nombre y apellido)."
+            ),
+            missing=sorted(missing),
         )
-        return {
-            "enriching": False,
-            "status": STATUS_SKIPPED,
-            "missing": sorted(missing),
-            "message": prospect.channel_enrich_message,
-            "max_seconds": MANUAL_CHANNEL_ENRICH_MAX_SECONDS,
-        }
 
     msg = format_channel_search_message(missing)
     deadline = _now() + timedelta(seconds=MANUAL_CHANNEL_ENRICH_MAX_SECONDS)
@@ -217,6 +269,7 @@ def run_manual_channel_enrich_job(
                 prospect,
                 sequence_plan=plan,
                 deadline_at=deadline,
+                campaign=campaign,
             )
             or {}
         )

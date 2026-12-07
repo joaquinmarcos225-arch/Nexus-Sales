@@ -2,6 +2,8 @@
 <html lang="es">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="theme-color" content="#0c0606" />
@@ -16,9 +18,83 @@
       rel="stylesheet"
     />
     <title>Nexus Sales</title>
+    <style>
+      html, body { margin: 0; min-height: 100%; background: #0c0606; color: #fafafa; }
+      #nx-boot-fail {
+        display: none;
+        box-sizing: border-box;
+        min-height: 100vh;
+        place-items: center;
+        padding: 24px;
+        text-align: center;
+        font: 15px/1.45 system-ui, sans-serif;
+      }
+      #nx-boot-fail[data-show="1"] { display: grid; }
+      #nx-boot-fail button {
+        margin-top: 14px;
+        background: #dc2626;
+        color: #fff;
+        border: 0;
+        border-radius: 8px;
+        padding: 10px 16px;
+        font: inherit;
+        cursor: pointer;
+      }
+    </style>
+    <script>
+      (function () {
+        var shown = false
+        function showFail(detail) {
+          if (shown) return
+          shown = true
+          var el = document.getElementById('nx-boot-fail')
+          if (!el) return
+          el.dataset.show = '1'
+          var d = document.getElementById('nx-boot-detail')
+          if (d && detail) d.textContent = String(detail).slice(0, 240)
+        }
+        window.addEventListener(
+          'error',
+          function (e) {
+            var t = e && e.target
+            if (t && t.tagName === 'SCRIPT') {
+              showFail('No se pudo cargar el script de la app.')
+              try {
+                if ('serviceWorker' in navigator) {
+                  navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    regs.forEach(function (r) { r.unregister() })
+                  })
+                }
+                if ('caches' in window) {
+                  caches.keys().then(function (keys) {
+                    keys.forEach(function (k) { caches.delete(k) })
+                  })
+                }
+              } catch (_) {}
+            }
+          },
+          true,
+        )
+        window.addEventListener('unhandledrejection', function (e) {
+          var msg = e && e.reason ? String(e.reason.message || e.reason) : ''
+          if (/Failed to fetch dynamically imported module|Loading chunk|Loading CSS chunk/i.test(msg)) {
+            showFail(msg)
+          }
+        })
+        window.__nxShowBootFail = showFail
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <div id="nx-boot-fail" role="alert">
+      <div>
+        <p style="margin:0 0 8px;font-weight:600">Nexus no pudo iniciar</p>
+        <p style="margin:0;opacity:.75">Probá recargar forzado: Ctrl+Shift+R (Mac: Cmd+Shift+R).</p>
+        <p id="nx-boot-detail" style="margin:10px 0 0;opacity:.55;font-size:12px"></p>
+        <button type="button" onclick="location.reload()">Reintentar</button>
+      </div>
+    </div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

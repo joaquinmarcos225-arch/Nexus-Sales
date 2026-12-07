@@ -6,6 +6,7 @@ const inputClass =
 /**
  * Lista desplegable scrolleable (como zona horaria) + texto libre.
  * Lo que se escribe es el valor; las opciones son atajos, no un menú cerrado.
+ * multi=true: podés sumar varios (CEO, CTO, …) eligiendo de la lista o escribiendo comas.
  */
 export function SuggestSelect({
   id,
@@ -16,6 +17,7 @@ export function SuggestSelect({
   hint,
   placeholder,
   required,
+  multi = false,
 }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
@@ -24,16 +26,26 @@ export function SuggestSelect({
     [suggestions],
   )
 
+  const querySegment = useMemo(() => {
+    const raw = String(value || '')
+    if (!multi) return raw.trim().toLowerCase()
+    const parts = raw.split(',')
+    return String(parts[parts.length - 1] || '')
+      .trim()
+      .toLowerCase()
+  }, [multi, value])
+
   const filtered = useMemo(() => {
-    const q = String(value || '').trim().toLowerCase()
+    const q = querySegment
     if (!q) return list
     const hits = list.filter((s) => s.toLowerCase().includes(q))
     const exact = list.some((s) => s.toLowerCase() === q)
     if (!exact && q) {
-      return [`Usar «${String(value).trim()}»`, ...hits]
+      const shown = multi ? String(value || '').split(',').pop().trim() : String(value).trim()
+      return [`Usar «${shown}»`, ...hits]
     }
     return hits
-  }, [list, value])
+  }, [list, multi, querySegment, value])
 
   useEffect(() => {
     function onDocClick(ev) {
@@ -48,7 +60,33 @@ export function SuggestSelect({
   function pick(raw) {
     const text = String(raw || '')
     const custom = text.match(/^Usar «(.+)»$/)
-    onChange(custom ? custom[1] : text)
+    const chosen = (custom ? custom[1] : text).trim()
+    if (!chosen) {
+      setOpen(false)
+      return
+    }
+    if (!multi) {
+      onChange(chosen)
+      setOpen(false)
+      return
+    }
+    const parts = String(value || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const last = parts[parts.length - 1] || ''
+    const lastIsDraft =
+      last &&
+      chosen.toLowerCase() !== last.toLowerCase() &&
+      (chosen.toLowerCase().startsWith(last.toLowerCase()) ||
+        last.toLowerCase().startsWith(chosen.toLowerCase().slice(0, Math.min(3, chosen.length))))
+    let next = [...parts]
+    if (lastIsDraft) {
+      next[next.length - 1] = chosen
+    } else if (!next.some((p) => p.toLowerCase() === chosen.toLowerCase())) {
+      next.push(chosen)
+    }
+    onChange(next.join(', '))
     setOpen(false)
   }
 
@@ -66,7 +104,10 @@ export function SuggestSelect({
         required={required}
         className={inputClass}
         value={value}
-        placeholder={placeholder || 'Escribí o elegí de la lista'}
+        placeholder={
+          placeholder ||
+          (multi ? 'Ej. CEO, CTO, Gerente Comercial (separá con comas)' : 'Escribí o elegí de la lista')
+        }
         onFocus={() => setOpen(true)}
         onKeyDown={(e) => {
           if (e.key === 'Escape') {

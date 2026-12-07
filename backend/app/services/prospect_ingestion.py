@@ -123,6 +123,11 @@ def find_duplicate_in_campaign(
             if incoming_phones and incoming_phones & _row_phone_keys(row):
                 return row
 
+    # Nombre+empresa solo sin identidad fuerte. Si trajiste otro email/LI/tel,
+    # no reutilizar un contacto viejo (p. ej. reunión agendada) por mismo nombre.
+    if em or slug or incoming_phones:
+        return None
+
     nm = name.strip().lower()
     cm = company_name.strip().lower()
     if not nm or not cm:

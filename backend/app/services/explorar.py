@@ -2333,7 +2333,7 @@ def reveal_person(
         hits=[{**snapshot, **reveal_to_dict(row), "person_id": person_id, "campaign_id": None}],
         record_delivery=True,
     )
-    # Queda en la base de prospectos (contenedor individual), no solo en explorar_reveals.
+    # Queda en «Base de prospectos» (no en Secuencias individuales).
     if ensure_base:
         ensure_prospect_from_reveal(
             db,
@@ -2454,10 +2454,12 @@ def ensure_prospect_from_reveal(
     reveal: ExplorarReveal,
     snapshot: dict[str, Any] | None = None,
 ) -> Any:
-    """Deja el revelado en la base de prospectos (Secuencias individuales).
+    """Deja el revelado en «Base de prospectos» (no en Secuencias individuales).
 
     No arranca secuencia. Si ya existe el contacto en la empresa, solo enlaza el reveal.
+    Si quedó mal en Secuencias individuales sin arrancar, lo mueve a la Base.
     """
+    from app.models.campaign import Campaign
     from app.models.product import Product
     from app.models.prospect import Prospect
     from app.models.user import User
@@ -2465,9 +2467,40 @@ def ensure_prospect_from_reveal(
     from app.schemas.prospect import ProspectCreate
     from app.services.manual_sequence_kickoff import (
         find_sequence_operator,
-        get_or_create_individual_container,
         is_individual_container_campaign,
     )
+    from app.services.prospect_base_campaign import (
+        get_or_create_prospect_base_container,
+        is_prospect_base_campaign,
+    )
+
+    def _maybe_move_misfiled_reveal(prospect: Prospect) -> Prospect:
+        """Reveal-only en Secuencias individuales → Base de prospectos."""
+        if prospect.sequence_started_at is not None:
+            return prospect
+        notes = (getattr(prospect, "notes", None) or "").strip()
+        if "Revelado desde Explorar" not in notes:
+            return prospect
+        camp = db.get(Campaign, int(prospect.campaign_id))
+        if camp is None or not is_individual_container_campaign(camp):
+            return prospect
+        actor = db.get(User, int(user_id))
+        operator = find_sequence_operator(db, company_id=int(company_id), preferred=actor)
+        product_row = db.get(Product, int(camp.product_id)) if camp.product_id else None
+        if product_row is None:
+            return prospect
+        base = get_or_create_prospect_base_container(
+            db,
+            company_id=int(company_id),
+            product=product_row,
+            operator=operator,
+        )
+        if not is_prospect_base_campaign(base):
+            return prospect
+        prospect.campaign_id = int(base.id)
+        reveal.campaign_id = int(base.id)
+        db.flush()
+        return prospect
 
     snap = snapshot if isinstance(snapshot, dict) else {}
     if reveal.prospect_id:
@@ -2479,6 +2512,7 @@ def ensure_prospect_from_reveal(
                 existing.phone = reveal.phone
                 if not existing.whatsapp:
                     existing.whatsapp = reveal.phone
+            existing = _maybe_move_misfiled_reveal(existing)
             if reveal.campaign_id is None:
                 reveal.campaign_id = int(existing.campaign_id)
             db.flush()
@@ -2493,14 +2527,15 @@ def ensure_prospect_from_reveal(
         phone=reveal.phone,
     )
     if found is not None:
-        reveal.prospect_id = int(found.id)
-        reveal.campaign_id = int(found.campaign_id)
         if reveal.email and not found.email:
             found.email = reveal.email
         if reveal.phone and not found.phone:
             found.phone = reveal.phone
             if not found.whatsapp:
                 found.whatsapp = reveal.phone
+        found = _maybe_move_misfiled_reveal(found)
+        reveal.prospect_id = int(found.id)
+        reveal.campaign_id = int(found.campaign_id)
         db.flush()
         return found
 
@@ -2527,13 +2562,13 @@ def ensure_prospect_from_reveal(
 
     actor = db.get(User, int(user_id))
     operator = find_sequence_operator(db, company_id=int(company_id), preferred=actor)
-    container = get_or_create_individual_container(
+    container = get_or_create_prospect_base_container(
         db,
         company_id=int(company_id),
         product=product,
         operator=operator,
     )
-    if not is_individual_container_campaign(container):
+    if not is_prospect_base_campaign(container):
         return None
 
     src_provider, src_person_id, src_external_id = explorar_source_identity(

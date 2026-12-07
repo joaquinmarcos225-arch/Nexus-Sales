@@ -39,6 +39,13 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _iso_utc(dt: datetime | None) -> str | None:
+    """La base puede devolver la hora sin zona: es UTC, hay que decirlo para que el navegador convierta."""
+    if dt is None:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).isoformat()
+
+
 def get_or_create_user_thread(db: Session, *, company_id: int, user: User) -> SupportThread:
     """Hilo del usuario autenticado con Support — no se comparte con el resto de la empresa."""
     thread = db.scalars(
@@ -149,7 +156,7 @@ def serialize_message(msg: SupportMessage) -> dict:
         "id": msg.id,
         "role": msg.role,
         "text": msg.body,
-        "at": msg.created_at.isoformat() if msg.created_at else None,
+        "at": _iso_utc(msg.created_at),
     }
 
 
@@ -170,7 +177,7 @@ def serialize_thread(thread: SupportThread, *, include_messages: bool = True) ->
         "opened_by_name": (getattr(opener, "name", None) or getattr(opener, "email", None) or None),
         "opened_by_email": getattr(opener, "email", None),
         "user_id": int(thread.opened_by_user_id) if thread.opened_by_user_id else None,
-        "last_message_at": thread.last_message_at.isoformat() if thread.last_message_at else None,
+        "last_message_at": _iso_utc(thread.last_message_at),
         "preview": (last.body[:140] if last else "") or "",
         "last_role": last_role,
     }

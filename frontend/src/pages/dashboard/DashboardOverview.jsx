@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { useCompany } from '../../context/CompanyContext.jsx'
 import { AlertBanner } from '../../components/AlertBanner.jsx'
 import { PageHeader } from '../../layout/PageHeader'
@@ -19,12 +19,16 @@ import { SdrConsolePillars } from '../../components/dashboard/SdrConsolePillars.
 import { ConsoleActionPanel } from '../../components/dashboard/ConsoleActionPanel.jsx'
 import { Panel, StatCard } from '../../components/ui/Card.jsx'
 import { PageSection } from '../../components/ui/PageSection.jsx'
+import { ChannelFunnelTable } from '../../components/dashboard/ChannelFunnelTable.jsx'
+import { VariantFunnelTable } from '../../components/dashboard/VariantFunnelTable.jsx'
 import { userDisplayFirstName } from '../../utils/userDisplayName.js'
 import { useLinkedInPending } from '../../hooks/useLinkedInPending.js'
 import { useWhatsAppPending } from '../../hooks/useWhatsAppPending.js'
 import { useMeetingsPending } from '../../hooks/useMeetingsPending.js'
 import { useResponderPending } from '../../hooks/useResponderPending.js'
 import { formatLocalDateTime } from '../../utils/instantFormat.js'
+import { RecommendedActionsSection } from '../../components/dashboard/RecommendedActionsSection.jsx'
+import { downloadAnalyticsCsv } from '../../utils/api.js'
 
 function pct(x) {
   if (x == null || Number.isNaN(x)) {
@@ -46,12 +50,27 @@ export default function DashboardOverview() {
   const { count: whatsAppPending, href: whatsAppHref } = useWhatsAppPending(companyId)
   const { count: meetingsPending, href: meetingsHref } = useMeetingsPending(companyId)
   const { count: responderPending } = useResponderPending(companyId)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState(null)
   const t = data?.totals
   const intel = data?.intelligence
   const commercial = data?.commercial
   const firstName = userDisplayFirstName(user)
   const showManagerPipeline = isManagerOrGerente(user)
   const pipelineCounts = useMemo(() => countByPipelineStage(pulseRows), [pulseRows])
+
+  async function handleExportCsv() {
+    if (!companyId) return
+    setExporting(true)
+    setExportError(null)
+    try {
+      await downloadAnalyticsCsv(companyId)
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setExporting(false)
+    }
+  }
 
   const nexusPulse = useMemo(() => {
     const rows = pulseRows || []
@@ -98,9 +117,21 @@ export default function DashboardOverview() {
       <PageHeader
         kicker="Consola"
         title={firstName ? `Hola, ${firstName}. Esto es lo que pasa hoy` : 'Resumen del día'}
-        actions={null}
+        actions={
+          companyId ? (
+            <button
+              type="button"
+              disabled={exporting}
+              className="rounded-lg border border-nx-border bg-white px-3 py-1.5 text-xs font-semibold text-nx-ink hover:bg-nx-card-muted disabled:opacity-60"
+              onClick={() => void handleExportCsv()}
+            >
+              {exporting ? 'Exportando…' : 'Exportar CSV'}
+            </button>
+          ) : null
+        }
       />
       <AlertBanner message={error} onDismiss={() => void refresh()} />
+      <AlertBanner message={exportError} onDismiss={() => setExportError(null)} />
 
       {companyId ? (
         <div className="mt-6 space-y-6">
@@ -123,7 +154,7 @@ export default function DashboardOverview() {
                   <StatCard
                     label="WhatsApp por enviar"
                     value={String(whatsAppPending)}
-                    hint="Cola real de WhatsApp (asistido)."
+                    hint="WhatsApp automático (Meow). Sin cola manual."
                   />
                   <StatCard
                     label="Reuniones programadas"
@@ -140,7 +171,7 @@ export default function DashboardOverview() {
                   <StatCard
                     label="Preparación en cola"
                     value={String(intel?.pending_tasks_total ?? 0)}
-                    hint="Tareas outreach pendientes."
+                    hint="Tareas operativas pendientes (seguimiento, respuestas, auto-reply, enfriados)."
                   />
                 </div>
                 {loadingPulse ? (
@@ -187,18 +218,33 @@ export default function DashboardOverview() {
             </div>
           </PageSection>
 
+          <RecommendedActionsSection
+            companyId={companyId}
+            title="Acciones prioritarias"
+            limit={5}
+            showConversationLink
+          />
+
+          <RecommendedActionsSection
+            companyId={companyId}
+            title="Prospectos enfriados"
+            taskKind="silent_reactivation_review"
+            limit={24}
+            showConversationLink
+          />
+
           {showManagerPipeline ? (
             <PageSection
-              title="Pipeline del equipo"
-              description="Interesados y reuniones — vista manager."
+              title="Base del equipo"
+              description="Prospectos guardados en la base interna — vista manager."
               collapsible={false}
             >
               <div className="flex flex-wrap items-center gap-3">
                 <Link
-                  to="/dashboard/pipeline"
+                  to="/explorar/pipeline"
                   className="rounded-lg bg-nx-ink px-4 py-2 text-xs font-semibold text-white hover:opacity-90"
                 >
-                  Ver pipeline completo
+                  Ver base completa
                 </Link>
                 <span className="text-xs text-nx-muted">
                   Interesados:{' '}
@@ -274,8 +320,8 @@ export default function DashboardOverview() {
 
           {commercial ? (
             <PageSection
-              title="Pipeline y reuniones"
-              description="Etapas comerciales y reuniones por estado."
+              title="Base y reuniones"
+              description="Prospectos en la base interna y reuniones por estado."
               defaultOpen={false}
             >
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
@@ -289,9 +335,9 @@ export default function DashboardOverview() {
                 />
                 <StatCard label="Total reuniones" value={String(commercial.meetings_total)} />
                 <StatCard
-                  label="Pipeline abierto"
+                  label="Base abierta"
                   value={String(commercial.pipeline_open_count)}
-                  hint="Fuera de ganado/perdido."
+                  hint="Prospectos activos fuera de ganado/perdido."
                 />
               </div>
               <div className="mt-4 grid gap-4 lg:grid-cols-2">
@@ -351,6 +397,30 @@ export default function DashboardOverview() {
               </div>
             </PageSection>
           ) : null}
+
+          <PageSection
+            title="Qué canal convierte"
+            description="Enviados, respuestas y reuniones por LinkedIn, email y WhatsApp."
+            collapsible={false}
+          >
+            {loading && !(data?.channel_funnel || []).length ? (
+              <p className="text-sm text-nx-muted">Cargando canales…</p>
+            ) : (
+              <ChannelFunnelTable rows={data?.channel_funnel ?? []} />
+            )}
+          </PageSection>
+
+          <PageSection
+            title="Qué variante convierte"
+            description="A/B de plantillas de mensaje (banco) — replies y reuniones por variante."
+            collapsible={false}
+          >
+            {loading && !(data?.variant_funnel || []).length ? (
+              <p className="text-sm text-nx-muted">Cargando variantes…</p>
+            ) : (
+              <VariantFunnelTable rows={data?.variant_funnel ?? []} />
+            )}
+          </PageSection>
 
           {intel ? (
             <PageSection

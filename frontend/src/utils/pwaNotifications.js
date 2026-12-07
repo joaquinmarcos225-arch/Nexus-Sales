@@ -12,6 +12,17 @@ function urlBase64ToUint8Array(base64String) {
 export async function registerSalesServiceWorker() {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null
   try {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event?.data?.type !== 'NX_SW_ACTIVATED') return
+      try {
+        const key = `nx_sw_reload_${event.data.ver || 'x'}`
+        if (sessionStorage.getItem(key) === '1') return
+        sessionStorage.setItem(key, '1')
+      } catch {
+        return
+      }
+      window.location.reload()
+    })
     return await navigator.serviceWorker.register('/sw.js', { scope: '/' })
   } catch {
     return null

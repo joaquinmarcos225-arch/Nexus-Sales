@@ -8,6 +8,9 @@ from dotenv import load_dotenv
 # Cargar backend/.env ANTES del resto de imports de app (misma ruta que uvicorn usa).
 _ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 _DOTENV_LOADED = load_dotenv(_ENV_FILE, override=True)
+_MEOW_ENV_FILE = Path(__file__).resolve().parent.parent / ".env.meow"
+if _MEOW_ENV_FILE.is_file():
+    load_dotenv(_MEOW_ENV_FILE, override=True)
 
 import time
 
@@ -20,10 +23,12 @@ from app.services import outreach_metrics as om
 from app.routes.analytics import analytics_dashboard_router, router as analytics_router
 from app.routes.companies import router as companies_router
 from app.routes.credits import router as credits_router
+from app.routes.billing import router as billing_router
 from app.routes.billing_ops import router as billing_ops_router
 from app.routes.operations import router as operations_router
 from app.routes.campaigns import router as campaigns_router
 from app.routes.explorar import router as explorar_router
+from app.routes.campaign_presets import router as campaign_presets_router
 from app.routes.sequence_templates import router as sequence_templates_router
 from app.routes.go_live import router as go_live_router
 from app.routes.health import router as health_router
@@ -47,12 +52,20 @@ from app.routes.dev_testing import router as dev_testing_router
 from app.routes.auth_crm import router as auth_crm_router
 from app.routes.crm import router as crm_router
 from app.routes.whatsapp_webhooks import router as whatsapp_webhooks_router
+from app.routes.whatsapp_meow import router as whatsapp_meow_router
+from app.routes.whatsapp_meow_internal import router as whatsapp_meow_internal_router
 from app.routes.extension import router as extension_router
 from app.routes.support import router as support_router
+from app.routes.support_companies import router as support_companies_router
+from app.routes.contact_base import router as contact_base_router
 from app.routes.notifications import router as notifications_router
 from app.services.gmail_automation_flags import log_startup_gmail_automation_flag
 from app.middleware.dashboard_http import dashboard_http_guard
 from app.services.nexus_scheduler import shutdown_automation_scheduler, start_automation_scheduler
+from app.services.whatsapp_humanize_worker import (
+    shutdown_whatsapp_humanize_worker,
+    start_whatsapp_humanize_worker,
+)
 
 _log_level = (os.getenv("NEXUS_LOG_LEVEL") or "INFO").strip().upper()
 logging.basicConfig(
@@ -102,7 +115,9 @@ async def lifespan(_app: FastAPI):
         db.commit()
     log_startup_gmail_automation_flag()
     start_automation_scheduler()
+    start_whatsapp_humanize_worker()
     yield
+    shutdown_whatsapp_humanize_worker()
     shutdown_automation_scheduler()
 
 
@@ -157,7 +172,19 @@ async def lead_sourcing_http_diag(request: Request, call_next):
         raise
 
 
+NEXUS_EXTENSION_ORIGINS = ["chrome-extension://bpckohapoojkbbikcnjpahblaacbnnnb"]
+
+
 def _cors_origins() -> list[str]:
+    origins = _base_cors_origins()
+    extra = [o.strip().rstrip("/") for o in (os.getenv("NEXUS_EXTENSION_ORIGINS") or "").split(",") if o.strip()]
+    for origin in NEXUS_EXTENSION_ORIGINS + extra:
+        if origin not in origins:
+            origins.append(origin)
+    return origins
+
+
+def _base_cors_origins() -> list[str]:
     raw = (os.getenv("NEXUS_CORS_ORIGINS") or "").strip()
     defaults = [
         "http://localhost:5173",
@@ -201,12 +228,14 @@ app.include_router(google_calendar_router)
 app.include_router(connections_router)
 app.include_router(products_router)
 app.include_router(credits_router)
+app.include_router(billing_router)
 app.include_router(billing_ops_router)
 app.include_router(campaigns_router)
+app.include_router(campaign_presets_router)
 app.include_router(sequence_templates_router)
 app.include_router(prospects_router)
-app.include_router(explorar_router)
 app.include_router(lead_sourcing_router)
+app.include_router(explorar_router)
 app.include_router(outreach_router)
 app.include_router(outreach_tasks_router)
 app.include_router(meetings_router)
@@ -214,7 +243,11 @@ app.include_router(operations_router)
 app.include_router(auth_crm_router)
 app.include_router(crm_router)
 app.include_router(whatsapp_webhooks_router)
+app.include_router(whatsapp_meow_router)
+app.include_router(whatsapp_meow_internal_router)
 app.include_router(extension_router)
 app.include_router(support_router)
+app.include_router(support_companies_router)
+app.include_router(contact_base_router)
 app.include_router(notifications_router)
 app.include_router(dev_testing_router)

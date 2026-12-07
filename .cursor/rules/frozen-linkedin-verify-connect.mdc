@@ -14,7 +14,7 @@ alwaysApply: true
 - **Un click humano** abre el perfil (`Contactar` → tilde verde) vía `window.open` nombre fijo (sin extensión).
 - `Enviar mensaje` → copia + abre; tilde Enviar manual → mark-sent. **La secuencia sigue** si no hay respuesta registrada.
 - **Respondieron:** el SDR pega el mensaje inbound → `registerLinkedInInbound` → pausa secuencia + borrador en **Responder**.
-- Sale de Respondieron: tras pasar el horario de la reunión; si la secuencia avanza sin reply; o **Handoff** (SDR se encarga).
+- Sale de Respondieron: al quedar en **Reunión agendada** (meeting booked / grupo reuniones); si la secuencia avanza sin reply; o **Handoff** (SDR se encarga).
 - Historial / follow-ups sin scrape de grado.
 
 ## NO (prohibido — no reintroducir)
@@ -33,8 +33,8 @@ alwaysApply: true
 1. Card con mensaje (sin badge de prioridad).
 2. **Contactar** + tilde auto (tachado al hecho).
 3. **Enviar mensaje** + tilde gris manual (= enviado).
-4. **Respondieron** (post mark-sent): pegar inbound → Generar respuesta → card **Responder**. Sale tras la reunión, si la secuencia sigue, o **Handoff**.
-5. **Responder**: mismo patrón copy + tilde.
+4. **Respondieron** (post mark-sent): pegar inbound → Generar respuesta → card **Responder**. Sale al agendar (Reunión agendada), si la secuencia sigue, o **Handoff**.
+5. **Responder**: mismo patrón copy + tilde. Sin Contactar.
 
 ## Archivos del contrato
 

@@ -110,12 +110,17 @@ def _score_lead(
             "role": lead.role,
             "email": lead.email,
             "linkedin_url": lead.linkedin_url,
+            "industry_origin": getattr(lead, "industry_origin", None),
+            "company_size": getattr(lead, "company_size", None),
+            "employee_count": getattr(lead, "employee_count", None),
+            "size_origin": getattr(lead, "size_origin", None),
         }
         compat, breakdown_text, breakdown_details = scoring.score_prospect_breakdown(
             fields,
             campaign_country=campaign.target_country,
             campaign_industry=campaign.target_industry,
             campaign_role=campaign.target_role,
+            campaign_company_size=campaign.target_company_size,
         )
     display_min = get_min_lead_display_score()
     if compat >= fit_threshold:
@@ -255,6 +260,14 @@ def _sanitize_companies(
         )
     merged = merge_company_candidates(refreshed)
     companies = [c for c in merged if passes_web_search_company_row(c)]
+    from app.services.lead_sourcing.firmographics import annotate_companies_for_icp
+
+    companies = annotate_companies_for_icp(
+        companies,
+        campaign_industry=campaign.target_industry,
+        campaign_company_size=campaign.target_company_size,
+        drop_contradictory=True,
+    )
     directories = [
         c for c in merged if c.result_kind == "directory_source" and passes_relevance_threshold(c)
     ]
@@ -730,8 +743,16 @@ def _run_companies(
     except Exception:  # noqa: BLE001
         cached_co, cache_co_diag = [], {"error": "lookup_failed"}
     meta["nexus_company_cache"] = cache_co_diag
-
     remain = max(0, company_limit - len(cached_co))
+    try:
+        from app.services.lead_sourcing.cogs_runtime_metrics import record_central_repo
+
+        record_central_repo(
+            reused=len(cached_co),
+            provider_calls_avoided=1 if cached_co and remain == 0 else 0,
+        )
+    except Exception:  # noqa: BLE001
+        pass
     found_web: list = []
     if remain > 0:
         found_web = _sanitize_companies(
@@ -756,16 +777,19 @@ def _run_companies(
             by_key[key] = c
             continue
         # Preferir el que tenga dominio corporativo usable.
+        from app.services.lead_sourcing.firmographics import overlay_company_firmographics
         from app.services.lead_sourcing.prospeo_contact_validation import (
             is_prospeo_searchable_domain,
         )
 
         prev_ok = is_prospeo_searchable_domain(prev_c.company_domain)
         new_ok = is_prospeo_searchable_domain(c.company_domain)
+        winner, other = prev_c, c
         if new_ok and not prev_ok:
-            by_key[key] = c
+            winner, other = c, prev_c
         elif (c.icp_relevance_score or 0) > (prev_c.icp_relevance_score or 0):
-            by_key[key] = c
+            winner, other = c, prev_c
+        by_key[key] = overlay_company_firmographics(winner, other)
     companies = sorted(
         by_key.values(),
         key=lambda c: -(c.icp_relevance_score or 0),
@@ -889,6 +913,9 @@ def _run_enrich(db: Session, row, meta: dict, campaign: Campaign) -> int:
         _merge_debug_list("prospeo_contact_debug", batch_stats.get("contact_validation_debug"))
         _merge_debug_list("prospeo_contact_debug", batch_stats.get("contact_validation_debug"))
         _merge_debug_list("prospeo_search_debug", batch_stats.get("prospeo_search_debug"))
+        skip_map = batch_stats.get("prospeo_empty_domain_roles")
+        if isinstance(skip_map, dict):
+            meta["prospeo_empty_domain_roles"] = skip_map
         ph = batch_stats.get("prospeo_health")
         if isinstance(ph, dict):
             from app.services.lead_sourcing.prospeo_api_health import sanitize_prospeo_health_dict
@@ -904,6 +931,7 @@ def _run_enrich(db: Session, row, meta: dict, campaign: Campaign) -> int:
     use_cached_health = bool(cached_ph) and (
         company_offset > 0 or prospeo_rate_limit_cooldown_active(cached_ph)
     )
+    prior_empty = meta.get("prospeo_empty_domain_roles")
     companies, people, enrich_stats = run_mvp_company_enrichment(
         companies=companies,
         people=people,
@@ -915,6 +943,7 @@ def _run_enrich(db: Session, row, meta: dict, campaign: Campaign) -> int:
         on_checkpoint=_checkpoint,
         cached_prospeo_health=cached_ph if use_cached_health else None,
         db=db,
+        prior_empty_searches=prior_empty if isinstance(prior_empty, dict) else None,
     )
     store.save_companies(row, companies)
     people = _filter_crm_excluded_people(db, campaign.company_id, people)
@@ -925,6 +954,9 @@ def _run_enrich(db: Session, row, meta: dict, campaign: Campaign) -> int:
         meta["enrich_progress"] = ep
     _merge_debug_list("prospeo_contact_debug", enrich_stats.get("contact_validation_debug"))
     _merge_debug_list("prospeo_search_debug", enrich_stats.get("prospeo_search_debug"))
+    skip_map = enrich_stats.get("prospeo_empty_domain_roles")
+    if isinstance(skip_map, dict):
+        meta["prospeo_empty_domain_roles"] = skip_map
     ph = enrich_stats.get("prospeo_health")
     if isinstance(ph, dict):
         from app.services.lead_sourcing.prospeo_api_health import sanitize_prospeo_health_dict
@@ -1047,6 +1079,15 @@ def _run_b2c_people(
     remain = max(0, limit - len(cached))
     people: list = list(cached)
     diag: dict = {"nexus_cache": cache_diag}
+    try:
+        from app.services.lead_sourcing.cogs_runtime_metrics import record_central_repo
+
+        record_central_repo(
+            reused=len(cached),
+            provider_calls_avoided=1 if cached and remain == 0 else 0,
+        )
+    except Exception:  # noqa: BLE001
+        pass
     if remain > 0:
         prospeo_people, prospeo_diag = search_b2c_people(
             campaign,
@@ -1056,6 +1097,7 @@ def _run_b2c_people(
             exclude_emails=excl_emails,
             exclude_linkedin=excl_linkedin,
             exclude_phones=excl_phones,
+            db=db,
         )
         diag.update(prospeo_diag if isinstance(prospeo_diag, dict) else {})
         # Evitar duplicar email/LI ya traídos del cache.
@@ -1075,6 +1117,12 @@ def _run_b2c_people(
                 seen_li.add(li)
             if len(people) >= limit:
                 break
+        try:
+            from app.services.lead_sourcing.cogs_runtime_metrics import record_central_repo
+
+            record_central_repo(provider_new=max(0, len(people) - len(cached)))
+        except Exception:  # noqa: BLE001
+            pass
     # Ya vienen con score B2C; no re-scorar con lógica B2B (industria/empresa).
     fit = get_min_lead_display_score()
     for p in people:
@@ -1135,7 +1183,9 @@ def _run_role_first_people(
     people_limit: int = 40,
 ) -> int:
     """B2B sin industria: personas por rol ICP + región (Prospeo person-first)."""
-    from app.services.lead_sourcing.role_person_search import search_role_first_people
+    from app.services.lead_sourcing.role_person_search import (
+        collect_role_first_people_progressive,
+    )
     from app.services.prospect_ingestion import company_contact_exclusion_sets
 
     # Contactos ya en la empresa (otras campañas / otros vendedores): no volver a traerlos.
@@ -1169,52 +1219,33 @@ def _run_role_first_people(
     else:
         max_enrich = max(4, min(12, (limit + 1) // 2))
 
-    cached: list = []
-    cache_diag: dict = {}
+    people, diag = collect_role_first_people_progressive(
+        campaign,
+        limit=limit,
+        max_enrich=max_enrich,
+        exclude_emails=excl_emails,
+        exclude_linkedin=excl_linkedin,
+        exclude_phones=excl_phones,
+        require_mobile=require_mobile,
+        db=db,
+    )
+    if not isinstance(diag, dict):
+        diag = {}
+    cache_diag = diag.get("nexus_cache") if isinstance(diag.get("nexus_cache"), dict) else {}
+    cached_n = sum(
+        1 for p in people if getattr(p, "provider", None) == "nexus_cache"
+    )
+    provider_queries = int(diag.get("provider_queries") or 0)
     try:
-        from app.services.nexus_contact_cache import find_cached_leads_for_campaign
+        from app.services.lead_sourcing.cogs_runtime_metrics import record_central_repo
 
-        cached, cache_diag = find_cached_leads_for_campaign(
-            db,
-            campaign,
-            limit=limit,
-            exclude_emails=excl_emails,
-            exclude_linkedin=excl_linkedin,
-            exclude_phones=excl_phones,
+        record_central_repo(
+            reused=cached_n,
+            provider_calls_avoided=1 if people and provider_queries == 0 else 0,
+            provider_new=max(0, len(people) - cached_n),
         )
     except Exception:  # noqa: BLE001
-        cached, cache_diag = [], {"error": "lookup_failed"}
-
-    remain = max(0, limit - len(cached))
-    people: list = list(cached)
-    diag: dict = {"nexus_cache": cache_diag}
-    if remain > 0:
-        prospeo_people, prospeo_diag = search_role_first_people(
-            campaign,
-            limit=remain,
-            max_enrich=max_enrich,
-            exclude_emails=excl_emails,
-            exclude_linkedin=excl_linkedin,
-            exclude_phones=excl_phones,
-            require_mobile=require_mobile,
-        )
-        diag.update(prospeo_diag if isinstance(prospeo_diag, dict) else {})
-        seen_em = {(p.email or "").strip().lower() for p in people if p.email}
-        seen_li = {
-            (p.linkedin_url or "").strip().lower() for p in people if p.linkedin_url
-        }
-        for p in prospeo_people:
-            em = (p.email or "").strip().lower()
-            li = (p.linkedin_url or "").strip().lower()
-            if (em and em in seen_em) or (li and li in seen_li):
-                continue
-            people.append(p)
-            if em:
-                seen_em.add(em)
-            if li:
-                seen_li.add(li)
-            if len(people) >= limit:
-                break
+        pass
     fit = get_min_lead_display_score()
     for p in people:
         score = int(p.compatibility_score or 0)
@@ -1384,6 +1415,45 @@ def run_step(
                 step=sub,
                 stage=row.stage,
                 message=f"Paso «{sub}» completado",
+                result_count=last_count,
+            )
+            store.save_meta(row, meta)
+            db.commit()
+
+        # Empresa→enrich sin gente: caer a rol-first (misma campaña, no dejar 0 eterno).
+        people_now = store.load_people(row) or []
+        from app.services.lead_sourcing.sourcing_route import campaign_has_role_icp
+
+        if (
+            step == "full"
+            and not campaign_is_b2c(campaign)
+            and not campaign_uses_role_first_sourcing(campaign)
+            and campaign_has_role_icp(campaign)
+            and len(people_now) == 0
+        ):
+            append_log(
+                meta,
+                step="people_direct",
+                stage="searching_people",
+                event="info",
+                message="Sin contactos vía empresas; reintento por rol ICP.",
+            )
+            store.save_meta(row, meta)
+            db.commit()
+            last_count = _execute_substep(
+                db,
+                row,
+                meta,
+                campaign,
+                "people_direct",
+                company_limit=company_limit,
+                people_limit=people_limit,
+            )
+            mark_finished(
+                meta,
+                step="people_direct",
+                stage=row.stage,
+                message="Paso «people_direct» completado (fallback rol-first)",
                 result_count=last_count,
             )
             store.save_meta(row, meta)

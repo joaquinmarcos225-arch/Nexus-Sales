@@ -92,10 +92,11 @@ def test_nexus_3_template_validates():
     from app.core.sequence_templates import nexus_3_li_email_wa_plan, validate_plan
 
     plan = validate_plan(nexus_3_li_email_wa_plan())
-    assert len(plan["steps"]) == 3
+    assert len(plan["steps"]) == 4
     assert plan["steps"][0]["channel"] == "linkedin"
     assert plan["steps"][1]["channel"] == "email"
-    assert plan["steps"][2]["channel"] == "whatsapp"
+    assert plan["steps"][2]["channel"] == "linkedin"
+    assert plan["steps"][3]["channel"] == "whatsapp"
 
 
 def test_default_mvp_channels_include_whatsapp():

@@ -8,7 +8,9 @@ import {
   LinkedInRespondieronModal,
   LinkedInRespondieronPanel,
 } from './LinkedInRespondieronPanel.jsx'
-import { WhatsAppAssistQueue } from './WhatsAppAssistQueue.jsx'
+import { WhatsAppAutomatedPanel } from './WhatsAppAutomatedPanel.jsx'
+import { CallAssistQueue } from './CallAssistQueue.jsx'
+import { MailAutomatedPanel } from './MailAutomatedPanel.jsx'
 import { MailSentQueue } from './MailSentQueue.jsx'
 import { AlertBanner } from '../AlertBanner.jsx'
 import {
@@ -21,6 +23,7 @@ import {
   fetchCampaignProspects,
   fetchLinkedInAssistQueue,
   fetchWhatsAppAssistQueue,
+  fetchCallAssistQueue,
   fetchMailQueue,
   fetchCompanyOutreachTasks,
   fetchGoogleIntegrationVerify,
@@ -30,13 +33,13 @@ import {
   markLinkedInAssistedSent,
   beginWhatsAppAssistedSession,
   markWhatsAppAssistedSent,
+  markCallAssistDone,
   markLinkedInConnectSent,
   reportLinkedInConnectionStatus,
   regenerateLinkedInAssistedReply,
   registerLinkedInInbound,
   pauseProspectSequence,
   reactivateProspectSequence,
-  runScheduledCampaignFollowups,
   startCampaignOutreach,
   stopCampaignOutreach,
   continueCampaignWithoutChannel,
@@ -46,14 +49,17 @@ import { useAuth } from '../../context/AuthContext.jsx'
 import { isManagerOrGerente } from '../../data/navigation.js'
 import {
   campaignMilestones,
+  campaignUsesSequenceChannel,
   channelLabel,
   milestoneChannelChipClass,
   milestoneCompletionCounts,
   milestoneShortLabel,
   prospectNextMilestoneSummary,
+  resolveCampaignFocusChannel,
   sequenceGroupLabel,
 } from '../../utils/sequenceUi.js'
 import { formatLocalDateTime } from '../../utils/instantFormat.js'
+import { isPostergadosCampaign } from '../../utils/postergadosCampaign.js'
 import {
   copyTextToClipboard,
   hasRealLinkedInUrl,
@@ -77,6 +83,7 @@ import {
   markLiContactarDone,
   openLiSafeProfile,
 } from '../../utils/linkedinLiSafe.js'
+import { linkedInBubbleHint, linkedInClipboardText } from '../../utils/linkedinDraftBubbles.js'
 import {
   armWhatsAppOpenChatViaExtension,
   isNexusWhatsAppExtensionReady,
@@ -90,7 +97,6 @@ import { ProspectQuotaBar } from '../campaigns/ProspectQuotaBar.jsx'
 import { CampaignSetupChecklist } from '../campaigns/CampaignSetupChecklist.jsx'
 import { ChannelEnrichCountdown } from '../campaigns/ChannelEnrichCountdown.jsx'
 import { orderChannels } from '../../utils/campaignChannels.js'
-import { hasUsableWhatsApp } from '../../utils/phoneUtils.js'
 import { ProspectActivityBadge } from '../campaigns/ProspectActivityBadge.jsx'
 import { showOpsDebug } from '../../utils/opsDebug.js'
 
@@ -208,11 +214,15 @@ function softClip(text, maxLen = 180) {
   return `${base}…`
 }
 
-function buildUnifiedFeed(campaign, outreach, prospects) {
+function buildUnifiedFeed(campaign, outreach, prospects, liveActivityLog = null) {
   const items = []
-  const activityLog = Array.isArray(campaign?.outreach_activity_log)
-    ? campaign.outreach_activity_log
-    : []
+  const activityLog = Array.isArray(liveActivityLog)
+    ? liveActivityLog
+    : Array.isArray(outreach?.outreach_activity_log)
+      ? outreach.outreach_activity_log
+      : Array.isArray(campaign?.outreach_activity_log)
+        ? campaign.outreach_activity_log
+        : []
   const logKindLabels = {
     linkedin_suggested: 'LinkedIn sugerido',
     linkedin_prepared: 'Mensaje preparado (LinkedIn)',
@@ -239,6 +249,7 @@ function buildUnifiedFeed(campaign, outreach, prospects) {
           : msg,
       source: 'log',
       kind: k,
+      channel: row.channel || null,
     })
   }
   const pmap = new Map(prospects.map((p) => [p.id, p]))
@@ -255,6 +266,11 @@ function buildUnifiedFeed(campaign, outreach, prospects) {
       } else if (raw.includes('[LinkedIn · respuesta real]')) {
         text = `Respuesta por LinkedIn · ${name}`
         preview = raw.replace('[LinkedIn · respuesta real]', '').trim()
+      } else if (raw.includes('[WhatsApp · respuesta real]')) {
+        text = `Respuesta por WhatsApp · ${name}`
+        preview = raw
+          .replace(/^\[WhatsApp · respuesta real\]\s*/i, '')
+          .trim()
       } else {
         text = `Nexus detectó respuesta · ${name}`
         preview = raw
@@ -264,6 +280,7 @@ function buildUnifiedFeed(campaign, outreach, prospects) {
         text: preview ? `${text} — «${softClip(preview, 180)}»` : text,
         source: 'msg',
         kind: 'inbound',
+        channel: m.channel || null,
       })
     } else if (m.sender_type === 'system') {
       const raw = (m.message || '').trim()
@@ -280,14 +297,22 @@ function buildUnifiedFeed(campaign, outreach, prospects) {
         text: line,
         source: 'msg',
         kind: 'system',
+        channel: m.channel || null,
       })
     } else if (m.sender_type === 'ai') {
       const ch = channelLabel(m.channel)
+      const raw = (m.message || '').trim()
+      const nativeAuto =
+        raw.includes('[WhatsApp · respuesta automática Nexus · nativo]') ||
+        raw.includes('[WhatsApp · respuesta automática Nexus]')
       items.push({
         at: m.created_at,
-        text: `Nexus generó mensaje (${ch}) · ${name}`,
+        text: nativeAuto
+          ? `WhatsApp enviado (respuesta Nexus) · ${name}`
+          : `Nexus generó mensaje (${ch}) · ${name}`,
         source: 'msg',
         kind: 'outbound',
+        channel: m.channel || null,
       })
     } else if (m.sender_type === 'user' && m.direction === 'outbound') {
       const raw = (m.message || '').trim()
@@ -299,6 +324,7 @@ function buildUnifiedFeed(campaign, outreach, prospects) {
         text,
         source: 'msg',
         kind: 'linkedin_sent',
+        channel: m.channel || null,
       })
     }
   }
@@ -320,8 +346,6 @@ const SEQUENCE_FILTER_OPTIONS = [
   { key: 'all', label: 'Todos' },
   { key: 'contactado', label: 'Contactados' },
   { key: 'encajonado', label: 'Encajonados' },
-  { key: 'proximo_follow_up', label: 'Próximos follow-ups' },
-  { key: 'follow_ups', label: 'Follow-up' },
   { key: 'postergado', label: 'Postergados' },
   { key: 'descanso', label: 'Descanso' },
   { key: 'reuniones', label: 'Reunión agendada' },
@@ -339,6 +363,7 @@ export function CampaignOutreachSection({
   focusNotificaciones = false,
   freeze = false,
   onChanged,
+  onOpenProspect,
 }) {
   const { user } = useAuth()
   const showManagerTools = showOpsDebug
@@ -368,7 +393,6 @@ export function CampaignOutreachSection({
   /** Reuniones de campaña (para sacar Respondieron tras que sucedan). */
   const [campaignMeetings, setCampaignMeetings] = useState(/** @type {object[]} */ ([]))
   const [pendingTasks, setPendingTasks] = useState(0)
-  const [followupsSent, setFollowupsSent] = useState(0)
   const [liModal, setLiModal] = useState({
     open: false,
     prospect: null,
@@ -383,8 +407,18 @@ export function CampaignOutreachSection({
   const [liRegenerating, setLiRegenerating] = useState(null)
   const [liQueue, setLiQueue] = useState({ tasks: [], total_pending: 0 })
   const [waQueue, setWaQueue] = useState({ tasks: [], total_pending: 0 })
-  const [mailQueue, setMailQueue] = useState({ items: [], total: 0 })
+  const [callQueue, setCallQueue] = useState({ tasks: [], total_pending: 0 })
+  const [mailQueue, setMailQueue] = useState({
+    items: [],
+    total: 0,
+    pending_total: 0,
+    limit: null,
+    remaining_today: null,
+    days: [],
+    mailbox: null,
+  })
   const [waBusy, setWaBusy] = useState(null)
+  const [callBusy, setCallBusy] = useState(null)
   const [gmailDraftOk, setGmailDraftOk] = useState(null)
   const [gmailSendOk, setGmailSendOk] = useState(null)
   const [gmailSyncOk, setGmailSyncOk] = useState(null)
@@ -401,6 +435,7 @@ export function CampaignOutreachSection({
   const [progressNote, setProgressNote] = useState(null)
   const [skipChannelBusy, setSkipChannelBusy] = useState(false)
   const prevLiPendingRef = useRef(/** @type {number | null} */ (null))
+  const outreachLoadedRef = useRef(false)
 
   const calendarDebugStorageKey = useMemo(() => {
     if (!companyId || !campaignId) {
@@ -458,13 +493,16 @@ export function CampaignOutreachSection({
       setMeetingsN(0)
       setCampaignMeetings([])
       setPendingTasks(0)
-      setFollowupsSent(0)
       return
     }
-    setLoading(true)
-    setError(null)
+    // Soft refresh: si ya hay datos, no poner “Cargando…” y tapar la UI al iniciar secuencia.
+    const soft = Boolean(outreachLoadedRef.current)
+    if (!soft) {
+      setLoading(true)
+      setError(null)
+    }
     try {
-      const [data, mrows, tasks, prospectsRows, queue, waQ, mailQ, googleVerify] = await Promise.all([
+      const [data, mrows, tasks, prospectsRows, queue, waQ, callQ, mailQ, googleVerify] = await Promise.all([
         fetchCampaignOutreach(campaignId),
         fetchCampaignMeetings(campaignId).catch(() => []),
         companyId
@@ -477,6 +515,7 @@ export function CampaignOutreachSection({
         fetchCampaignProspects(campaignId).catch(() => null),
         fetchLinkedInAssistQueue(campaignId).catch(() => ({ tasks: [], total_pending: 0 })),
         fetchWhatsAppAssistQueue(campaignId).catch(() => ({ tasks: [], total_pending: 0 })),
+        fetchCallAssistQueue(campaignId).catch(() => ({ tasks: [], total_pending: 0 })),
         fetchMailQueue(campaignId).catch(() => ({ items: [], total: 0 })),
         companyId && campaign?.seller_id
           ? fetchGoogleIntegrationVerify(companyId, campaign.seller_id, { deep: false }).catch(() => null)
@@ -489,6 +528,7 @@ export function CampaignOutreachSection({
           : Boolean(gmail.connected || gmail.effective_status === 'connected'),
       )
       setOutreach(data)
+      outreachLoadedRef.current = true
       setSequenceBlock(data?.sequence_block && typeof data.sequence_block === 'object' ? data.sequence_block : null)
       if (data?.progress_note) {
         const note = String(data.progress_note)
@@ -509,7 +549,6 @@ export function CampaignOutreachSection({
       const rows = Array.isArray(prospectsRows) ? prospectsRows : null
       if (rows) {
         setProspectRows(rows)
-        setFollowupsSent(rows.reduce((acc, p) => acc + (Number(p.followup_count) || 0), 0))
       }
       const liPending = Number(queue?.total_pending) || 0
       if (prevLiPendingRef.current !== null && liPending > prevLiPendingRef.current) {
@@ -539,17 +578,45 @@ export function CampaignOutreachSection({
             }
           : { tasks: [], total_pending: 0 },
       )
+      setCallQueue(
+        callQ && typeof callQ === 'object'
+          ? {
+              tasks: Array.isArray(callQ.tasks) ? callQ.tasks : [],
+              total_pending: Number(callQ.total_pending) || 0,
+            }
+          : { tasks: [], total_pending: 0 },
+      )
       setMailQueue(
         mailQ && typeof mailQ === 'object'
           ? {
               items: Array.isArray(mailQ.items) ? mailQ.items : [],
               total: Number(mailQ.total) || (Array.isArray(mailQ.items) ? mailQ.items.length : 0),
+              pending_total: Number(mailQ.pending_total) || 0,
+              limit: mailQ.limit != null ? Number(mailQ.limit) : null,
+              remaining_today:
+                mailQ.remaining_today != null ? Number(mailQ.remaining_today) : null,
+              days: Array.isArray(mailQ.days) ? mailQ.days : [],
+              mailbox: mailQ.mailbox && typeof mailQ.mailbox === 'object' ? mailQ.mailbox : null,
             }
-          : { items: [], total: 0 },
+          : {
+              items: [],
+              total: 0,
+              pending_total: 0,
+              limit: null,
+              remaining_today: null,
+              days: [],
+              mailbox: null,
+            },
       )
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-      setOutreach(null)
+      const msg = e instanceof Error ? e.message : String(e)
+      // Poll de fondo: no pisar un error de acción (p.ej. “ya agendó reunión”) con un 500 genérico.
+      if (!soft) {
+        setError(msg)
+        setOutreach(null)
+      } else if (import.meta.env.DEV) {
+        console.warn('[outreach poll]', msg)
+      }
     } finally {
       setLoading(false)
     }
@@ -677,15 +744,20 @@ export function CampaignOutreachSection({
     }
   }, [load])
 
-  // Mientras haya tareas LinkedIn, refrescar cola (sin probe).
+  // Refrescar cola LI; más rápido si falta borrador en alguna tarjeta.
   useEffect(() => {
-    const waiting = (liQueue.tasks || []).some(
+    const tasks = liQueue.tasks || []
+    const waiting = tasks.some(
       (t) => t.action === 'connect' || t.action === 'message' || t.action === 'reply',
     )
+    const needsDraft = tasks.some(
+      (t) => (t.action === 'message' || t.action === 'reply') && !(String(t.message || '').trim()),
+    )
     if (!waiting || freeze) return undefined
+    const ms = needsDraft ? 4000 : 12_000
     const id = window.setInterval(() => {
       void load()
-    }, 12_000)
+    }, ms)
     return () => window.clearInterval(id)
   }, [liQueue.tasks, freeze, load])
 
@@ -993,44 +1065,15 @@ export function CampaignOutreachSection({
   const isIndividualContainer =
     campaignName === 'Secuencias individuales' ||
     campaignName.startsWith('Nexus · Secuencias individuales')
+  const isPostergados = isPostergadosCampaign(campaign)
 
+  // Solo búsquedas REALES en curso. No inventar cartel por email/LI faltante
+  // (listas CRM ya vienen con skipped y el banner quedaba eterno al pedo).
   const pendingChannelEnrich = useMemo(() => {
-    const plan = campaign?.sequence_plan
-    const steps = Array.isArray(plan?.steps) ? plan.steps : []
-    const needed = new Set()
-    for (const step of steps) {
-      const ch = String(step?.channel || '')
-        .trim()
-        .toLowerCase()
-      if (ch === 'email') needed.add('email')
-      else if (ch === 'linkedin') needed.add('linkedin')
-      else if (ch === 'whatsapp' || ch === 'wa' || ch === 'phone') needed.add('phone')
-    }
-    if (needed.size === 0) {
-      // Sin plan explícito: si ya está searching, igual mostramos countdown.
-      return list.filter((p) => String(p?.channel_enrich_status || '').toLowerCase() === 'searching')
-    }
-    return list.filter((p) => {
-      const st = String(p?.channel_enrich_status || '').toLowerCase()
-      if (st === 'searching') return true
-      if (st === 'done' || st === 'timed_out' || st === 'skipped') return false
-      if (p?.sequence_started_at) return false
-      const missing = []
-      if (needed.has('email') && !(String(p?.email || '').includes('@'))) missing.push('email')
-      if (
-        needed.has('linkedin') &&
-        !(String(p?.linkedin_url || '').toLowerCase().includes('linkedin.com/in'))
-      ) {
-        missing.push('linkedin')
-      }
-      if (needed.has('phone') && !hasUsableWhatsApp(p?.phone, p?.whatsapp)) {
-        missing.push('phone')
-      }
-      return missing.length > 0
-    })
-  }, [list, campaign?.sequence_plan])
+    return list.filter((p) => String(p?.channel_enrich_status || '').toLowerCase() === 'searching')
+  }, [list])
 
-  // Quitar countdown de start cuando ya no hay búsquedas pendientes.
+  // Quitar countdown cuando ya no hay searching (o al vencer el reloj).
   useEffect(() => {
     if (!startEnrichWait) return undefined
     if (busyAction === 'toggle') return undefined
@@ -1040,14 +1083,24 @@ export function CampaignOutreachSection({
     return undefined
   }, [pendingChannelEnrich, startEnrichWait, busyAction])
 
+  // Feed live: refrescar aunque la campaña no esté “running” (secuencia individual / sync).
+  // Antes solo polleaba con running=true cada 30s → sin F5 no veías reuniones nuevas.
   useEffect(() => {
-    if (!running || freeze || !campaignId) {
-      return undefined
-    }
-    const id = setInterval(() => {
+    if (freeze || !campaignId) return undefined
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void load()
-    }, 30_000)
-    return () => clearInterval(id)
+    }
+    const ms = running ? 10_000 : 12_000
+    const id = window.setInterval(tick, ms)
+    const onVis = () => {
+      if (document.visibilityState === 'visible') tick()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', onVis)
+    }
   }, [running, freeze, campaignId, load])
 
   // Tras iniciar: refrescar más seguido mientras llegan prospectos del sourcing en background.
@@ -1076,7 +1129,9 @@ export function CampaignOutreachSection({
     const errs = Array.isArray(res?.error_messages) ? res.error_messages : []
     const enrichPending = Number(res?.channel_enrich_pending) || 0
     const parts = [
-      isIndividualContainer
+      isPostergados
+        ? 'Postergados en marcha — recontacta en la fecha pedida, sin búsqueda de prospectos.'
+        : isIndividualContainer
         ? enrichPending > 0
           ? 'Secuencia iniciada — buscando datos faltantes antes del primer toque.'
           : 'Secuencia individual en marcha — solo envíos, sin búsqueda de prospectos.'
@@ -1085,7 +1140,7 @@ export function CampaignOutreachSection({
     if (enrichPending > 0) {
       parts.push(
         enrichPending === 1
-          ? 'completando canales en Prospeo (puede tardar hasta 2 min)'
+          ? 'completando canales (puede tardar hasta 2 min)'
           : `buscando datos de ${enrichPending} contactos (puede tardar hasta 2 min)`,
       )
     }
@@ -1097,7 +1152,7 @@ export function CampaignOutreachSection({
       (Number.isFinite(afterCount) && afterCount > 0) ||
       (Number(stats?.total_prospects) || 0) > 0 ||
       list.length > 0
-    if (!isIndividualContainer) {
+    if (!isIndividualContainer && !isPostergados) {
       if (res?.sourcing_queued) {
         parts.push('buscando e importando prospectos en segundo plano')
       } else if (quotaMet) {
@@ -1162,57 +1217,7 @@ export function CampaignOutreachSection({
     setError(null)
     setActivationNote(null)
 
-    const enrichTargets = pendingChannelEnrich
-    if (enrichTargets.length > 0) {
-      const first = enrichTargets[0]
-      const labels = []
-      const plan = campaign?.sequence_plan
-      const steps = Array.isArray(plan?.steps) ? plan.steps : []
-      const needed = new Set(
-        steps.map((s) => String(s?.channel || '').trim().toLowerCase()).filter(Boolean),
-      )
-      if (needed.has('email') || steps.some((s) => s?.channel === 'email')) {
-        if (!(String(first?.email || '').includes('@'))) labels.push('email')
-      }
-      if (
-        needed.has('linkedin') ||
-        steps.some((s) => String(s?.channel || '').toLowerCase() === 'linkedin')
-      ) {
-        if (!(String(first?.linkedin_url || '').toLowerCase().includes('linkedin.com/in'))) {
-          labels.push('LinkedIn')
-        }
-      }
-      if (
-        needed.has('whatsapp') ||
-        needed.has('wa') ||
-        needed.has('phone') ||
-        steps.some((s) => ['whatsapp', 'wa', 'phone'].includes(String(s?.channel || '').toLowerCase()))
-      ) {
-        if (!(String(first?.phone || first?.whatsapp || '').trim())) labels.push('WhatsApp')
-      }
-      const deadlineAt = first?.channel_enrich_deadline_at || null
-      let maxSeconds = 120
-      if (deadlineAt) {
-        const rem = Math.ceil((new Date(deadlineAt).getTime() - Date.now()) / 1000)
-        if (Number.isFinite(rem) && rem > 5) maxSeconds = Math.min(180, Math.max(rem, 30))
-      } else {
-        // Deadline lo setea el backend al iniciar; contamos 2 min desde ahora.
-        maxSeconds = 120
-      }
-      setStartEnrichWait({
-        label: labels.length
-          ? `Buscando datos faltantes (${labels.join(', ')})…`
-          : first?.channel_enrich_message || 'Buscando datos faltantes…',
-        detail:
-          enrichTargets.length > 1
-            ? `Completando canales de ${enrichTargets.length} contactos antes de arrancar.`
-            : 'Nexus consulta Prospeo; después arranca la secuencia con el plan indicado.',
-        deadlineAt: deadlineAt || new Date(Date.now() + maxSeconds * 1000).toISOString(),
-        maxSeconds,
-      })
-    } else {
-      setStartEnrichWait(null)
-    }
+    setStartEnrichWait(null)
 
     try {
       // Arranque rápido: enrich corre en background (no espera 2 min en el HTTP).
@@ -1242,9 +1247,15 @@ export function CampaignOutreachSection({
         status: res?.campaign_status || 'running',
         automation_paused: false,
       })
-      // Si el backend diferió el enrich, mantener countdown hasta que deje de buscar.
-      if (Number(res?.channel_enrich_pending) > 0 || enrichTargets.length > 0) {
-        /* startEnrichWait se limpia cuando pendingChannelEnrich vacía */
+      // Cartel solo si el backend realmente dejó enrich en searching.
+      const pendingN = Number(res?.channel_enrich_pending) || 0
+      if (pendingN > 0) {
+        setStartEnrichWait({
+          label: `Buscando datos faltantes de ${pendingN} contacto${pendingN === 1 ? '' : 's'}…`,
+          detail: 'Nexus completa los canales faltantes; después sigue el plan.',
+          deadlineAt: new Date(Date.now() + 120 * 1000).toISOString(),
+          maxSeconds: 120,
+        })
       } else {
         setStartEnrichWait(null)
       }
@@ -1261,11 +1272,7 @@ export function CampaignOutreachSection({
         )
         onChanged?.({ status: 'running', automation_paused: false })
         void load()
-      } else if (enrichTargets.length > 0 || startEnrichWait) {
-        setActivationNote(
-          'Seguimos buscando datos faltantes. Mirando el contador arriba; la secuencia arranca sola cuando termine.',
-        )
-        setError(null)
+        setStartEnrichWait(null)
       } else {
         setError(msg)
         setStartEnrichWait(null)
@@ -1518,20 +1525,6 @@ export function CampaignOutreachSection({
     }
   }
 
-  async function handleRunFollowupsWorker() {
-    setBusyAction('followups')
-    setError(null)
-    try {
-      await runScheduledCampaignFollowups(campaignId)
-      await load()
-      onChanged?.()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusyAction('')
-    }
-  }
-
   function prospectFromTask(task) {
     if (!task) {
       return null
@@ -1592,7 +1585,7 @@ export function CampaignOutreachSection({
         console.warn('[LinkedIn] begin session', beginErr)
       }
 
-      const clipboardOk = await copyTextToClipboard(text)
+      const clipboardOk = await copyTextToClipboard(linkedInClipboardText(text))
 
       if (text && profileUrl) {
         void syncLinkedInPendingToExtension({
@@ -1608,7 +1601,7 @@ export function CampaignOutreachSection({
       if (hasExt && profileUrl) {
         assist = await assistLinkedInOnExistingTabViaExtension({
           profileUrl,
-          message: text,
+          message: linkedInClipboardText(text),
           sessionId,
           prospectId: p.id,
           isReply,
@@ -1631,9 +1624,10 @@ export function CampaignOutreachSection({
             assist?.mode === 'extension-chat-open' ||
             Boolean(assist?.composeUrl)))
 
+      const liBubbleHint = linkedInBubbleHint(text)
       setActivationNote(
         pasted
-          ? 'Mensaje pegado en LinkedIn. Revisá y enviá con Enter — Nexus lo detecta sola.'
+          ? `Mensaje pegado en LinkedIn. Revisá y enviá con Enter — Nexus lo detecta sola.${liBubbleHint ? ` ${liBubbleHint}` : ''}`
           : chatReady
             ? 'Chat abierto. Si el renglón está vacío, pegá con Ctrl+V.'
             : hasExt
@@ -1739,8 +1733,9 @@ export function CampaignOutreachSection({
       onChanged?.()
       await load()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
       await load()
+      setError(msg)
     } finally {
       setLiBusy(null)
     }
@@ -1761,15 +1756,26 @@ async function handleAbrirWhatsAppWeb(task) {
       }
       if (text) await copyTextToClipboard(text)
       if (isNexusWhatsAppExtensionReady()) {
-        // Extensión: abrir chat SIN ?text= (evita basura/truncado) y pegar el borrador exacto.
+        // Extensión: abrir chat SIN ?text= y pegar el borrador en el renglón.
         const sendUrl = waWebSendUrl(phone, '') || `https://web.whatsapp.com/send?phone=${phone}`
-        void armWhatsAppOpenChatViaExtension({
+        const arm = await armWhatsAppOpenChatViaExtension({
           sendUrl,
           prospectId,
           message: text,
           phoneDigits: phone,
           prospectName: task?.prospect_name || '',
         })
+        if (arm?.pasted) {
+          setActivationNote('WhatsApp Web: mensaje pegado en el renglón — enviá con Enter.')
+        } else if (arm?.needsLogin) {
+          setActivationNote('WhatsApp Web: escaneá el QR una vez. Después Nexus pega solo.')
+        } else if (arm?.pending) {
+          setActivationNote('WhatsApp Web: abriendo chat y pegando el mensaje…')
+        } else {
+          setActivationNote(
+            'WhatsApp Web abierto. Si el renglón quedó vacío, pegá con Ctrl+V (está en el portapapeles).',
+          )
+        }
       } else {
         // Sin extensión: no usar ?text= (WhatsApp Web trunca). Clipboard + Ctrl+V.
         const sendUrlClean = waWebSendUrl(phone, '') || `https://web.whatsapp.com/send?phone=${phone}`
@@ -1780,7 +1786,6 @@ async function handleAbrirWhatsAppWeb(task) {
         await load()
         return
       }
-      setActivationNote('WhatsApp Web: revisá el mensaje completo y enviá con Enter.')
       await load()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -1807,6 +1812,26 @@ async function handleAbrirWhatsAppWeb(task) {
       await load()
     } finally {
       setWaBusy(null)
+    }
+  }
+
+  async function handleMarkCallDone(task) {
+    const prospectId = Number(task?.prospect_id || 0)
+    if (!prospectId) return
+    setCallBusy(prospectId)
+    setCallQueue((prev) => {
+      const tasks = (prev.tasks || []).filter((t) => Number(t.prospect_id) !== prospectId)
+      return { ...prev, tasks, total_pending: tasks.length }
+    })
+    try {
+      await markCallAssistDone(prospectId)
+      onChanged?.()
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      await load()
+    } finally {
+      setCallBusy(null)
     }
   }
 
@@ -1873,7 +1898,7 @@ async function handleAbrirWhatsAppWeb(task) {
     const profileUrl = linkedInOpenUrl(p.linkedin_url)
     setLiBusy(p.id)
     try {
-      const clipboardOk = text ? await copyTextToClipboard(text) : false
+      const clipboardOk = text ? await copyTextToClipboard(linkedInClipboardText(text)) : false
       await openLiSafeProfile(profileUrl)
       setActivationNote(
         clipboardOk
@@ -1912,8 +1937,7 @@ async function handleAbrirWhatsAppWeb(task) {
 
   const liTasks = liQueue.tasks ?? []
   const waTasks = waQueue.tasks ?? []
-  const mailItems = mailQueue.items ?? []
-
+  const callTasks = callQueue.tasks ?? []
   /** Enviados LI sin reply en cola: el SDR puede registrar Respondieron. */
   const liSentAwaitingHuman = useMemo(() => {
     const replyIds = new Set(
@@ -1968,9 +1992,11 @@ async function handleAbrirWhatsAppWeb(task) {
       if (!hasRealLinkedInUrl(p.linkedin_url)) return false
       if (String(p.linkedin_assist_status || '').toLowerCase() !== 'sent') return false
 
+      // Ya en «Reunión agendada»: no Respondieron ni Handoff.
+      const group = String(p.sequence_group || '').toLowerCase()
+      if (group === 'reuniones') return false
       const phase = meetingPhase(p.id)
-      if (phase === 'ended') return false
-      if (phase === 'upcoming') return true
+      if (phase === 'upcoming' || phase === 'ended') return false
       if (sequenceAdvancedAfterLiSent(p)) return false
       return true
     })
@@ -2015,13 +2041,14 @@ async function handleAbrirWhatsAppWeb(task) {
     const text = String(message || '').trim()
     if (!id || text.length < 2) return
 
-    // Cerrar al toque: el SDR sigue trabajando mientras Nexus genera.
+    // Cerrar modal: NO es Handoff. Solo omit corto mientras genera el borrador.
     setLiRespondieron(null)
     handoffLiRespondieron(id, { kind: 'omit' })
     setLiRespondieronDismissTick((n) => n + 1)
     setError(null)
-    setActivationNote(`Generando respuesta para ${name}… podés seguir con otras tareas.`)
+    setActivationNote(`Generando respuesta para ${name}… va a aparecer en Responder.`)
     setLiBusy(id)
+    setLiSectionOpen(true)
 
     try {
       const result = await registerLinkedInInbound(id, { message: text })
@@ -2029,10 +2056,11 @@ async function handleAbrirWhatsAppWeb(task) {
       setLiRespondieronDismissTick((n) => n + 1)
       setActivationNote(
         result?.reply_draft_ready
-          ? `Listo: respuesta para ${name} en Responder. Secuencia pausada.`
+          ? `Listo: borrador para ${name} en Responder. Copiá, enviá y confirmá con la tilde.`
           : result?.echo_ignored
             ? `No registramos ese texto (parecía eco del mensaje enviado).`
-            : result?.detail || `Respuesta de ${name} registrada.`,
+            : result?.detail ||
+              `Registramos la respuesta de ${name}. Si no ves el borrador, recargá LinkedIn.`,
       )
       notifyLinkedInQueueChanged({ inbound: true, prospectId: id })
       onChanged?.()
@@ -2048,7 +2076,7 @@ async function handleAbrirWhatsAppWeb(task) {
   }
 
   const unifiedFeed = useMemo(
-    () => buildUnifiedFeed(campaign, outreach, list),
+    () => buildUnifiedFeed(campaign, outreach, list, outreach?.outreach_activity_log),
     [campaign, outreach, list],
   )
 
@@ -2102,22 +2130,87 @@ async function handleAbrirWhatsAppWeb(task) {
   const postergados = list.filter((p) => (p.sequence_group || '') === 'postergado')
   const liNotifCount = liTasks.length
   const waNotifCount = waTasks.length
-  const mailNotifCount = Number(mailQueue.total) || mailItems.length
-  const [liSectionOpen, setLiSectionOpen] = useState(true)
-  const [waSectionOpen, setWaSectionOpen] = useState(true)
-  const [mailSectionOpen, setMailSectionOpen] = useState(true)
+  const callNotifCount = callTasks.length
+  const mailNotifCount = Number(mailQueue.pending_total) || 0
+
+  const focusChannel = useMemo(
+    () =>
+      resolveCampaignFocusChannel({
+        sequenceBlock: effectiveSequenceBlock || sequenceBlock,
+        liPending: liTasks.length,
+        waPending: waTasks.length,
+        callPending: callTasks.length,
+        mailPending: Number(mailQueue.pending_total) || 0,
+        activeProspects: sequenceActiveList,
+        campaign,
+      }),
+    [
+      effectiveSequenceBlock,
+      sequenceBlock,
+      liTasks.length,
+      waTasks.length,
+      callTasks.length,
+      mailQueue.pending_total,
+      sequenceActiveList,
+      campaign,
+    ],
+  )
+
+  const [liSectionOpen, setLiSectionOpen] = useState(false)
+  const [waSectionOpen, setWaSectionOpen] = useState(false)
+  const [callSectionOpen, setCallSectionOpen] = useState(false)
+  const [mailSectionOpen, setMailSectionOpen] = useState(false)
 
   useEffect(() => {
     if (focusNotificaciones === true || focusNotificaciones === 'linkedin') {
       setLiSectionOpen(true)
+      setWaSectionOpen(false)
+      setMailSectionOpen(false)
+      return
     }
     if (focusNotificaciones === 'whatsapp') {
       setWaSectionOpen(true)
+      setLiSectionOpen(false)
+      setCallSectionOpen(false)
+      setMailSectionOpen(false)
+      return
+    }
+    if (focusNotificaciones === 'call') {
+      setCallSectionOpen(true)
+      setLiSectionOpen(false)
+      setWaSectionOpen(false)
+      setMailSectionOpen(false)
+      return
     }
     if (focusNotificaciones === 'mail') {
       setMailSectionOpen(true)
+      setLiSectionOpen(false)
+      setWaSectionOpen(false)
+      setCallSectionOpen(false)
+      return
     }
-  }, [focusNotificaciones])
+    setLiSectionOpen(focusChannel === 'linkedin' || liSentAwaitingHuman.length > 0)
+    setWaSectionOpen(focusChannel === 'whatsapp')
+    setCallSectionOpen(focusChannel === 'call')
+    setMailSectionOpen(focusChannel === 'email')
+  }, [focusNotificaciones, focusChannel, campaignId, liSentAwaitingHuman.length])
+
+  // Tras mark-sent la cola LI se vacía: hay que seguir mostrando «¿Te respondieron?»
+  const showLinkedInChannel =
+    focusChannel === 'linkedin' ||
+    liTasks.length > 0 ||
+    liSentAwaitingHuman.length > 0
+  const showWhatsAppChannel = focusChannel === 'whatsapp' || waTasks.length > 0
+  const showCallChannel = focusChannel === 'call' || callTasks.length > 0
+  const showMailChannel = focusChannel === 'email'
+
+  const usesLinkedInPanel =
+    campaignUsesSequenceChannel(campaign, 'linkedin') ||
+    liTasks.length > 0 ||
+    liSentAwaitingHuman.length > 0
+  const usesWhatsAppPanel = campaignUsesSequenceChannel(campaign, 'whatsapp') || waTasks.length > 0
+  const usesCallPanel = campaignUsesSequenceChannel(campaign, 'call') || callTasks.length > 0
+  const usesMailPanel = campaignUsesSequenceChannel(campaign, 'email')
 
   return (
     <div className="space-y-4">
@@ -2149,6 +2242,12 @@ async function handleAbrirWhatsAppWeb(task) {
             {isIndividualContainer ? (
               <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-nx-ink">
                 Secuencia individual: solo envíos al contacto cargado. No busca prospectos nuevos.
+              </p>
+            ) : isPostergados ? (
+              <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-nx-ink">
+                Cuentas que pidieron que les escribamos más adelante. En la fecha acordada Nexus les
+                escribe por el canal donde respondieron y, si no contestan, suma 2 toques cortos. No
+                busca prospectos nuevos ni consume créditos.
               </p>
             ) : null}
           </div>
@@ -2185,6 +2284,7 @@ async function handleAbrirWhatsAppWeb(task) {
               detail={startEnrichWait.detail}
               deadlineAt={startEnrichWait.deadlineAt}
               maxSeconds={startEnrichWait.maxSeconds}
+              onExpired={() => setStartEnrichWait(null)}
             />
           </div>
         ) : null}
@@ -2225,54 +2325,58 @@ async function handleAbrirWhatsAppWeb(task) {
               {messagesInbound > 0 ? ` · ${messagesInbound} mensajes` : ''}
             </p>
           </div>
-          <div
-            className={`rounded-xl border px-4 py-3 ${
-              liPending > 0 || liVerifying > 0
-                ? 'border-[#0A66C2]/30 bg-[#0A66C2]/5'
-                : 'border-nx-border bg-nx-card-muted/80'
-            }`}
-          >
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#0A66C2]">
-              LinkedIn por enviar
-            </p>
-            <p
-              className={`mt-1 text-2xl font-bold tabular-nums ${
-                liPending > 0 || liVerifying > 0 ? 'text-[#0A66C2]' : 'text-nx-ink'
+          {usesLinkedInPanel ? (
+            <div
+              className={`rounded-xl border px-4 py-3 ${
+                liPending > 0 || liVerifying > 0
+                  ? 'border-[#0A66C2]/30 bg-[#0A66C2]/5'
+                  : 'border-nx-border bg-nx-card-muted/80'
               }`}
             >
-              {liPending}
-            </p>
-            <p className="mt-0.5 text-[11px] text-nx-ink">
-              {liVerifying > 0
-                ? `${liVerifying} verificando si son contacto${liPending > 0 ? ` · ${liPending} listos` : ''}`
-                : liPending > 0
-                  ? 'Cola LinkedIn'
-                  : 'Cola al día'}
-            </p>
-          </div>
-          <div
-            className={`rounded-xl border px-4 py-3 ${
-              waPending > 0
-                ? 'border-[#25D366]/40 bg-[#25D366]/5'
-                : 'border-nx-border bg-nx-card-muted/80'
-            }`}
-          >
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#128C7E]">
-              WhatsApp por enviar
-            </p>
-            <p className={`mt-1 text-2xl font-bold tabular-nums ${waPending > 0 ? 'text-[#128C7E]' : 'text-nx-ink'}`}>
-              {waPending}
-            </p>
-            <p className="mt-0.5 text-[11px] text-nx-ink">
-              {waPending > 0 ? 'Cola WhatsApp' : 'Cola al día'}
-            </p>
-          </div>
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-[#0A66C2]">
+                LinkedIn por enviar
+              </p>
+              <p
+                className={`mt-1 text-2xl font-bold tabular-nums ${
+                  liPending > 0 || liVerifying > 0 ? 'text-[#0A66C2]' : 'text-nx-ink'
+                }`}
+              >
+                {liPending}
+              </p>
+              <p className="mt-0.5 text-[11px] text-nx-ink">
+                {liVerifying > 0
+                  ? `${liVerifying} verificando si son contacto${liPending > 0 ? ` · ${liPending} listos` : ''}`
+                  : liPending > 0
+                    ? 'Cola LinkedIn'
+                    : 'Cola al día'}
+              </p>
+            </div>
+          ) : null}
+          {usesWhatsAppPanel ? (
+            <div className="rounded-xl border border-[#25D366]/40 bg-[#25D366]/5 px-4 py-3">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-[#128C7E]">
+                WhatsApp
+              </p>
+              <p className="mt-1 text-2xl font-bold tabular-nums text-[#128C7E]">Auto</p>
+              <p className="mt-0.5 text-[11px] text-nx-ink">Meow · sin cola manual</p>
+            </div>
+          ) : null}
+          {usesMailPanel ? (
+            <div className="rounded-xl border border-orange-200/70 bg-orange-50/50 px-4 py-3">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-orange-900">
+                Mail
+              </p>
+              <p className="mt-1 text-2xl font-bold tabular-nums text-orange-900">Auto</p>
+              <p className="mt-0.5 text-[11px] text-nx-ink">Gmail · sin cola manual</p>
+            </div>
+          ) : null}
         </div>
 
         {totalProspects > 0 ? (
           <div className="border-t border-nx-border px-5 pb-5 space-y-4">
             {Number(campaign?.prospect_count) > 0 &&
             !isIndividualContainer &&
+            !isPostergados &&
             totalProspects < Number(campaign.prospect_count) ? (
               <ProspectQuotaBar
                 compact
@@ -2657,7 +2761,7 @@ async function handleAbrirWhatsAppWeb(task) {
         defaultOpen={false}
         badge={running ? 'En vivo' : undefined}
       >
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         <Metric
           label="Le escribiste a"
           value={stats.contacted}
@@ -2668,7 +2772,6 @@ async function handleAbrirWhatsAppWeb(task) {
           value={stats.responded}
           hint={realMode ? 'Respuestas reales inbound' : 'Prospectos que respondieron'}
         />
-        <Metric label="Follow-ups enviados" value={followupsSent} />
         <Metric label="Citas en calendario" value={meetingsN} hint="Reuniones con fecha en Nexus" />
       </div>
 
@@ -2719,16 +2822,6 @@ async function handleAbrirWhatsAppWeb(task) {
               {filteredProspects.length} prospectos · {pendingTasks} tareas pendientes
             </p>
           </div>
-          {showOpsDebug ? (
-          <button
-            type="button"
-            disabled={freeze || loading || busyAction !== '' || !campaignId}
-            className="rounded-lg border border-nx-border bg-white px-3 py-1.5 text-xs font-semibold text-nx-ink hover:bg-nx-card-muted disabled:opacity-40"
-            onClick={() => void handleRunFollowupsWorker()}
-          >
-            {busyAction === 'followups' ? 'Procesando…' : 'Forzar follow-ups'}
-          </button>
-          ) : null}
         </div>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center">
           <input
@@ -2794,8 +2887,22 @@ async function handleAbrirWhatsAppWeb(task) {
               {sequenceRows.map(({ p, summary }) => (
                 <tr key={p.id} className="hover:bg-nx-card-muted/80">
                   <td className="px-3 py-2">
-                    <span className="font-medium text-nx-ink">{p.name}</span>
-                    <span className="block text-[11px] text-nx-muted">{p.company_name || '—'}</span>
+                    <button
+                      type="button"
+                      className="text-left"
+                      onClick={() =>
+                        onOpenProspect?.({
+                          ...p,
+                          campaign_name: campaign?.name || '',
+                          product_name: campaign?.product_name || p.product_name || '',
+                        })
+                      }
+                    >
+                      <span className="font-medium text-nx-ink hover:text-nx-brand hover:underline">
+                        {p.name}
+                      </span>
+                      <span className="block text-[11px] text-nx-muted">{p.company_name || '—'}</span>
+                    </button>
                   </td>
                   <td className="px-3 py-2 tabular-nums text-nx-ink">
                     {summary.lastCompletedDay > 0 ? `Día ${summary.lastCompletedDay}` : '—'}
@@ -2823,12 +2930,27 @@ async function handleAbrirWhatsAppWeb(task) {
 
       </CollapsibleSection>
 
+      {usesLinkedInPanel ? (
       <CollapsibleSection
         id="campaign-linkedin"
         title="LinkedIn"
-        subtitle="Enviar, marcar enviado · si responden, registralo acá"
+        subtitle={
+          (liTasks || []).some((t) => Boolean(t.is_reply) || t.action === 'reply')
+            ? 'Responder · borrador listo para contestar'
+            : liSentAwaitingHuman.length > 0
+              ? 'Enviados · si te contestan, pegá el inbound en Respondieron'
+              : focusChannel === 'linkedin'
+                ? 'Canal activo · enviar o marcar enviado'
+                : 'Se abre cuando Nexus llegue al canal LinkedIn'
+        }
         tone="linkedin"
-        badge={liNotifCount > 0 ? liNotifCount : null}
+        badge={
+          focusChannel === 'linkedin' && liNotifCount > 0
+            ? liNotifCount
+            : (liTasks || []).filter((t) => Boolean(t.is_reply) || t.action === 'reply').length ||
+                liSentAwaitingHuman.length ||
+                null
+        }
         open={liSectionOpen}
         onOpenChange={setLiSectionOpen}
       >
@@ -2905,6 +3027,8 @@ async function handleAbrirWhatsAppWeb(task) {
         </div>
       ) : null}
 
+      {showLinkedInChannel ? (
+        <>
       {liSentAwaitingHuman.length > 0 ? (
         <div className="mb-5">
           <LinkedInRespondieronPanel
@@ -2931,7 +3055,6 @@ async function handleAbrirWhatsAppWeb(task) {
           contactarTick={liContactarTick}
           onContactar={(task) => handleLiSafeContactar(task)}
           onEnviarMensaje={(task) => void handleLiSafeEnviarMensaje(task)}
-          onOpenLinkedIn={(task) => void handleLiSafeEnviarMensaje(task)}
           onMarkSent={(task) => void handleMarkLiSent(task)}
         />
       ) : liSentAwaitingHuman.length === 0 ? (
@@ -2939,49 +3062,107 @@ async function handleAbrirWhatsAppWeb(task) {
           Sin mensajes LinkedIn pendientes.
         </p>
       ) : null}
+        </>
+      ) : (
+        <p className="rounded-lg border border-dashed border-[#0A66C2]/30 bg-white/80 px-3 py-4 text-center text-[12px] text-nx-muted">
+          Nexus está en otro canal de la secuencia. Acá vas a ver LinkedIn cuando toque ese paso.
+        </p>
+      )}
       </CollapsibleSection>
+      ) : null}
 
+      {usesWhatsAppPanel ? (
       <CollapsibleSection
         id="campaign-whatsapp"
         title="WhatsApp"
-        subtitle="Mensajes listos para enviar por WhatsApp"
+        subtitle={
+          focusChannel === 'whatsapp'
+            ? 'Canal activo · envío automático (Meow)'
+            : 'Se abre cuando Nexus llegue al canal WhatsApp'
+        }
         tone="whatsapp"
-        badge={waNotifCount > 0 ? waNotifCount : null}
+        badge={focusChannel === 'whatsapp' && waNotifCount > 0 && !waQueue?.automation_native ? waNotifCount : null}
         open={waSectionOpen}
         onOpenChange={setWaSectionOpen}
       >
-        <WhatsAppAssistQueue
-          tasks={waTasks}
-          days={waQueue.days ?? []}
-          limit={waQueue.limit ?? null}
-          effectiveLimitToday={waQueue.effective_limit_today ?? null}
-          bonusFromReplies={waQueue.bonus_from_replies ?? 0}
-          remainingToday={waQueue.remaining_today ?? null}
-          hiddenByCap={waQueue.hidden_by_cap ?? 0}
-          freeze={freeze}
-          busyProspectId={waBusy}
-          onOpenWhatsAppWeb={(task) => void handleAbrirWhatsAppWeb(task)}
-          onMarkSent={(task) => void handleMarkWaSent(task)}
-        />
+        {showWhatsAppChannel ? (
+        <WhatsAppAutomatedPanel meowConnected={waQueue?.automation_native ? true : null} />
+        ) : (
+          <p className="rounded-lg border border-dashed border-[#25D366]/30 bg-white/80 px-3 py-4 text-center text-[12px] text-nx-muted">
+            Nexus está en otro canal de la secuencia. WhatsApp aparece cuando toque ese paso.
+          </p>
+        )}
       </CollapsibleSection>
+      ) : null}
 
+      {usesCallPanel ? (
+      <CollapsibleSection
+        id="campaign-llamadas"
+        title="Llamadas"
+        subtitle={
+          focusChannel === 'call'
+            ? 'Teléfonos listos · llamá vos y marcá hecho'
+            : 'Se abre cuando la secuencia llegue a un toque Llamada'
+        }
+        tone="call"
+        badge={focusChannel === 'call' && callNotifCount > 0 ? callNotifCount : null}
+        open={callSectionOpen}
+        onOpenChange={setCallSectionOpen}
+      >
+        {showCallChannel ? (
+          <CallAssistQueue
+            tasks={callTasks}
+            freeze={freeze}
+            busyProspectId={callBusy}
+            onMarkDone={(task) => void handleMarkCallDone(task)}
+          />
+        ) : (
+          <p className="rounded-lg border border-dashed border-violet-300/45 bg-violet-50/30 px-3 py-4 text-center text-[12px] text-nx-muted">
+            Nexus está en otro canal de la secuencia. Llamadas aparece cuando toque ese paso y hay teléfono.
+          </p>
+        )}
+      </CollapsibleSection>
+      ) : null}
+
+      {usesMailPanel ? (
       <CollapsibleSection
         id="campaign-mail"
         title="Mail"
-        subtitle="Mails enviados · tocá para ver el mensaje"
+        subtitle={
+          focusChannel === 'email'
+            ? 'Canal activo · envío automático (Gmail)'
+            : 'Se abre cuando Nexus llegue al canal Mail'
+        }
         tone="mail"
-        badge={mailNotifCount > 0 ? mailNotifCount : null}
+        badge={
+          mailQueue.mailbox?.gmail_disconnected
+            ? '!'
+            : focusChannel === 'email' && mailNotifCount > 0
+              ? mailNotifCount
+              : null
+        }
         open={mailSectionOpen}
         onOpenChange={setMailSectionOpen}
       >
-        <MailSentQueue
-          items={mailItems}
-          days={mailQueue.days ?? []}
-          pendingTotal={mailQueue.pending_total ?? 0}
-          limit={mailQueue.limit ?? null}
-          remainingToday={mailQueue.remaining_today ?? null}
-        />
+        {showMailChannel ? (
+          <div className="space-y-3">
+            <MailAutomatedPanel gmailConnected={gmailConnected} />
+            <MailSentQueue
+              items={mailQueue.items}
+              days={mailQueue.days}
+              pendingTotal={mailQueue.pending_total}
+              limit={mailQueue.limit}
+              remainingToday={mailQueue.remaining_today}
+              mailbox={mailQueue.mailbox}
+            />
+          </div>
+        ) : (
+          <p className="rounded-lg border border-dashed border-orange-200 bg-orange-50/40 px-3 py-4 text-center text-[12px] text-nx-muted">
+            Nexus está en otro canal de la secuencia. Mail aparece cuando toque ese paso.
+          </p>
+        )}
       </CollapsibleSection>
+      ) : null}
 
       {liModal.open ? (
         <Modal

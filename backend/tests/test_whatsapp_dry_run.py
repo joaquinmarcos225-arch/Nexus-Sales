@@ -18,6 +18,7 @@ def test_default_mode_is_assisted_not_dry_run(monkeypatch):
     monkeypatch.setenv("WHATSAPP_DRY_RUN", "1")
     monkeypatch.delenv("WHATSAPP_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
+    monkeypatch.setattr("app.services.whatsapp_cloud_service._reload_whatsapp_env", lambda: None)
     assert is_whatsapp_api_configured() is False
     assert is_whatsapp_cloud_api_enabled() is False
     v = verify_whatsapp_api(deep=True)

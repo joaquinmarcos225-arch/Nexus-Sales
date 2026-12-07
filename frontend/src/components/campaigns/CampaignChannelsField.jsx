@@ -37,8 +37,11 @@ function StatusBadge({ status, channelId }) {
  * Muestra los canales que Nexus puede usar según lo que el SDR ya conectó.
  * Los conectados se pueden usar; los que faltan se avisan (se conectan en Integraciones).
  */
+// La llamada no se conecta: es una tarea manual que se elige como paso de la secuencia.
+const CONNECTED_CHANNELS = CHANNEL_ORDER.filter((id) => id !== 'call')
+
 export function CampaignChannelsField({ value, onChange, disabled, hintClassName, companyId, sellerId }) {
-  const ordered = orderChannels(value?.length ? value : DEFAULT_ALLOWED_CHANNELS)
+  const ordered = orderChannels(value?.length ? value : DEFAULT_ALLOWED_CHANNELS).filter((id) => id !== 'call')
   const set = new Set(ordered)
 
   const [status, setStatus] = useState(null)
@@ -95,11 +98,11 @@ export function CampaignChannelsField({ value, onChange, disabled, hintClassName
     <div>
       <p className="text-xs font-medium text-nx-ink">Canales conectados</p>
       <p className={hint}>
-        Email (Gmail), LinkedIn asistido y WhatsApp Web (extensión).
+        Email (Gmail), LinkedIn asistido y WhatsApp (QR en Integraciones).
         Si falta conectar alguno, los toques de ese canal se omiten hasta que esté listo.
       </p>
       <div className="mt-2 flex flex-wrap gap-2">
-        {CHANNEL_ORDER.map((id) => {
+        {CONNECTED_CHANNELS.map((id) => {
           const checked = set.has(id)
           const chStatus = status?.[id] ?? null
           return (

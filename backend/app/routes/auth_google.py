@@ -210,6 +210,9 @@ def google_oauth_callback(
             access_token=access_token,
             refresh_token=refresh_token,
         )
+        from app.services.mailbox_health import get_or_create, note_gmail_back
+
+        note_gmail_back(db, get_or_create(db, user_id, company_id))
         db.commit()
     except Exception as e:
         db.rollback()
@@ -217,5 +220,13 @@ def google_oauth_callback(
             url=google_oauth.frontend_redirect_error("persist", str(e)),
             status_code=302,
         )
+
+    import threading
+
+    from app.services.mailbox_health import refresh_after_gmail_connect
+
+    threading.Thread(
+        target=refresh_after_gmail_connect, args=(company_id, user_id), daemon=True
+    ).start()
 
     return RedirectResponse(url=google_oauth.frontend_redirect_success(), status_code=302)

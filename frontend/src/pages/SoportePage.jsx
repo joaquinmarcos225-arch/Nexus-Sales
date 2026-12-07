@@ -3,6 +3,7 @@ import { useCompany } from '../context/CompanyContext.jsx'
 import { PageHeader } from '../layout/PageHeader'
 import { AlertBanner } from '../components/AlertBanner.jsx'
 import { fetchSupportThread, postSupportMessage } from '../utils/api.js'
+import { parseApiDateTime } from '../utils/ownershipUi.js'
 import {
   enableSalesSupportPush,
   notifySalesSupportReply,
@@ -10,8 +11,10 @@ import {
 } from '../utils/pwaNotifications.js'
 
 function fmtWhen(iso) {
+  const d = parseApiDateTime(iso)
+  if (!d) return ''
   try {
-    return new Date(iso).toLocaleString('es-AR', {
+    return d.toLocaleString('es-AR', {
       day: '2-digit',
       month: 'short',
       hour: '2-digit',

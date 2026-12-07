@@ -47,7 +47,7 @@ class InboundReplyMode(str, Enum):
     auto_send = "auto_send"
 
 
-INBOUND_REPLY_DELAY_CHOICES = (1, 2, 5)
+INBOUND_REPLY_DELAY_CHOICES = (0, 1, 5)
 
 
 class ProspectStatus(str, Enum):

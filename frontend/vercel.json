@@ -1,7 +1,36 @@
 {
+  "headers": [
+    {
+      "source": "/index.html",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
+    },
+    {
+      "source": "/",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
+    },
+    {
+      "source": "/sw.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
+    },
+    {
+      "source": "/recuperar.html",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+      ]
+    }
+  ],
   "rewrites": [
     { "source": "/inicio", "destination": "/inicio.html" },
     { "source": "/privacidad-extension", "destination": "/privacidad-extension.html" },
-    { "source": "/((?!.*\\.zip$).*)", "destination": "/index.html" }
+    {
+      "source": "/((?!assets/)(?!.*\\.[a-zA-Z0-9]{1,8}$)(?!.*\\.zip$).*)",
+      "destination": "/index.html"
+    }
   ]
 }

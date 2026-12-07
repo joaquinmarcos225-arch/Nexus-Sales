@@ -160,19 +160,10 @@ def _gmail_resolve_draft_context(
             .order_by(OutreachMessage.created_at.asc(), OutreachMessage.id.asc())
         ).all()
     )
-    history_payload = [
-        {"sender_type": m.sender_type, "direction": m.direction, "message": m.message} for m in history_rows
-    ]
+    from app.services.conversation_history import conversation_payload, digest_from_payload
 
-    digest_lines: list[str] = []
-    for item in history_payload[-18:]:
-        msg = (item.get("message") or "").strip().replace("\n", " ")
-        if not msg:
-            continue
-        digest_lines.append(
-            f"- {item.get('sender_type', '?')}/{item.get('direction', '?')}: {msg[:360]}"
-        )
-    digest = "\n".join(digest_lines) if digest_lines else "(vacío)"
+    history_payload = conversation_payload(history_rows)
+    digest = digest_from_payload(history_payload)
 
     last_inbound_row = db.scalars(
         select(OutreachMessage)
@@ -242,7 +233,9 @@ def _gmail_campaign_context(campaign: Campaign) -> dict:
 
 
 def _assert_gmail_payload_access(user: User, *, company_id: int, user_id: int) -> None:
-    if int(user.company_id) != int(company_id) or int(user.id) != int(user_id):
+    if int(user.company_id) != int(company_id):
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
+    if int(user.id) != int(user_id):
         raise HTTPException(status_code=403, detail="No tenés acceso a esta cuenta Gmail")
 
 
@@ -506,6 +499,9 @@ def post_gmail_send(
             prospect,
             campaign_calendar_link=campaign.calendar_link or "",
             outbound_text=body,
+            closes_inbound_review=followup_engine.should_close_inbound_review_on_outbound(
+                prospect
+            ),
         )
         if prospect.status in (ProspectStatus.imported.value, ProspectStatus.compatible.value):
             prospect.status = ProspectStatus.contacted.value
@@ -571,6 +567,9 @@ def post_gmail_sync_inbound(
                 detail="No hay Gmail conectado en la empresa para sincronizar respuestas.",
             )
         allow_op = int(operator.id) != int(campaign.seller_id)
+        from app.services.gmail_api_quota import GmailQuotaContext
+
+        quota_ctx = GmailQuotaContext.for_manual_sync()
         stats = sync_campaign_gmail_inbound(
             db,
             company_id=payload.company_id,
@@ -578,6 +577,7 @@ def post_gmail_sync_inbound(
             campaign_id=payload.campaign_id,
             allow_manual=True,
             allow_company_gmail_operator=allow_op,
+            quota_ctx=quota_ctx,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

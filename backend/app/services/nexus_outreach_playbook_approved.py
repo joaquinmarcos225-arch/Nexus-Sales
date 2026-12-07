@@ -21,8 +21,10 @@ Habitualmente, los directores de ventas en tu sector pierden horas semanales en 
 Saludos,
 [SDR]
 
-Si NO hay research confirmado, el gancho debe ser CRM suave:
-"Soy [SDR]. Te escribo por tu rol en [Empresa]." — sin inventar LinkedIn/crecimiento/news.
+Si NO hay research confirmado, el gancho debe ser CRM suave y variado:
+«Vi [Empresa] y pensé en escribirte», «Te contacto por lo que vi de [Empresa]», etc.
+— sin inventar LinkedIn/crecimiento/news, sin repetir «Te escribo por tu rol» 
+ni frases meta («sin ir directo al pitch», «no te vengo a vender»).
 
 Reglas Día 1 Email:
 - Gancho con INVESTIGACIÓN confirmada (empresa B2B / persona B2C). Si no hay dato: empresa o rol CRM, sin inventar.
@@ -33,27 +35,33 @@ Reglas Día 1 Email:
 
 # Día 1 · LinkedIn — primer contacto (si el plan arranca en LI o toque LI sin historial)
 DAY1_LINKEDIN_REFERENCE = """
-Con research confirmado:
-Hola, [Nombre]
+Estructura OBLIGATORIA LinkedIn primer contacto:
 
-Soy [SDR]. [1 frase con dato confirmado de [Empresa]/rol].]
+Hola [Nombre], ¿cómo estás?
+Soy [SDR] de [Tuempresa].
 
-Ayudamos a [rol] en tu sector a [beneficio concreto del Producto], eliminando [dolor clave].
+[Una línea de contexto humano: empresa y/o rol — variada, natural, sin plantilla fija.]
+
+[1–2 oraciones con lo MÁS impactante del Producto — beneficio concreto, NO la ficha completa.]
 
 ¿Te queda bien una videollamada corta esta semana?
 
-Sin research: "Soy [SDR]. Te escribo por tu rol en [Empresa]." — NUNCA inventes crecimiento ni news.
+Con research confirmado: en la frase de valor podés anclar 1 dato real del brief (sin inventar).
+Sin research: rol + empresa CRM alcanzan. NUNCA inventes crecimiento ni news.
 
-Reglas: más corto que email, pero podés explayarte más que WhatsApp.
-Párrafos cortos (línea en blanco). Gancho solo con evidencia + problema/solución + CTA.
-Ideal ~280-480 caracteres.
+Reglas:
+- OBLIGATORIO: «¿cómo estás?» (o «¿cómo va?») en el mismo renglón del saludo, tras una coma
+- OBLIGATORIO: nombrar rol y empresa del prospecto
+- Largo INTERMEDIO: ~260-420 caracteres (máx ~480). Más corto que email, más largo que WhatsApp.
+- Párrafos cortos (línea en blanco). PROHIBIDO pegar description/value_proposition literales.
+- Enfoque: lo más impactante del producto (reuniones, menos manual, multicanal), no features.
 """
 
 # Día 1 · WhatsApp — primer contacto ultra breve
 DAY1_WHATSAPP_REFERENCE = """
-Hola [Nombre],
+Hola [Nombre], ¿cómo va?
 
-Soy [SDR] de [Tuempresa]. ¿Cómo va?
+Soy [SDR] de [Tuempresa].
 
 Te escribo porque ayudamos a empresas de tu sector a [beneficio concreto del Producto].
 
@@ -72,7 +80,7 @@ Olvidé comentarte que implementamos este método con equipos de empresas simila
 Saludos
 """
 
-# Día 7 · WhatsApp — seguimiento facilitar agenda
+# Día 7 · WhatsApp — referencia legacy (planes custom antiguos)
 DAY7_WHATSAPP_REFERENCE = """
 Hola, [Nombre]. Espero que estés teniendo una buena semana.
 
@@ -81,7 +89,10 @@ Te escribo por aquí para ver si logramos coincidir en una llamada corta de 5 mi
 ¿Te queda mejor esta tarde o preferís que lo revisemos el próximo lunes? Quedo atento.
 """
 
-# Día 10 · Email — nuevo ángulo / mismo hilo
+# Día 10 · WhatsApp — seguimiento facilitar agenda (playbook B: primer WA)
+DAY10_WHATSAPP_REFERENCE = DAY7_WHATSAPP_REFERENCE
+
+# Día 10 · Email — legacy / planes custom con email en día 10
 DAY10_EMAIL_REFERENCE = """
 Asunto: Re: [mismo asunto del correo 1]
 
@@ -93,6 +104,9 @@ Saludos,
 [SDR]
 """
 
+# Día 7 · Email — mismo hilo (playbook B: email antes del primer WA)
+DAY7_EMAIL_REFERENCE = DAY10_EMAIL_REFERENCE
+
 # Día 13 · LinkedIn — reactivar con recurso (NUNCA "¿pudiste leer?")
 DAY13_LINKEDIN_REFERENCE = """
 Hola, [Nombre]
@@ -102,7 +116,7 @@ Olvidé comentarte que con equipos similares logramos [beneficio distinto / dato
 Saludos
 """
 
-# Día 16 · WhatsApp — break-up suave
+# Día 16 · WhatsApp — legacy break-up
 DAY16_WHATSAPP_REFERENCE = """
 Hola [Nombre], ¿cómo va? Asumo que estás con otras prioridades en este momento.
 Si más adelante querés que veamos [Producto] para [Empresa], avisame y coordinamos.
@@ -110,7 +124,21 @@ Si más adelante querés que veamos [Producto] para [Empresa], avisame y coordin
 [SDR] de [Tuempresa].
 """
 
-# Día 19 · Email — cierre definitivo
+# Día 16 · Email — ángulo / break-up suave por correo
+DAY16_EMAIL_REFERENCE = """
+Asunto: Re: [mismo asunto del correo 1]
+
+Hola, [Nombre]
+Te escribo una última vez por este canal por si el timing no era el indicado.
+Si más adelante querés ver [Producto] para [Empresa], avisame y coordinamos 10 minutos.
+Saludos,
+[SDR]
+"""
+
+# Día 19 · WhatsApp — break-up suave (playbook B: segundo WA al cierre)
+DAY19_WHATSAPP_REFERENCE = DAY16_WHATSAPP_REFERENCE
+
+# Día 19 · Email — cierre definitivo (legacy)
 DAY19_EMAIL_REFERENCE = """
 Asunto ejemplo: Prospección en [Empresa]
 
@@ -126,11 +154,16 @@ PLAYBOOK_REFERENCE_BY_STEP: dict[tuple[int, str], str] = {
     (1, "linkedin"): DAY1_LINKEDIN_REFERENCE,
     (1, "whatsapp"): DAY1_WHATSAPP_REFERENCE,
     (4, "linkedin"): DAY4_LINKEDIN_REFERENCE,
-    (7, "whatsapp"): DAY7_WHATSAPP_REFERENCE,
-    (10, "email"): DAY10_EMAIL_REFERENCE,
+    (7, "email"): DAY7_EMAIL_REFERENCE,
+    (7, "whatsapp"): DAY7_WHATSAPP_REFERENCE,  # custom / legacy
+    (7, "linkedin"): DAY4_LINKEDIN_REFERENCE,
+    (10, "whatsapp"): DAY10_WHATSAPP_REFERENCE,
+    (10, "email"): DAY10_EMAIL_REFERENCE,  # custom / legacy
     (13, "linkedin"): DAY13_LINKEDIN_REFERENCE,
-    (16, "whatsapp"): DAY16_WHATSAPP_REFERENCE,
-    (19, "email"): DAY19_EMAIL_REFERENCE,
+    (16, "email"): DAY16_EMAIL_REFERENCE,
+    (16, "whatsapp"): DAY16_WHATSAPP_REFERENCE,  # custom / legacy
+    (19, "whatsapp"): DAY19_WHATSAPP_REFERENCE,
+    (19, "email"): DAY19_EMAIL_REFERENCE,  # custom / legacy
 }
 
 # Fallback por canal cuando el plan del usuario usa (día, canal) fuera del mapa default.

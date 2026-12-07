@@ -1,6 +1,6 @@
 """Ledger de créditos — anti-duplicado de plan y movimientos."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -70,54 +70,96 @@ def test_apply_plan_auto_renewal_skips_same_cycle():
     assert int(wallet.total_balance) == balance_after_first
 
 
-def test_renew_due_plan_credits_new_cycle():
+def test_renew_due_plan_credits_after_one_month():
     db = _session()
     company, wallet = _company_with_wallet(db)
     company.billing_status = "active"
     company.billing_provider = "stripe"
     wallet.plan_cycle_key = "2020-01"
+    wallet.plan_last_credited_at = datetime(2026, 9, 2, 3, 0, tzinfo=UTC)
     wallet.total_balance = 100
     db.commit()
 
-    meta = renew_due_plan_credits(db)
+    meta = renew_due_plan_credits(db, now=datetime(2026, 10, 2, 3, 1, tzinfo=UTC))
     db.commit()
 
     assert meta["renewed"] == 1
     assert int(wallet.total_balance) == 600
-    assert wallet.plan_cycle_key == current_plan_cycle_key()
 
 
-def test_renew_due_does_not_burn_top_up_without_cycle():
+def test_renew_due_does_not_burn_top_up_without_anchor():
     db = _session()
     company, wallet = _company_with_wallet(db)
     company.billing_status = "none"
     wallet.plan_cycle_key = None
+    wallet.plan_last_credited_at = None
     wallet.total_balance = 140
     db.commit()
 
-    meta = renew_due_plan_credits(db)
+    now = datetime(2026, 10, 3, 0, 5, tzinfo=UTC)
+    meta = renew_due_plan_credits(db, now=now)
     db.commit()
 
     assert meta["renewed"] == 0
     assert meta["expired"] == 0
     assert int(wallet.total_balance) == 140
-    assert wallet.plan_cycle_key == current_plan_cycle_key()
+    assert wallet.plan_last_credited_at is not None
 
 
-def test_renew_due_skips_demo_none():
+def test_top_up_does_not_burn_when_calendar_month_changes():
+    """Carga el 02/10 con ciclo viejo 2026-08: el job del 03/10 no debe quemar nada."""
+    from app.services.credits import top_up_company
+
+    db = _session()
+    company, wallet = _company_with_wallet(db)
+    company.billing_status = "none"
+    wallet.plan_cycle_key = "2026-08"
+    wallet.total_balance = 0
+    db.commit()
+
+    top_up_company(db, company.id, 25, actor_user_id=1)
+    db.commit()
+    loaded_at = wallet.plan_last_credited_at
+    assert loaded_at is not None
+
+    for days in (1, 2, 15, 29):
+        meta = renew_due_plan_credits(db, now=loaded_at + timedelta(days=days))
+        db.commit()
+        assert meta["expired"] == 0
+    assert int(wallet.total_balance) == 25
+
+
+def test_renew_due_expires_once_a_month_after_load_without_billing():
     db = _session()
     company, wallet = _company_with_wallet(db)
     company.billing_status = "none"
     wallet.plan_cycle_key = "2020-01"
+    wallet.plan_last_credited_at = datetime(2026, 9, 2, 3, 0, tzinfo=UTC)
     wallet.total_balance = 100
     db.commit()
 
-    meta = renew_due_plan_credits(db)
-    db.commit()
+    assert renew_due_plan_credits(db, now=datetime(2026, 10, 1, 23, 0, tzinfo=UTC))["expired"] == 0
+    assert int(wallet.total_balance) == 100
 
+    meta = renew_due_plan_credits(db, now=datetime(2026, 10, 2, 3, 1, tzinfo=UTC))
+    db.commit()
     assert meta["renewed"] == 0
     assert meta["expired"] == 1
     assert int(wallet.total_balance) == 0
+
+    wallet.total_balance = 30
+    db.commit()
+    meta = renew_due_plan_credits(db, now=datetime(2026, 10, 3, 0, 5, tzinfo=UTC))
+    db.commit()
+    assert meta["expired"] == 0
+    assert int(wallet.total_balance) == 30
+
+
+def test_one_month_after_clamps_short_months():
+    from app.services.credits import one_month_after
+
+    assert one_month_after(datetime(2026, 1, 31, tzinfo=UTC)) == datetime(2026, 2, 28, tzinfo=UTC)
+    assert one_month_after(datetime(2026, 12, 15, tzinfo=UTC)) == datetime(2027, 1, 15, tzinfo=UTC)
 
 
 def test_apply_plan_expires_leftover_before_grant():

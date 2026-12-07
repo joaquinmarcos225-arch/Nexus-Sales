@@ -78,7 +78,7 @@ function patchManifest(manifestPath) {
     }
     manifest.host_permissions = [...hosts]
     manifest.description =
-      'Asiste tareas de outreach iniciadas por el usuario desde Nexus Sales en WhatsApp Web.'
+      'Asiste el outreach de Nexus Sales en WhatsApp Web y registra las respuestas de los prospectos contactados.'
 
     if (!manifest.icons) {
       manifest.icons = {

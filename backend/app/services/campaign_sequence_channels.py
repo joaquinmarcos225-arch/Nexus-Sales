@@ -15,10 +15,44 @@ from app.services.lead_sourcing.mvp_outreach_playbook import (
 )
 
 
+_INDIVIDUAL_CAMPAIGN_NAME = "Secuencias individuales"
+_INDIVIDUAL_CAMPAIGN_PREFIX = "Nexus · Secuencias individuales"
+_INDIVIDUAL_CHANNELS = ("linkedin", "email", "whatsapp")
+
+
+def _is_individual_container_campaign(campaign: Campaign | None) -> bool:
+    if campaign is None:
+        return False
+    name = str(getattr(campaign, "name", "") or "").strip()
+    return name == _INDIVIDUAL_CAMPAIGN_NAME or name.startswith(_INDIVIDUAL_CAMPAIGN_PREFIX)
+
+
+def _plan_whatsapp_aliases(channel: str) -> str:
+    ch = str(channel or "").strip().lower()
+    if ch in ("wa", "phone"):
+        return "whatsapp"
+    return ch
+
+
 def campaign_allowed_channels_ordered(campaign: Campaign | None) -> list[str]:
     if campaign is None:
         return ["linkedin", "email"]
-    return coerce_allowed_channels(getattr(campaign, "allowed_channels", None))
+    allowed = coerce_allowed_channels(getattr(campaign, "allowed_channels", None))
+    # Contenedor individual: un plan WA no puede quedar recortado por un allowed
+    # viejo (campaña id=1 nació como linkedin+email).
+    if not _is_individual_container_campaign(campaign):
+        return allowed
+    extra: list[str] = []
+    plan = getattr(campaign, "sequence_plan", None)
+    cmap = plan_channel_map(plan) if isinstance(plan, dict) and not plan_is_ia(plan) else None
+    if cmap:
+        extra.extend(_plan_whatsapp_aliases(v) for v in cmap.values())
+    merged: list[str] = []
+    for ch in list(allowed) + extra + list(_INDIVIDUAL_CHANNELS):
+        lc = _plan_whatsapp_aliases(ch)
+        if lc in _INDIVIDUAL_CHANNELS and lc not in merged:
+            merged.append(lc)
+    return merged or list(_INDIVIDUAL_CHANNELS)
 
 
 def campaign_requires_whatsapp(campaign: Campaign | None) -> bool:
@@ -43,6 +77,65 @@ def campaign_requires_whatsapp(campaign: Campaign | None) -> bool:
     return False
 
 
+def campaign_requires_linkedin(campaign: Campaign | None) -> bool:
+    """True si la campaña usa LinkedIn en canales habilitados o en el plan de secuencia."""
+    if campaign is None:
+        return False
+    if "linkedin" in campaign_allowed_channels_ordered(campaign):
+        return True
+    plan = getattr(campaign, "sequence_plan", None)
+    if not isinstance(plan, dict):
+        return False
+    cmap = plan_channel_map(plan)
+    if cmap and any(str(ch).lower() == "linkedin" for ch in cmap.values()):
+        return True
+    for touch in plan.get("touches") or []:
+        if isinstance(touch, dict) and str(touch.get("channel") or "").lower() == "linkedin":
+            return True
+    for step in plan.get("steps") or []:
+        if isinstance(step, dict) and str(step.get("channel") or "").lower() == "linkedin":
+            return True
+    follow_up = plan.get("follow_up")
+    if isinstance(follow_up, dict) and str(follow_up.get("channel") or "").lower() == "linkedin":
+        return True
+    return False
+
+
+def campaign_is_whatsapp_only(campaign: Campaign | None) -> bool:
+    """True si los canales habilitados (o el plan) son solo WhatsApp."""
+    if campaign is None:
+        return False
+    allowed = campaign_allowed_channels_ordered(campaign)
+    if allowed:
+        return set(allowed) <= {"whatsapp", "wa", "phone"}
+    plan = getattr(campaign, "sequence_plan", None)
+    if not isinstance(plan, dict):
+        return False
+    channels: set[str] = set()
+    cmap = plan_channel_map(plan)
+    if cmap:
+        channels |= {str(ch).lower() for ch in cmap.values() if ch}
+    for touch in plan.get("touches") or []:
+        if isinstance(touch, dict) and touch.get("channel"):
+            channels.add(str(touch.get("channel")).lower())
+    for step in plan.get("steps") or []:
+        if isinstance(step, dict) and step.get("channel"):
+            channels.add(str(step.get("channel")).lower())
+    if not channels:
+        return False
+    return channels <= {"whatsapp", "wa", "phone"}
+
+
+def first_touch_channel(campaign: Campaign | None) -> str | None:
+    """Canal del primer toque efectivo (plan o playbook + allowed)."""
+    if campaign is None:
+        return None
+    days = campaign_touch_days(campaign)
+    if not days:
+        return None
+    return str(effective_channel_for_day(campaign, days[0]) or "").strip().lower() or None
+
+
 def campaign_touch_days(campaign: Campaign | None) -> tuple[int, ...]:
     """Días de toque efectivos de la campaña (respeta secuencia personalizada 1–7)."""
     if campaign is None:
@@ -53,7 +146,8 @@ def campaign_touch_days(campaign: Campaign | None) -> tuple[int, ...]:
 def _remap_to_allowed(channel: str, allowed: list[str], *, day_index: int) -> str:
     if not allowed:
         return channel
-    if channel in allowed:
+    # La llamada no es un canal conectado: es una tarea manual del SDR, siempre disponible.
+    if channel in allowed or channel == "call":
         return channel
     return allowed[day_index % len(allowed)]
 

@@ -40,7 +40,7 @@ def test_ops_flow_grants_credits():
 
     cycle = get_or_create_cycle(db, company.id)
     assert cycle.credits_to_grant == 600
-    assert abs(float(cycle.openai_usd) - 3.6) < 0.01
+    assert abs(float(cycle.openai_usd) - 1.8) < 0.01
 
     try:
         mark_tool_top_up(db, company.id, "openai", actor_user_id=1)

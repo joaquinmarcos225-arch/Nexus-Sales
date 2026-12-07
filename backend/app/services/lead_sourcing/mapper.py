@@ -123,10 +123,29 @@ def company_from_hit(hit: dict) -> CompanyCandidateRead:
     )
 
 
+def apply_contact_verification_sources(prospect: Any, candidate: LeadCandidateRead) -> None:
+    """Deja en el prospecto si el origen verificó mail / celular (o si hay celular aún no revelado)."""
+    provider = (candidate.provider or "").strip().lower()
+    if not (provider.startswith("prospeo") or provider == "nexus_cache"):
+        return
+    if (getattr(prospect, "email", None) or "").strip():
+        prospect.email_source = "prospeo" if candidate.email_verified else "prospeo_unverified"
+    has_digits = bool(
+        (getattr(prospect, "whatsapp", None) or getattr(prospect, "phone", None) or "").strip()
+    )
+    if has_digits:
+        prospect.phone_source = "prospeo" if candidate.mobile_verified else "prospeo_unverified"
+    elif bool(getattr(candidate, "has_phone", False)) or bool(
+        getattr(candidate, "mobile_verified", False)
+    ):
+        # Sabemos que hay número; no lo persistimos hasta el toque WA (créditos).
+        prospect.phone_source = "prospeo_available"
+
+
 def to_prospect_create(candidate: LeadCandidateRead) -> ProspectCreate:
     from app.services.whatsapp_cloud_service import sanitize_stored_email, sanitize_stored_phone
 
-    notes_parts = [f"Importado vía Lead Sourcing ({candidate.provider or 'pipeline'})."]
+    notes_parts = ["Importado vía Nexus."]
     if candidate.company_website:
         notes_parts.append(f"Web: {candidate.company_website}")
     from app.services.whatsapp_phone_validation import sanitize_landline_phone, sanitize_whatsapp_mobile
@@ -141,25 +160,46 @@ def to_prospect_create(candidate: LeadCandidateRead) -> ProspectCreate:
         landline = sanitize_landline_phone(raw_phone)
     from app.services.outreach_display_names import resolve_prospect_company_name
 
-    company_name = resolve_prospect_company_name(
-        company_name=candidate.company_name,
-        email=candidate.email,
-        website=candidate.company_website,
-        domain=getattr(candidate, "company_domain", None),
-    ) or (candidate.company_name or "").strip() or "—"
+    company_name = (
+        resolve_prospect_company_name(
+            company_name=candidate.company_name,
+            email=candidate.email,
+            website=candidate.company_website,
+            domain=getattr(candidate, "company_domain", None),
+        )
+        or "—"
+    )
+    emp_raw = getattr(candidate, "employee_count", None)
+    try:
+        employee_count = int(emp_raw) if emp_raw is not None else None
+        if employee_count is not None and employee_count < 1:
+            employee_count = None
+    except (TypeError, ValueError):
+        employee_count = None
+    size = getattr(candidate, "company_size", None)
+    city = getattr(candidate, "city", None)
+    domain = getattr(candidate, "company_domain", None)
     return ProspectCreate(
         name=candidate.name,
         company_name=company_name,
         role=candidate.role,
+        role_normalized=getattr(candidate, "role_normalized", None),
         industry=candidate.industry,
         country=candidate.country,
+        city=str(city).strip()[:255] if city else None,
         linkedin_url=candidate.linkedin_url,
         email=sanitize_stored_email(candidate.email),
         phone=mobile,
         whatsapp=mobile,
         landline_phone=landline,
         company_website=candidate.company_website,
+        company_domain=(str(domain).strip().lower()[:255] if domain else None),
+        company_size=str(size).strip()[:64] if size else None,
+        employee_count=employee_count,
+        industry_origin=getattr(candidate, "industry_origin", None),
+        size_origin=getattr(candidate, "size_origin", None),
         source_provider=candidate.provider,
         source_external_id=candidate.external_id,
+        source_person_id=getattr(candidate, "source_person_id", None),
         notes=" ".join(notes_parts),
     )

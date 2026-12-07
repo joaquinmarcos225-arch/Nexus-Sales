@@ -106,14 +106,23 @@ def resolve_commercial_state(
     if pipeline == PipelineStage.cerrado_ganado.value:
         return COMMERCIAL_CLIENTE
 
+    status = (getattr(prospect, "status", None) or "").strip().lower()
+    if status == "meeting_booked":
+        return COMMERCIAL_REUNION_AGENDADA
+
     if db is not None:
         from app.services.meeting_booking import (
             prospect_has_calendar_confirmed_meeting,
             prospect_has_pending_meeting,
         )
+        from app.services.meeting_scheduling_extras import chat_closed_after_booking
 
-        if prospect_has_calendar_confirmed_meeting(db, prospect):
+        # Agendada de producto = invite confirmado al prospecto (outbound) o status booked.
+        if chat_closed_after_booking(prospect):
             return COMMERCIAL_REUNION_AGENDADA
+        # Evento Calendar sin confirmación outbound → pendiente (no «agendada»).
+        if prospect_has_calendar_confirmed_meeting(db, prospect):
+            return COMMERCIAL_REUNION_PENDIENTE
         if prospect_has_pending_meeting(db, prospect):
             return COMMERCIAL_REUNION_PENDIENTE
 
@@ -176,14 +185,19 @@ def apply_commercial_state(
 
     if db is not None:
         from app.services.meeting_booking import prospect_has_calendar_confirmed_meeting
+        from app.services.meeting_scheduling_extras import chat_closed_after_booking
 
-        if prospect_has_calendar_confirmed_meeting(db, prospect):
+        status = (getattr(prospect, "status", None) or "").strip().lower()
+        if status == "meeting_booked" or chat_closed_after_booking(prospect):
             state = COMMERCIAL_REUNION_AGENDADA
+        elif prospect_has_calendar_confirmed_meeting(db, prospect):
+            state = COMMERCIAL_REUNION_PENDIENTE
         elif state == COMMERCIAL_REUNION_AGENDADA:
             state = COMMERCIAL_REUNION_PENDIENTE
 
     prospect.commercial_state = state
-    prospect.commercial_state_is_testing = bool(testing)
+    if testing:
+        prospect.commercial_state_is_testing = True
     return state
 
 

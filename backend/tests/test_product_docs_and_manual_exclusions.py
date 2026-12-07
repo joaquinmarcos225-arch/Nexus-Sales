@@ -36,6 +36,23 @@ def test_extract_too_short():
         assert "40" in exc.message or "suficiente" in exc.message.lower()
 
 
+def test_extract_png_uses_vision(monkeypatch):
+    from app.services import product_document_extract as pde
+
+    monkeypatch.setattr(
+        pde,
+        "_from_image",
+        lambda data, content_type=None, filename="": "Hola Ana, soy Joaquín. ¿Te parece coordinar?",
+    )
+    out = extract_document_text(
+        filename="captura.png",
+        data=b"\x89PNGfake",
+        content_type="image/png",
+    )
+    assert out.format == "image"
+    assert "Joaquín" in out.text
+
+
 def test_manual_exclusion_import_lines():
     db = _session()
     company = Company(name="Acme", plan="starter", employee_count=5)

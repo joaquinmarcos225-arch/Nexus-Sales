@@ -56,26 +56,20 @@ def _compose_target_notes_block(parts: dict[str, str]) -> str:
     return "\n\n".join(blocks).strip()
 
 
-def _truncate_field(s: str, max_len: int) -> str:
-    """Evita respuestas desmesuradas de la IA; la DB admite Text pero mantenemos límites razonables."""
-    t = (s or "").strip()
-    if len(t) <= max_len:
-        return t
-    return t[: max_len - 1].rstrip() + "…"
-
-
 def _interpret_to_read(data: dict[str, str]) -> ProductInterpretRead:
+    """Sin tope de letras: la ficha puede ser tan detallada como el documento."""
     target_notes = _compose_target_notes_block(data)
+    name = (data.get("suggested_name") or data.get("name") or "Producto").strip()
     return ProductInterpretRead(
-        suggested_name=(data.get("suggested_name") or data.get("name") or "Producto")[:255],
-        description=_truncate_field(data.get("description") or "", 24_000),
-        value_proposition=_truncate_field(data.get("value_proposition") or "", 12_000),
-        target_notes=_truncate_field(target_notes, 48_000),
-        benefits=_truncate_field(data.get("main_benefits") or "", 8_000),
-        pain_points=_truncate_field(data.get("pain_points") or "", 8_000),
-        objections=_truncate_field(data.get("common_objections") or "", 8_000),
-        recommended_tone=_truncate_field(data.get("recommended_tone") or "", 2_000),
-        use_cases=_truncate_field(data.get("use_cases") or "", 12_000),
+        suggested_name=name[:255] if name else "Producto",
+        description=(data.get("description") or "").strip(),
+        value_proposition=(data.get("value_proposition") or "").strip(),
+        target_notes=target_notes,
+        benefits=(data.get("main_benefits") or "").strip(),
+        pain_points=(data.get("pain_points") or "").strip(),
+        objections=(data.get("common_objections") or "").strip(),
+        recommended_tone=(data.get("recommended_tone") or "").strip(),
+        use_cases=(data.get("use_cases") or "").strip(),
     )
 
 
@@ -155,6 +149,9 @@ def create_company_product(
     db.add(product)
     db.commit()
     db.refresh(product)
+    from app.services.explorar_potential_customers import schedule_product_potential_filters
+
+    schedule_product_potential_filters(product.id)
     return product
 
 
@@ -169,10 +166,17 @@ def update_product(
     if "market_scope" in data and data["market_scope"] is not None:
         scope = data["market_scope"]
         data["market_scope"] = scope.value if hasattr(scope, "value") else str(scope)
+    text_keys = ("name", "description", "value_proposition", "target_notes")
+    before = {k: getattr(product, k) for k in text_keys}
     for k, v in data.items():
         setattr(product, k, v)
+    copy_changed = any(getattr(product, k) != before[k] for k in text_keys)
     db.commit()
     db.refresh(product)
+    if copy_changed or not getattr(product, "potential_filters", None):
+        from app.services.explorar_potential_customers import schedule_product_potential_filters
+
+        schedule_product_potential_filters(product.id)
     return product
 
 

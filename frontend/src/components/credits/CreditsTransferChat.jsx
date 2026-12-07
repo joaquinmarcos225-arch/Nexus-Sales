@@ -8,6 +8,7 @@ import {
 import { formatContactCredits } from '../../utils/format.js'
 import { normalizeRole, ROLE_LABELS, ROLES } from '../../data/navigation.js'
 import { notifyCreditsChanged } from '../../hooks/useMyCredits.js'
+import { UserAvatar } from '../user/UserAvatar.jsx'
 
 function initials(name, email) {
   const src = (name || email || '?').trim()
@@ -265,16 +266,26 @@ export function CreditsTransferChat({
                           : 'hover:bg-white/80',
                       ].join(' ')}
                     >
-                      <span
-                        className={[
-                          'flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold',
-                          active
-                            ? 'bg-nx-brand text-white'
-                            : 'bg-white text-nx-ink ring-1 ring-nx-border',
-                        ].join(' ')}
-                      >
-                        {initials(p.name, p.email)}
-                      </span>
+                      {p.avatar_url ? (
+                        <UserAvatar
+                          name={p.name || p.email}
+                          avatarUrl={p.avatar_url}
+                          cacheKey={p.updated_at || ''}
+                          size="sm"
+                          className={active ? 'ring-2 ring-nx-brand' : 'ring-1 ring-nx-border'}
+                        />
+                      ) : (
+                        <span
+                          className={[
+                            'flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold',
+                            active
+                              ? 'bg-nx-brand text-white'
+                              : 'bg-white text-nx-ink ring-1 ring-nx-border',
+                          ].join(' ')}
+                        >
+                          {initials(p.name, p.email)}
+                        </span>
+                      )}
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium text-nx-ink">
                           {p.name || p.email}
@@ -297,9 +308,18 @@ export function CreditsTransferChat({
 
           <div className="flex min-w-0 flex-1 flex-col bg-[#ECE5DD]">
             <div className="flex items-center gap-3 border-b border-nx-border/60 bg-[#F0EBE3] px-5 py-3.5">
-              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-nx-brand/10 text-xs font-semibold text-nx-brand ring-1 ring-nx-brand/20">
-                {initials(selected?.name, selected?.email)}
-              </span>
+              {selected?.avatar_url ? (
+                <UserAvatar
+                  name={selected.name || selected.email}
+                  avatarUrl={selected.avatar_url}
+                  cacheKey={selected.updated_at || ''}
+                  className="ring-1 ring-nx-brand/20"
+                />
+              ) : (
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-nx-brand/10 text-xs font-semibold text-nx-brand ring-1 ring-nx-brand/20">
+                  {initials(selected?.name, selected?.email)}
+                </span>
+              )}
               <div className="min-w-0">
                 <p className="truncate text-sm font-semibold text-nx-ink">
                   {selected?.name || selected?.email || 'Destinatario'}

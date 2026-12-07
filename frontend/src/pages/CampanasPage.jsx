@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useCompany } from '../context/CompanyContext.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
@@ -9,6 +9,10 @@ import { CampaignStatusBadge } from '../components/campaigns/CampaignStatusBadge
 import { SourcingStatusChip } from '../components/campaigns/SourcingStatusChip.jsx'
 import { PageHeader } from '../layout/PageHeader'
 import { SortFilterTable } from '../components/dashboard/SortFilterTable.jsx'
+import { ChannelFunnelTable } from '../components/dashboard/ChannelFunnelTable.jsx'
+import { VariantFunnelTable } from '../components/dashboard/VariantFunnelTable.jsx'
+import { MessageLearningPanel } from '../components/dashboard/MessageLearningPanel.jsx'
+import { InboundReplyLearningPanel } from '../components/dashboard/InboundReplyLearningPanel.jsx'
 import { StatCard } from '../components/ui/Card.jsx'
 import { PageSection } from '../components/ui/PageSection.jsx'
 import { CollapsibleSection } from '../components/ui/CollapsibleSection.jsx'
@@ -19,10 +23,13 @@ import {
   fetchProducts,
   fetchWallet,
   deleteCampaign,
+  saveCampaignAsPreset,
 } from '../utils/api.js'
 import { confirmDeleteCampaign } from '../utils/confirmDeleteCampaign.js'
 import { isIndividualContainerCampaign } from '../utils/individualCampaign.js'
-import { formatLocalDateTime } from '../utils/instantFormat.js'
+import { isPostergadosCampaign } from '../utils/postergadosCampaign.js'
+import { isProspectBaseCampaign } from '../utils/prospectBaseCampaign.js'
+import { formatLocalDateTime, formatLocalDateTimeCompact } from '../utils/instantFormat.js'
 import { isCompanyAdmin, isManagerOrGerente, normalizeRole } from '../data/navigation.js'
 import {
   Bar,
@@ -98,12 +105,15 @@ export default function CampanasPage() {
   const [analyticsData, setAnalyticsData] = useState(null)
   const [analyticsLoading, setAnalyticsLoading] = useState(false)
   const [analyticsError, setAnalyticsError] = useState(null)
+  const hasListRef = useRef(false)
 
   const loadData = useCallback(async () => {
     if (!companyId) {
       return
     }
-    setLoading(true)
+    // Soft refresh: no blankear la lista si ya hay datos (el blank se siente como “20s”).
+    const soft = hasListRef.current
+    if (!soft) setLoading(true)
     setError(null)
     try {
       const [cList, pList, aList] = await Promise.all([
@@ -114,6 +124,7 @@ export default function CampanasPage() {
       setCampaigns(Array.isArray(cList) ? cList : [])
       setProducts(Array.isArray(pList) ? pList : [])
       setAllocations(Array.isArray(aList) ? aList : [])
+      hasListRef.current = true
       if (isCompanyAdmin({ role: normalizeRole(user?.role) })) {
         try {
           const wallet = await fetchWallet(companyId)
@@ -128,12 +139,15 @@ export default function CampanasPage() {
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
-      setCampaigns([])
-      setProducts([])
-      setAllocations([])
-      setWalletUnassigned(null)
+      if (!soft) {
+        setCampaigns([])
+        setProducts([])
+        setAllocations([])
+        setWalletUnassigned(null)
+        hasListRef.current = false
+      }
     } finally {
-      setLoading(false)
+      if (!soft) setLoading(false)
     }
   }, [companyId, user?.role])
 
@@ -193,12 +207,17 @@ export default function CampanasPage() {
   }, [campaigns, teamCampaignView, viewerId])
 
   const sellerCreditAvailable = useMemo(() => {
-    if (isCompanyAdmin({ role: normalizeRole(user?.role) }) && walletUnassigned != null) {
+    const uid = user?.user_id ?? user?.id
+    const row = uid ? allocations.find((a) => a.seller_id === uid) : null
+    const hasPersonalCupo = Number(row?.allocated_balance) > 0
+    if (
+      isCompanyAdmin({ role: normalizeRole(user?.role) }) &&
+      !hasPersonalCupo &&
+      walletUnassigned != null
+    ) {
       return walletUnassigned
     }
-    const uid = user?.user_id ?? user?.id
     if (!uid) return null
-    const row = allocations.find((a) => a.seller_id === uid)
     if (!row) return null
     return Math.max(0, Number(row.allocated_balance) - Number(row.used_balance))
   }, [allocations, user?.id, user?.user_id, user?.role, walletUnassigned])
@@ -233,12 +252,16 @@ export default function CampanasPage() {
   /** Directores: propias vs equipo. Resto: una sola lista. */
   const myCampaignRows = useMemo(() => {
     if (!isDirectorView) return displayRows
-    return displayRows.filter((r) => Number(r.seller_id) === Number(viewerId))
+    return displayRows.filter(
+      (r) => Number(r.seller_id) === Number(viewerId) || isIndividualContainerCampaign(r),
+    )
   }, [displayRows, isDirectorView, viewerId])
 
   const teamCampaignRows = useMemo(() => {
     if (!isDirectorView) return []
-    return displayRows.filter((r) => Number(r.seller_id) !== Number(viewerId))
+    return displayRows.filter(
+      (r) => Number(r.seller_id) !== Number(viewerId) && !isIndividualContainerCampaign(r),
+    )
   }, [displayRows, isDirectorView, viewerId])
 
   const statusMix = useMemo(() => {
@@ -284,6 +307,14 @@ export default function CampanasPage() {
       setError('La campaña «Secuencias individuales» no se puede eliminar.')
       return
     }
+    if (isProspectBaseCampaign(c)) {
+      setError('La «Base de prospectos» no se puede eliminar.')
+      return
+    }
+    if (isPostergadosCampaign(c)) {
+      setError('La campaña «Postergados» no se puede eliminar.')
+      return
+    }
     const ok = confirmDeleteCampaign(c, {
       prospectsCount: Number(row.prospects_active) || 0,
     })
@@ -297,6 +328,27 @@ export default function CampanasPage() {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setDeletingId(null)
+    }
+  }
+
+  async function handleSavePresetFromCampaign(row) {
+    if (!companyId) return
+    const c = campaigns.find((x) => x.id === row.campaign_id) || row
+    const suggested = `Preset · ${c.name || row.name || 'campaña'}`
+    const name = window.prompt('Nombre del preset (sin prospectos)', suggested)
+    if (name == null) return
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setError('Indicá un nombre para el preset.')
+      return
+    }
+    setError(null)
+    try {
+      await saveCampaignAsPreset(companyId, row.campaign_id, { name: trimmed })
+      setError(null)
+      window.alert(`Preset «${trimmed}» guardado. Aparece al crear una campaña nueva.`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
     }
   }
 
@@ -441,16 +493,23 @@ export default function CampanasPage() {
     {
       key: 'last_activity_at',
       label: 'Actividad',
-      thClassName: 'w-[10%]',
-      className: 'whitespace-nowrap text-[11px] text-nx-muted',
+      thClassName: 'w-[11%]',
+      className: 'overflow-hidden text-[11px] text-nx-muted',
       sortValue: (r) => r.last_activity_at ?? '',
-      render: (r) => fmtDate(r.last_activity_at),
+      render: (r) => {
+        const full = fmtDate(r.last_activity_at)
+        return (
+          <span className="block truncate" title={full}>
+            {formatLocalDateTimeCompact(r.last_activity_at)}
+          </span>
+        )
+      },
     },
     {
       key: '_meta',
       label: 'ICP',
-      thClassName: 'w-[10%]',
-      className: 'max-w-[6rem] truncate text-[11px] text-nx-muted',
+      thClassName: 'w-[14%]',
+      className: 'overflow-hidden text-[11px] text-nx-muted',
       sortValue: (r) => {
         const c = campaigns.find((x) => x.id === r.campaign_id)
         return c ? `${c.target_country ?? ''} ${c.prospect_count}` : ''
@@ -469,12 +528,16 @@ export default function CampanasPage() {
     {
       key: '_actions',
       label: '',
-      thClassName: 'w-[4.5rem]',
+      thClassName: 'w-[7.5rem]',
       className: 'text-right',
       sortValue: () => '',
       render: (r) => {
         const c = campaigns.find((x) => x.id === r.campaign_id) || r
-        if (isIndividualContainerCampaign(c)) {
+        if (
+          isIndividualContainerCampaign(c) ||
+          isPostergadosCampaign(c) ||
+          isProspectBaseCampaign(c)
+        ) {
           return (
             <span
               className="text-[10px] text-nx-subtle"
@@ -485,18 +548,32 @@ export default function CampanasPage() {
           )
         }
         return (
-          <button
-            type="button"
-            disabled={deletingId === r.campaign_id}
-            className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-800 hover:bg-red-100 disabled:opacity-60"
-            onClick={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              void handleDeleteCampaign(r)
-            }}
-          >
-            {deletingId === r.campaign_id ? '…' : 'Borrar'}
-          </button>
+          <div className="flex flex-col items-end gap-1">
+            <button
+              type="button"
+              className="rounded border border-nx-border bg-white px-1.5 py-0.5 text-[10px] font-semibold text-nx-ink hover:bg-nx-card-muted"
+              title="Guardar ICP/tono/canales/secuencia como preset"
+              onClick={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                void handleSavePresetFromCampaign(r)
+              }}
+            >
+              Preset
+            </button>
+            <button
+              type="button"
+              disabled={deletingId === r.campaign_id}
+              className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-800 hover:bg-red-100 disabled:opacity-60"
+              onClick={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                void handleDeleteCampaign(r)
+              }}
+            >
+              {deletingId === r.campaign_id ? '…' : 'Borrar'}
+            </button>
+          </div>
         )
       },
     },
@@ -625,6 +702,51 @@ export default function CampanasPage() {
               defaultOpen: true,
             })
           )}
+
+          {(analyticsData?.channel_funnel || []).length ||
+          (analyticsData?.variant_funnel || []).length ? (
+            <div className="mb-6 space-y-3">
+              {(analyticsData?.channel_funnel || []).length ? (
+                <PageSection
+                  title="Qué canal convierte"
+                  description="Compará LinkedIn, email y WhatsApp por reply."
+                  defaultOpen={false}
+                >
+                  <ChannelFunnelTable rows={analyticsData.channel_funnel} />
+                </PageSection>
+              ) : null}
+
+              {(analyticsData?.variant_funnel || []).length ? (
+                <PageSection
+                  title="Qué variante convierte"
+                  description="A/B de plantillas de mensaje."
+                  defaultOpen={false}
+                >
+                  <VariantFunnelTable rows={analyticsData.variant_funnel} />
+                </PageSection>
+              ) : null}
+
+              {(analyticsData?.message_learning || []).length ? (
+                <PageSection
+                  title="Qué está funcionando"
+                  description="Qué mensajes y qué estructura consiguen interesados en cada canal, y qué prioriza Nexus."
+                  defaultOpen={false}
+                >
+                  <MessageLearningPanel rows={analyticsData.message_learning} />
+                </PageSection>
+              ) : null}
+
+              {(analyticsData?.inbound_reply_learning || []).length ? (
+                <PageSection
+                  title="Respuestas a inbound: qué funciona"
+                  description="Qué forma de responder hace avanzar la conversación según canal y situación."
+                  defaultOpen={false}
+                >
+                  <InboundReplyLearningPanel rows={analyticsData.inbound_reply_learning} />
+                </PageSection>
+              ) : null}
+            </div>
+          ) : null}
         </>
       ) : null}
 

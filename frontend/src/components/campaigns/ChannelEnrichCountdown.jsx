@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 const DISPLAY_SECONDS = 120
 
@@ -20,9 +20,13 @@ export function ChannelEnrichCountdown({
   maxSeconds = DISPLAY_SECONDS,
   done = false,
   resultText = null,
+  onExpired = null,
 }) {
   const [now, setNow] = useState(() => Date.now())
   const [startedAt, setStartedAt] = useState(null)
+  const expiredRef = useRef(false)
+  const onExpiredRef = useRef(onExpired)
+  onExpiredRef.current = onExpired
 
   // Cuenta visual fija: 120s desde que empieza a mostrarse (no el deadline largo del backend).
   const displayTotal = Math.min(
@@ -33,10 +37,12 @@ export function ChannelEnrichCountdown({
   useEffect(() => {
     if (!active || done) {
       setStartedAt(null)
+      expiredRef.current = false
       return undefined
     }
     setStartedAt(Date.now())
     setNow(Date.now())
+    expiredRef.current = false
     const id = window.setInterval(() => setNow(Date.now()), 250)
     return () => window.clearInterval(id)
   }, [active, done])
@@ -49,14 +55,28 @@ export function ChannelEnrichCountdown({
     return Math.max(0, Math.ceil((t - now) / 1000))
   }, [deadlineAt, now])
 
-  if (!active && !done) return null
-
   const elapsedSec = startedAt ? Math.max(0, (now - startedAt) / 1000) : 0
   let remainingSec = Math.max(0, Math.ceil(displayTotal - elapsedSec))
   if (serverRemainingSec != null) {
     remainingSec = Math.min(remainingSec, serverRemainingSec)
   }
   remainingSec = Math.min(displayTotal, Math.max(0, remainingSec))
+
+  useEffect(() => {
+    if (!active || done) return undefined
+    if (remainingSec > 0) return undefined
+    if (expiredRef.current) return undefined
+    expiredRef.current = true
+    const fn = onExpiredRef.current
+    if (typeof fn === 'function') {
+      fn()
+    }
+    return undefined
+  }, [active, done, remainingSec])
+
+  if (!active && !done) return null
+  if (active && !done && remainingSec <= 0) return null
+
   const clock = formatClock(remainingSec)
   const elapsedFrac = Math.min(1, Math.max(0, 1 - remainingSec / displayTotal))
   const cleanLabel = String(label || 'Buscando información de canales…')

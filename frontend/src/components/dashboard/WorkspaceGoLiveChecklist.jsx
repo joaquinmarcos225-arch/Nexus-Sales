@@ -7,9 +7,9 @@ import {
   fetchCampaigns,
   fetchGoogleIntegrationVerify,
   fetchProducts,
-  fetchWhatsAppIntegrationVerify,
+  fetchWhatsappMeowEngineStatus,
+  fetchWhatsappMeowSessions,
 } from '../../utils/api.js'
-import { isNexusWhatsAppExtensionReady } from '../../utils/whatsappAssistExtension.js'
 import { useMyCredits } from '../../hooks/useMyCredits.js'
 
 const COLLAPSED_KEY = 'nexus.go_live.collapsed'
@@ -66,7 +66,6 @@ export function WorkspaceGoLiveChecklist() {
   const [loading, setLoading] = useState(true)
   const [gmailOk, setGmailOk] = useState(false)
   const [calendarOk, setCalendarOk] = useState(false)
-  const [extOk, setExtOk] = useState(false)
   const [whatsappOk, setWhatsappOk] = useState(false)
   const [hasProduct, setHasProduct] = useState(false)
   const [hasCampaign, setHasCampaign] = useState(false)
@@ -77,8 +76,6 @@ export function WorkspaceGoLiveChecklist() {
       return
     }
     setLoading(true)
-    const extension = isNexusWhatsAppExtensionReady()
-    setExtOk(extension)
     try {
       const [verify, products, campaigns] = await Promise.all([
         fetchGoogleIntegrationVerify(companyId, userId, { deep: false }),
@@ -92,11 +89,25 @@ export function WorkspaceGoLiveChecklist() {
       setHasProduct(Array.isArray(products) && products.length > 0)
       setHasCampaign(Array.isArray(campaigns) && campaigns.length > 0)
       try {
-        const wa = await fetchWhatsAppIntegrationVerify(companyId, userId, { deep: false })
-        const assisted = wa?.mode === 'assisted' || (wa?.configured && !wa?.dry_run)
-        setWhatsappOk(Boolean(assisted && extension) && !wa?.dry_run)
+        const [engine, sessions] = await Promise.all([
+          fetchWhatsappMeowEngineStatus(companyId, userId).catch(() => null),
+          fetchWhatsappMeowSessions(companyId, userId).catch(() => null),
+        ])
+        const engineReady = Boolean(engine?.can_pair_real_qr || engine?.go_reachable)
+        const rows = Array.isArray(sessions)
+          ? sessions
+          : Array.isArray(sessions?.sessions)
+            ? sessions.sessions
+            : []
+        const paired = rows.some(
+          (s) =>
+            String(s?.status || '').toLowerCase() === 'connected' ||
+            Boolean(s?.connected_at) ||
+            Boolean(s?.phone_e164),
+        )
+        setWhatsappOk(Boolean(engineReady && paired))
       } catch {
-        setWhatsappOk(extension)
+        setWhatsappOk(false)
       }
     } catch {
       setGmailOk(false)
@@ -122,17 +133,10 @@ export function WorkspaceGoLiveChecklist() {
         to: '/configuracion/integraciones',
       },
       {
-        id: 'extension',
-        ok: extOk,
-        label: 'Extensión Nexus en Chrome',
-        hint: 'WhatsApp Web asistido (Chrome Web Store). LinkedIn va LI-SAFE desde Nexus.',
-        to: '/configuracion/integraciones',
-      },
-      {
         id: 'whatsapp',
         ok: whatsappOk,
-        label: 'WhatsApp Web listo',
-        hint: 'Extensión activa + WhatsApp Web abierto en el mismo Chrome.',
+        label: 'WhatsApp conectado (QR)',
+        hint: 'En Integraciones → Conectar número y escaneá el QR. Ya no hace falta la extensión de WhatsApp.',
         to: '/configuracion/integraciones',
       },
       {
@@ -157,7 +161,7 @@ export function WorkspaceGoLiveChecklist() {
         to: '/campanas',
       },
     ],
-    [gmailOk, calendarOk, extOk, whatsappOk, creditsOk, hasProduct, hasCampaign],
+    [gmailOk, calendarOk, whatsappOk, creditsOk, hasProduct, hasCampaign],
   )
 
   const pending = items.filter((i) => !i.ok)

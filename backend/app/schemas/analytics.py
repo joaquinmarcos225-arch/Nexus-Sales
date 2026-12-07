@@ -8,6 +8,49 @@ from pydantic import BaseModel, ConfigDict, Field, field_serializer
 from app.schemas.datetime_utc import as_utc_datetime_optional
 
 
+class ChannelFunnelRow(BaseModel):
+    channel: str
+    label: str
+    messages_sent: int = 0
+    prospects_contacted: int = 0
+    inbound_messages: int = 0
+    prospects_replied: int = 0
+    prospects_interested: int = 0
+    meetings: int = 0
+    reply_rate: float = Field(default=0.0, ge=0, le=1)
+    interest_rate: float = Field(default=0.0, ge=0, le=1)
+    meeting_rate: float = Field(default=0.0, ge=0, le=1)
+
+
+class SequenceStepFunnelRow(BaseModel):
+    day: int
+    label: str
+    channel: str
+    channel_label: str
+    touches_sent: int = 0
+    prospects_replied: int = 0
+    prospects_interested: int = 0
+    meetings: int = 0
+    reply_rate: float = Field(default=0.0, ge=0, le=1)
+    interest_rate: float = Field(default=0.0, ge=0, le=1)
+    meeting_rate: float = Field(default=0.0, ge=0, le=1)
+
+
+class VariantFunnelRow(BaseModel):
+    variant_key: str
+    label: str
+    channel: str
+    channel_label: str
+    structure_variant: str | None = None
+    touches_sent: int = 0
+    prospects_replied: int = 0
+    prospects_interested: int = 0
+    meetings: int = 0
+    reply_rate: float = Field(default=0.0, ge=0, le=1)
+    interest_rate: float = Field(default=0.0, ge=0, le=1)
+    meeting_rate: float = Field(default=0.0, ge=0, le=1)
+
+
 class CommercialSnapshot(BaseModel):
     meetings_pending: int
     meetings_confirmed: int
@@ -168,6 +211,11 @@ class AnalyticsDashboardRead(CompanyAnalyticsRead):
 
     # Extensiones dashboard (outreach / respuestas / series)
     outreach_messages_by_channel: list[dict[str, Any]] = Field(default_factory=list)
+    channel_funnel: list[ChannelFunnelRow] = Field(default_factory=list)
+    sequence_step_funnel: list[SequenceStepFunnelRow] = Field(default_factory=list)
+    variant_funnel: list[VariantFunnelRow] = Field(default_factory=list)
+    message_learning: list[dict[str, Any]] = Field(default_factory=list)
+    inbound_reply_learning: list[dict[str, Any]] = Field(default_factory=list)
     prospects_no_reply: int = 0
     followups_sent_total: int = 0
     responses_positive: int = 0

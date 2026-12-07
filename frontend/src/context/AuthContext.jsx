@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { getStoredToken, setStoredToken } from '../utils/authStorage.js'
@@ -11,11 +12,31 @@ import { fetchAuthMe, login as apiLogin, registerWorkspace as apiRegisterWorkspa
 
 const AuthContext = createContext(null)
 
+function isAuthExpiredError(err) {
+  return Number(err?.status) === 401
+}
+
+function isConnectionError(err) {
+  if (isAuthExpiredError(err)) return false
+  const msg = String(err?.message || err || '').toLowerCase()
+  return (
+    msg.includes('no se pudo conectar') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('servidor') ||
+    msg.includes('reiniciando') ||
+    msg.includes('gateway') ||
+    Number(err?.status) >= 502
+  )
+}
+
 export function AuthProvider({ children }) {
   const [token, setTokenState] = useState(() => getStoredToken())
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [connectionError, setConnectionError] = useState(null)
+  const refreshInFlight = useRef(null)
 
   const setToken = useCallback((value) => {
     setTokenState(value)
@@ -23,35 +44,60 @@ export function AuthProvider({ children }) {
   }, [])
 
   const refreshUser = useCallback(async ({ silent = false } = {}) => {
-    if (!token) {
+    const currentToken = getStoredToken()
+    if (!currentToken) {
       setUser(null)
+      setConnectionError(null)
       setLoading(false)
       return null
     }
     if (!silent) setLoading(true)
     setError(null)
-    try {
-      const me = await fetchAuthMe()
-      setUser(me)
-      return me
-    } catch (e) {
-      const status = e?.status
-      if (status === 401) {
-        setUser(null)
-        setToken(null)
-      } else {
-        setError(e instanceof Error ? e.message : String(e))
-      }
-      return null
-    } finally {
-      if (!silent) setLoading(false)
+
+    if (refreshInFlight.current) {
+      return refreshInFlight.current
     }
-  }, [token, setToken])
+
+    const run = (async () => {
+      try {
+        const me = await fetchAuthMe()
+        setUser(me)
+        setConnectionError(null)
+        return me
+      } catch (e) {
+        if (isAuthExpiredError(e)) {
+          setUser(null)
+          setToken(null)
+          setConnectionError(null)
+          setError(e instanceof Error ? e.message : String(e))
+          return null
+        }
+        // Blip de red / cold start: no borrar sesión ni echar al login.
+        if (isConnectionError(e)) {
+          setConnectionError(
+            e instanceof Error
+              ? e.message
+              : 'No se pudo conectar con Nexus. Reintentando…',
+          )
+          return null
+        }
+        setError(e instanceof Error ? e.message : String(e))
+        return null
+      } finally {
+        if (!silent) setLoading(false)
+        refreshInFlight.current = null
+      }
+    })()
+
+    refreshInFlight.current = run
+    return run
+  }, [setToken])
 
   useEffect(() => {
     void refreshUser()
   }, [refreshUser])
 
+  // Renovar JWT en background (el /auth/me emite access_token fresco).
   useEffect(() => {
     const id = window.setInterval(() => {
       void refreshUser({ silent: true })
@@ -59,9 +105,40 @@ export function AuthProvider({ children }) {
     return () => window.clearInterval(id)
   }, [refreshUser])
 
+  // Al volver a la pestaña / recuperar red: reconectar sin mandar al login.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      if (!getStoredToken()) return
+      void refreshUser({ silent: true })
+    }
+    const onOnline = () => {
+      if (!getStoredToken()) return
+      void refreshUser({ silent: true })
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('focus', onVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('focus', onVisible)
+    }
+  }, [refreshUser])
+
+  // Si hay token pero falló la conexión, reintentar solo hasta recuperar sesión.
+  useEffect(() => {
+    if (!token || user || !connectionError) return undefined
+    const id = window.setInterval(() => {
+      void refreshUser({ silent: true })
+    }, 4000)
+    return () => window.clearInterval(id)
+  }, [token, user, connectionError, refreshUser])
+
   const login = useCallback(
     async (email, password, firstName) => {
       setError(null)
+      setConnectionError(null)
       const res = await apiLogin(email, password, firstName)
       setToken(res.access_token)
       setUser(res.user)
@@ -73,6 +150,7 @@ export function AuthProvider({ children }) {
   const registerWorkspace = useCallback(
     async (payload) => {
       setError(null)
+      setConnectionError(null)
       const res = await apiRegisterWorkspace(payload)
       setToken(res.access_token)
       const me = await fetchAuthMe()
@@ -86,6 +164,7 @@ export function AuthProvider({ children }) {
     setToken(null)
     setUser(null)
     setError(null)
+    setConnectionError(null)
   }, [setToken])
 
   const value = useMemo(
@@ -94,13 +173,25 @@ export function AuthProvider({ children }) {
       user,
       loading,
       error,
+      connectionError,
       login,
       registerWorkspace,
       logout,
       refreshUser,
       isAuthenticated: Boolean(token && user),
+      hasStoredSession: Boolean(token),
     }),
-    [token, user, loading, error, login, registerWorkspace, logout, refreshUser],
+    [
+      token,
+      user,
+      loading,
+      error,
+      connectionError,
+      login,
+      registerWorkspace,
+      logout,
+      refreshUser,
+    ],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -6,7 +8,7 @@ from app.database.session import get_db
 from app.deps import get_company
 from app.models.outreach_task import OutreachTask
 from app.schemas.outreach_tasks import OutreachTaskRead
-from app.services.recommended_actions import load_curated_tasks
+from app.services.recommended_actions import _task_score_and_copy, load_curated_tasks
 
 router = APIRouter(prefix="/companies", tags=["outreach-tasks"])
 
@@ -16,6 +18,7 @@ _TASK_KIND_LABELS: dict[str, str] = {
     "review_inbound": "Revisar respuesta del prospecto",
     "awaiting_reply": "Esperar réplica del prospecto",
     "hot_lead": "Lead con alto interés — actuar",
+    "silent_reactivation_review": "Prospecto enfriado",
 }
 
 
@@ -63,7 +66,42 @@ def list_outreach_tasks(
         le=120,
         description="Máximo de tareas curadas (por defecto 3 en campaña, 5 en empresa)",
     ),
+    task_kind: str | None = Query(
+        default=None,
+        description="Filtrar por tipo de tarea (ej. silent_reactivation_review)",
+    ),
 ) -> list[OutreachTask]:
+    if task_kind is not None:
+        q = (
+            select(OutreachTask)
+            .where(
+                OutreachTask.company_id == company_id,
+                OutreachTask.task_kind == task_kind,
+            )
+            .options(selectinload(OutreachTask.campaign), selectinload(OutreachTask.prospect))
+        )
+        if status:
+            q = q.where(OutreachTask.status == status)
+        if campaign_id is not None:
+            q = q.where(OutreachTask.campaign_id == campaign_id)
+        q = q.order_by(OutreachTask.due_at.asc(), OutreachTask.id.asc())
+        eff = limit if limit is not None else 50
+        rows = db.scalars(q.limit(eff)).unique().all()
+        now = datetime.now(UTC)
+        out: list[OutreachTaskRead] = []
+        for t in rows:
+            score, headline, reason, suggested, _lbl = _task_score_and_copy(t, t.prospect, now)
+            out.append(
+                _task_to_read(
+                    t,
+                    headline=headline,
+                    reason=reason,
+                    suggested_action=suggested,
+                    priority_score=score,
+                )
+            )
+        return out
+
     if status in (None, "pending"):
         if limit is not None:
             eff_limit = limit

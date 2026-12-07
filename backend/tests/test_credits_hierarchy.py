@@ -30,16 +30,17 @@ def _user(uid: int, role: str, team_id: int | None = None) -> User:
 
 def test_allocate_target_must_be_sdr_or_manager():
     director = _user(9, UserRole.gerente.value)
-    try:
-        assert_allocate_target_is_manager(director)
-        assert False, "expected CreditError"
-    except CreditError as e:
-        assert "SDR" in str(e) or "Manager" in str(e)
-
+    assert_allocate_target_is_manager(director)
     sdr = _user(2, UserRole.sdr.value)
     assert_allocate_target_is_manager(sdr)
     manager = _user(1, UserRole.manager.value)
     assert_allocate_target_is_manager(manager)
+    owner = _user(8, UserRole.owner.value)
+    try:
+        assert_allocate_target_is_manager(owner)
+        assert False, "expected CreditError"
+    except CreditError as e:
+        assert "SDR" in str(e) or "Manager" in str(e)
 
 
 def test_anyone_can_transfer_to_any_eligible_peer():
@@ -89,7 +90,7 @@ def test_visible_allocations_manager_sees_all_eligible():
         _user(5, UserRole.gerente.value),
     ]
     ids = visible_allocation_user_ids(manager, users)
-    assert ids == {1, 2, 3, 4}
+    assert ids == {1, 2, 3, 4, 5}
 
 
 def test_consume_raises_when_insufficient():

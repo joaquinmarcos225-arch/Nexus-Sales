@@ -13,13 +13,14 @@ import re
 from typing import Any, Literal
 
 Channel = Literal["email", "linkedin", "whatsapp"]
-FirstTouchVariant = Literal["problem_offer", "context_value", "direct_short"]
+FirstTouchVariant = Literal["problem_offer", "context_value", "direct_short", "sincere_fit"]
 FollowUpVariant = Literal["soft_summary", "soft_invite"]
 
 FIRST_TOUCH_VARIANTS: tuple[FirstTouchVariant, ...] = (
     "problem_offer",
     "context_value",
     "direct_short",
+    "sincere_fit",
 )
 FOLLOW_UP_VARIANTS: tuple[FollowUpVariant, ...] = (
     "soft_summary",
@@ -30,6 +31,7 @@ _FIRST_LABELS = {
     "problem_offer": "E1/L1/W1 — Problema → oferta → resultado → CTA",
     "context_value": "E2/L2/W2 — Contexto personalizado → valor → CTA",
     "direct_short": "E3/L3/W3 — Directo / corto → valor en una idea → CTA",
+    "sincere_fit": "E4/L4/W4 — Producto → encaje sincero → CTA reunión humilde",
 }
 _FOLLOW_LABELS = {
     "soft_summary": "EF1/LF1/WF1 — Resumen corto + puerta abierta + quedo atento",
@@ -133,7 +135,7 @@ REGLA CRÍTICA — BLOQUES GRANDES:
 - VALOR = reescribí la ficha del producto en tus palabras (voz «nosotros…»), NUNCA copies
   value_proposition ni description literal ni casi literal. Sacá hechos concretos
   (%, canales, resultado medible) y redactalos conversacionalmente.
-  PROHIBIDO conjugación rota («Con {producto} incrementa/automatiza…» → usá «incrementamos/automatizamos»).
+  PROHIBIDO conjugación rota («Con {{producto}} incrementa/automatiza…» → usá «incrementamos/automatizamos»).
   PROHIBIDO buzzwords vacíos («menos fricción operativa», «mejorar la eficiencia», «optimizar procesos»).
   PROHIBIDO que todos los mensajes repitan la misma explicación pegada de la ficha.
 - Objetivo: agendar reunión breve. NUNCA cerrar la venta.
@@ -141,35 +143,17 @@ REGLA CRÍTICA — BLOQUES GRANDES:
 - Firma email (si aplica): Saludos, {sender}
 """
 
-    if variant == "problem_offer":
-        shape = """
-FORMA (Problema → oferta → resultado → CTA):
-sections.presentation: "Soy {sender} de {brand}." (+ gancho SOLO con evidencia del brief; si no hay, sin inventar).
-sections.problem: BLOQUE amplio — por qué escribís ahora (ángulo de rol/empresa/sector + necesidad). 1–2 oraciones. Todo libre.
-sections.solution: BLOQUE amplio — qué hace la marca/producto y cómo, en lenguaje de ESA empresa. 1–2 oraciones.
-sections.benefits: BLOQUE amplio — qué cambia para alguien como el prospecto. Concreto. 1 oración.
-sections.cta: pregunta para coordinar reunión breve (?).
-body = greeting + presentation + problem + solution + benefits + cta.
-""".replace("{sender}", sender).replace("{brand}", brand)
-    elif variant == "context_value":
-        shape = f"""
-FORMA (Contexto personalizado → valor → CTA):
-sections.presentation: puede ser "Soy {sender} de {brand}." O vacío si el contexto ya presenta (email/LinkedIn).
-sections.problem: BLOQUE amplio de contexto anclado a rol/empresa (dato real del brief; si no hay research: ancla CRM suave al cargo/compañía). NO inventar.
-sections.solution: BLOQUE amplio de valor (2–3 oraciones email; 2–3 LinkedIn; 1 WhatsApp) — qué ofrecen y para qué situación encaja. Todo libre.
-sections.benefits: vacío o una línea extra solo si aporta.
-sections.cta: proponer charla corta / coordinar 15 min (?).
-body = greeting + (presentation si hay) + problem + solution (+ benefits) + cta.
-"""
-    else:
-        shape = f"""
-FORMA (Directo / corto):
-sections.presentation: "Soy {sender} de {brand}." o "Soy {sender} ({brand})." según canal.
-sections.problem: vacío preferible.
-sections.solution: BLOQUE ÚNICO amplio (mezcla por qué + qué + para qué). Email 3–5 oraciones; LinkedIn 2–3; WhatsApp 1 oración corta. Todo libre.
+    shape = f"""
+ESTRUCTURA NEXUS (default — no la cambies salvo plantilla propia del SDR en Mi estilo):
+sections.presentation: "Soy {sender} de {brand}. Vi que sos {role} de {company}."
+sections.problem: vacío.
+sections.solution: explicación clara del producto, voz «Nosotros…» (qué hace). Email 1–2 oraciones; LinkedIn 1; WhatsApp 1 corta.
 sections.benefits: vacío.
-sections.cta: UNA pregunta clara para agendar (?).
-body = greeting + presentation + solution + cta (máxima densidad, sin relleno).
+sections.cta: UNA pregunta para agendar reunión/llamada breve (?).
+body = greeting + presentation + solution + cta (+ firma email).
+PROHIBIDO: «No te escribo solo», «sin forzar un encaje», «conocer un poco el contexto»,
+«me pareció que esto les podría servir», «si estoy en lo correcto». El producto se explica.
+Variante interna (solo CTA): {label}.
 """
 
     if ch == "email":
@@ -179,19 +163,30 @@ body = greeting + presentation + solution + cta (máxima densidad, sin relleno).
         )
     elif ch == "linkedin":
         length = (
-            "LinkedIn: corto, pero MÁS desarrollado que WhatsApp. "
-            "Ideal ~280-480 caracteres (máx ~550). Sin subject.\n"
-            "OBLIGATORIO párrafos cortos separados por línea en blanco "
-            "(saludo+presentación · valor · CTA). PROHIBIDO un solo muro de texto.\n"
+            "LinkedIn: largo INTERMEDIO — más corto que email, más desarrollado que WhatsApp. "
+            "Ideal ~260-420 caracteres (máx ~480). Sin subject.\n"
+            "OBLIGATORIO: (1) «¿cómo estás?» o «¿cómo va?» en el renglón del saludo, tras una coma "
+            "(«Hola Jorge, ¿cómo estás?»), no después de presentarte; "
+            "(2) UNA línea de contexto humano sobre empresa/rol del prospecto "
+            "(variada: «Vi [Empresa] y tu perfil como [rol]», «Te escribo por tu perfil como [rol] en [Empresa]» "
+            "— NO repetir siempre «Te escribo por tu rol» ni «me pareció oportuno… por tu lugar como»; "
+            "NO copies el headline de LinkedIn con la empresa pegada al cargo); "
+            "(3) UNA oración de valor (producto una sola vez); (4) CTA reunión.\n"
+            "PROHIBIDO nombrar la empresa del prospecto más de UNA vez.\n"
+            "PROHIBIDO nombrar el producto más de UNA vez.\n"
+            "Si ya dijiste que escribiste por mail/WhatsApp, NO vuelvas a nombrar el producto en esa frase.\n"
+            "Presentación: «Soy {sender} de {brand}.» — no «Te contacto desde {brand}. Soy {sender}.»\n"
+            "OBLIGATORIO párrafos cortos separados por línea en blanco.\n"
             "PROHIBIDO pegar o parafrasear casi literal la ficha Producto/servicio "
             "(value_proposition + description enteras). "
-            "Reescribí valor en 2–3 oraciones conversacionales. "
+            "Reescribí valor conversacional. "
             "Si la ficha empieza con «Automatiza…», NO lo copies: "
             "decí p.ej. «Con {producto} automatizamos…» en una frase corta.\n"
         )
+        length = length.replace("{sender}", sender).replace("{brand}", brand)
     else:
         length = (
-            "WhatsApp: MÁS CORTO que LinkedIn. Informal, chill, rioplatense. "
+            "WhatsApp: MÁS CORTO que LinkedIn. Informal, chill, según el país de Mi estilo. "
             "Ideal 20-35 palabras (máx ~45 / ~260 caracteres).\n"
             "OBLIGATORIO 2–3 micro-párrafos (línea en blanco): saludo; 1 idea de valor; CTA. "
             "PROHIBIDO párrafo muro y PROHIBIDO pegar la ficha de producto.\n"
@@ -298,42 +293,56 @@ def _vp_clause(product: dict[str, Any] | None) -> str:
 
 
 def _clip_sentence(text: str, *, max_chars: int) -> str:
+    """Recorte seguro: no cortar en coma ni dejar colas a medias (todos los canales)."""
+    from app.services.linkedin_reply_compose import (
+        _clip_complete_thought,
+        _strip_dangling_tails,
+        utterance_looks_truncated,
+    )
+
     t = re.sub(r"\s+", " ", (text or "").strip()).rstrip(" .,;")
-    if len(t) <= max_chars:
+    if not t:
         return t
-    cut = t[: max_chars + 1]
-    for sep in (". ", "; ", ", "):
-        idx = cut.rfind(sep)
-        if idx >= max(40, max_chars // 3):
-            return cut[:idx].rstrip(" .,;")
-    sp = cut.rfind(" ")
-    if sp >= 40:
-        return cut[:sp].rstrip(" .,;")
-    return t[:max_chars].rstrip(" .,;")
+    if len(t) <= max_chars and not utterance_looks_truncated(t):
+        return t
+    # Misma política que réplicas: pensamiento completo > cupo estricto.
+    out = _clip_complete_thought(t if t.endswith((".", "?", "!")) else t + ".", max_chars)
+    out = out.rstrip()
+    if utterance_looks_truncated(out):
+        out = _strip_dangling_tails(out.rstrip(".!? ")) + "."
+    return out.rstrip(" .,;")
 
 
 def _strip_leading_product_name(text: str, product_name: str) -> str:
-    t = (text or "").strip()
+    from app.services.cold_message_bank import strip_filler_phrases
+
+    t = strip_filler_phrases((text or "").strip())
     name = (product_name or "").strip()
+    if name:
+        t = re.sub(rf"^(?:con|desde|a\s+trav[eé]s\s+de)\s+{re.escape(name)}\s*,?\s*", "", t, flags=re.I)
     if name and t.lower().startswith(name.lower()):
         t = t[len(name) :].lstrip(" ,.-:")
     return t
 
 
 # Frases de ficha que no deben llegar al mensaje (buzzwords / marketing interno).
+# NO borrar «IA entrenada…»: es valor concreto del producto y al cortarlo queda
+# conjugación rota («con entrenada»).
 _GENERIC_FLUFF_RE = re.compile(
     r"\b(?:"
     r"reduc(?:iendo|e|ir)?\s+la\s+fricci[oó]n\s+operativa|"
     r"menos\s+fricci[oó]n\s+operativa|"
     r"mejorar(?:\s+la)?\s+eficiencia|"
     r"optimizar\s+(?:los\s+)?procesos|"
-    r"mensajes\s+personalizados\s+generados\s+por\s+IA|"
-    r"IA\s+entrenada\s+en\s+el\s+producto\s+del\s+cliente|"
     r"automatizaci[oó]n\s+asistida|"
     r"control\s+humano|"
-    r"combin(?:a|ando)\s+IA|"
     r"plataforma\s+multicanal\s+de\s+outreach\s+comercial"
     r")\b[,.]?",
+    re.I,
+)
+
+_BROKEN_VALUE_FRAGMENT_RE = re.compile(
+    r"\b(?:con\s+entrenada|una\s+entrenada|por\s+entrenada)\b",
     re.I,
 )
 
@@ -375,12 +384,57 @@ _NOSOTROS_VERB = {
 
 
 def _scrub_marketing_fluff(text: str) -> str:
-    t = _GENERIC_FLUFF_RE.sub(" ", text or "")
+    t = re.sub(r"\bmensajes\s+personalizados\s+generados\s+por\s+IA\b", "IA", text or "", flags=re.I)
+    t = _GENERIC_FLUFF_RE.sub(" ", t)
+    t = re.sub(r"\b(con|una|por)\s+entrenada\b", r"\1 IA entrenada", t, flags=re.I)
     t = re.sub(r"\s*,\s*,+", ", ", t)
     t = re.sub(r"\s{2,}", " ", t)
     t = re.sub(r"\s+,", ",", t)
     t = re.sub(r",\s*\.", ".", t)
     return t.strip(" ,.;")
+
+
+def _has_broken_value_fragment(text: str | None) -> bool:
+    return bool(_BROKEN_VALUE_FRAGMENT_RE.search(text or ""))
+
+
+def _safe_linkedin_value_blurb(
+    product: dict[str, Any] | None,
+    *,
+    product_name: str,
+    seed: str = "",
+) -> str:
+    """
+    Valor LinkedIn sin pegar ficha a medias.
+    Oraciones completas (estilo SDR) — no scrap de VP.
+    """
+    name = (product_name or "Nexus Sales").strip() or "Nexus Sales"
+    ficha = " ".join(
+        str((product or {}).get(k) or "") for k in ("name", "description", "value_proposition")
+    ).lower()
+    if product and "nexus" not in ficha and not re.search(r"reuni|prospecci", ficha):
+        return _rewrite_product_value(product, product_name=name, channel="linkedin", seed=seed)
+    safe = [
+        (
+            f"Con {name} armamos la prospección y el contacto "
+            "(mail, WhatsApp y LinkedIn) para conseguir más reuniones"
+        ),
+        (
+            f"Con {name} centralizamos la prospección y el contacto "
+            "para que consigan más reuniones comerciales"
+        ),
+        (
+            f"Con {name} ayudamos a conseguir más reuniones "
+            "con la prospección y el contacto en un solo lugar"
+        ),
+    ]
+    idx = 0
+    if seed:
+        digest = 0
+        for ch_i in seed.encode("utf-8"):
+            digest = (digest * 31 + ch_i) & 0xFFFFFFFF
+        idx = digest % len(safe)
+    return safe[idx]
 
 
 def _to_nosotros_verb(verb: str) -> str:
@@ -426,13 +480,17 @@ def _rewrite_product_value(
     product_name: str,
     channel: str = "email",
     seed: str = "",
+    explain_more: bool = False,
 ) -> str:
     """
     Reescribe el valor del producto en voz de SDR (nosotros…), sin copiar la ficha.
     Evita conjugaciones rotas («Con X incrementa…») y buzzwords vacíos.
+    explain_more (1.er mail): usa la propuesta completa conjugada, sin recortarla a una frase corta.
     """
     ch = _norm_channel(channel)
-    max_chars = 200 if ch == "email" else (170 if ch == "linkedin" else 110)
+    max_chars = 200 if ch == "email" else (170 if ch == "linkedin" else 150)
+    if explain_more and ch == "email":
+        max_chars = 320
     raw_vp = re.sub(r"\s+", " ", ((product or {}).get("value_proposition") or "").strip()).rstrip(".")
     raw_vp = _strip_leading_product_name(raw_vp, product_name)
     cleaned = _scrub_marketing_fluff(raw_vp)
@@ -477,21 +535,19 @@ def _rewrite_product_value(
         )
 
     # Si quedó texto usable tras scrub: conjugar a «nosotros» (nunca pegar 3ª persona cruda).
+    full_vp = ""
     if cleaned and len(cleaned) >= 18:
         m = _THIRD_PERSON_START.match(cleaned)
         if m:
             verb = _to_nosotros_verb(m.group(1))
             rest = cleaned[m.end() :].strip(" ,")
             if rest:
-                variants.append(f"Con {product_name} {verb} {rest}")
-        elif re.match(
-            r"^(ayudamos|automatizamos|centralizamos|orquestamos|incrementamos|"
-            r"ofrecemos|aportamos)\b",
-            cleaned,
-            re.I,
-        ):
+                full_vp = f"Con {product_name} {verb} {rest}"
+                variants.append(full_vp)
+        elif re.match(r"^[a-záéíóúñ]+(?:amos|emos|imos)\b", cleaned, re.I):
             rest = cleaned[0].lower() + cleaned[1:] if cleaned else cleaned
-            variants.append(f"Con {product_name} {rest}")
+            full_vp = f"Con {product_name} {rest}"
+            variants.append(full_vp)
         else:
             # Ficha descriptiva (ej. producto físico): no inventar pitch SaaS.
             low_c = cleaned[0].lower() + cleaned[1:] if cleaned else cleaned
@@ -509,7 +565,7 @@ def _rewrite_product_value(
         for ch_i in seed.encode("utf-8"):
             digest = (digest * 31 + ch_i) & 0xFFFFFFFF
         idx = digest % len(variants)
-    blurb = variants[idx]
+    blurb = full_vp if (explain_more and ch == "email" and full_vp) else variants[idx]
     # Seguridad: nunca dejar 3ª persona pegada tras «Con {producto}».
     bad = re.search(
         rf"^Con\s+{re.escape(product_name)}\s+"
@@ -544,16 +600,22 @@ def _conversational_value_blurb(
     product_name: str,
     channel: str,
     seed: str = "",
+    explain_more: bool = False,
 ) -> str:
     """
     Valor corto para CRM/fallback: reescribe la ficha, no la pega.
-    LinkedIn/WhatsApp quedan más cortos que email.
+    LinkedIn usa plantillas seguras (sin conjugaciones rotas).
     """
+    if _norm_channel(channel) == "linkedin":
+        return _safe_linkedin_value_blurb(
+            product, product_name=product_name, seed=seed
+        )
     return _rewrite_product_value(
         product,
         product_name=product_name,
         channel=channel,
         seed=seed,
+        explain_more=explain_more,
     )
 
 

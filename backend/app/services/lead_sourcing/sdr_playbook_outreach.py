@@ -106,6 +106,64 @@ _INVENTED_METRIC = re.compile(
     re.I,
 )
 
+# Ganchos que afirman hechos (crecimiento, inversión, noticias, hiring) — requieren evidencia del brief.
+_FACT_HOOK_NEEDS_BRIEF = re.compile(
+    r"(vi en linkedin|vi que .{0,40}crec|sigue creciendo|crecimiento de|"
+    r"en estos d[ií]as|este trimestre|le[ií] que|me enter[eé] que|"
+    r"ronda de inversi|serie [abc]\b|cerr[óo] (?:una )?inversi|levantaron capital|"
+    r"contrat(?:aron|a)|buscan perfil|headcount|duplicar (?:el )?equipo|"
+    r"noticia reciente|abri[óo] oficina)",
+    re.I,
+)
+
+_BRIEF_EVIDENCE_STOP = frozenset(
+    {
+        "dato",
+        "confirmado",
+        "empresa",
+        "prospecto",
+        "producto",
+        "contacto",
+        "linkedin",
+        "gancho",
+        "sugerido",
+        "persona",
+        "contexto",
+        "hallazgos",
+        "evidencia",
+        "explícita",
+        "explícito",
+        "personaliz",
+        "personalizá",
+        "inventar",
+        "métricas",
+        "metricas",
+        "anclar",
+        "sectorial",
+        "beneficio",
+        "prohibido",
+        "usar",
+        "solo",
+        "claro",
+        "modo",
+        "industria",
+        "contacto",
+        "valor",
+        "https",
+    }
+)
+
+
+def _brief_evidence_tokens(*, brief: str, prospect_company: str) -> set[str]:
+    company_tokens = {
+        w for w in re.findall(r"[a-záéíóúñ]{3,}", (prospect_company or "").lower())
+    }
+    return {
+        w
+        for w in re.findall(r"[a-záéíóúñ]{5,}", (brief or "").lower())
+        if w not in _BRIEF_EVIDENCE_STOP and w not in company_tokens
+    }
+
 # Puente contextual de follow-up (sin culpa) — incluye modo despedida suave.
 _CONTEXT_BRIDGE = re.compile(
     r"(dejar esto arriba|paso r[aá]pido|olvid[eé]\s+(?:mencionarte|comentarte)|"
@@ -191,12 +249,14 @@ PERSONALIZACIÓN (lo que más vende hoy):
 PRODUCTO DE CAMPAÑA (OBLIGATORIO):
 Leé PRODUCTO SELECCIONADO. Problema + solución deben anclarse a ESE producto (dolor sectorial o beneficio real), no a features de relleno.
 
-PRIMER TOQUE — estructura fija (adaptá longitud al canal):
-1) Saludo cordial con nombre
-2) Presentación + gancho: Soy [SDR]. Una frase que demuestre investigación (LinkedIn/empresa/persona)
-3) Problema + solución: en pocas líneas, el dolor/necesidad que resolvés (sector/rol) + beneficio concreto — NO lista de características
-4) CTA de muy bajo esfuerzo: reunión/videollamada corta (5–10 min), idealmente con día/horario tentativo
-5) Firma (email): Saludos, [SDR]
+PRIMER TOQUE — estructura Nexus (default; NO la cambies salvo plantilla propia del SDR en Mi estilo):
+1) Saludo: Hola [Nombre],
+2) Presentación + ancla: Soy [SDR] de [marca]. Vi que sos [rol] de [empresa].
+3) Producto: UNA explicación clara en voz «Nosotros…» (qué hace el producto). Sin rodeos.
+4) CTA: una pregunta para agendar reunión/llamada breve
+5) Firma SOLO en email: Saludos, [SDR]
+WhatsApp: SIN firma. Nunca cierres con «Saludos,» ni el nombre al final.
+PROHIBIDO: «No te escribo solo», «sin forzar un encaje», «conocer un poco el contexto», «me pareció que esto les podría servir». El producto se explica.
 
 PROHIBIDO:
 - Culpa directa ("seguramente te pasa", "¿te sucede esto?")
@@ -941,16 +1001,17 @@ def _channel_rules(channel: Channel, *, first_touch: bool, step_day: int = 1) ->
             )
         if channel == "linkedin":
             return (
-                "CANAL LinkedIn primer toque: corto pero podés explayarte más que WhatsApp. "
-                "Ideal ~280-480 caracteres (máx ~550). Sin subject. "
-                "Dividí en párrafos cortos (línea en blanco entre saludo/presentación, valor y CTA). "
-                "PROHIBIDO un solo bloque enorme. PROHIBIDO pegar ficha de producto; "
-                "reescribir valor en 2–3 oraciones conversacionales.\n"
+                "CANAL LinkedIn primer toque: largo INTERMEDIO (~260-420 chars, máx ~480). "
+                "Sin subject. OBLIGATORIO: «Hola Ana, ¿cómo estás?» en el mismo renglón; "
+                "nombrar rol + empresa del prospecto; "
+                "1–2 oraciones con lo más impactante del producto; CTA reunión. "
+                "Dividí en párrafos cortos (línea en blanco). "
+                "PROHIBIDO un solo bloque enorme. PROHIBIDO pegar ficha de producto.\n"
             )
         return (
             "CANAL WhatsApp primer toque: MÁS CORTO que LinkedIn. "
             "Ideal 20-35 palabras (máx ~45 / ~260 caracteres). "
-            "Informal, chill, rioplatense. Dividí en 2–3 micro-párrafos "
+            "Informal, chill, según el país de Mi estilo. Dividí en 2–3 micro-párrafos "
             "(saludo; idea de valor corta; CTA). PROHIBIDO párrafo muro. CTA reunión corta.\n"
         )
     if channel == "email":
@@ -1592,45 +1653,20 @@ def _validate_presentation_line(
     brief = (research_brief or "").strip().lower()
     low = t.lower()
     no_confirmed = (not brief) or ("dato no confirmado" in brief)
-    invented_hook = re.compile(
-        r"(vi en linkedin|vi que .{0,40}crec|sigue creciendo|crecimiento de|"
-        r"en estos d[ií]as|este trimestre|le[ií] que|me enter[eé] que)",
-        re.I,
-    )
-    if invented_hook.search(t):
+    if _FACT_HOOK_NEEDS_BRIEF.search(t):
         if no_confirmed:
             acc.issues.append(
                 f"{field}: no inventes ganchos (LinkedIn/crecimiento/news) sin evidencia "
                 "en la investigación previa; usá rol/empresa del CRM"
             )
         else:
-            # Exigir que al menos un token del brief aparezca en el gancho.
-            brief_tokens = {
-                w
-                for w in re.findall(r"[a-záéíóúñ]{5,}", brief)
-                if w
-                not in {
-                    "dato",
-                    "confirmado",
-                    "empresa",
-                    "prospecto",
-                    "producto",
-                    "contacto",
-                    "linkedin",
-                    "gancho",
-                    "sugerido",
-                    "persona",
-                    "contexto",
-                }
-            }
-            company_tokens = {
-                w for w in re.findall(r"[a-záéíóúñ]{3,}", (prospect_company or "").lower())
-            }
-            allowed = brief_tokens | company_tokens
-            if allowed and not any(tok in low for tok in allowed):
+            evidence = _brief_evidence_tokens(
+                brief=brief, prospect_company=(prospect_company or "")
+            )
+            if not evidence or not any(tok in low for tok in evidence):
                 acc.issues.append(
-                    f"{field}: el gancho debe usar un dato del brief o la empresa del CRM; "
-                    "no inventes señales"
+                    f"{field}: el gancho debe citar un hecho concreto del brief de investigación "
+                    "(mencionar la empresa no alcanza); usá rol/empresa CRM si no hay evidencia"
                 )
 
     # No tratar la marca vendedora como si fuera la empresa del prospecto.
@@ -1973,15 +2009,39 @@ def _validate_body(
             )
     elif first_touch and channel == "linkedin":
         n = len(body)
+        low = body.lower()
         paras = [p for p in re.split(r"\n\s*\n", body) if p.strip()]
-        if n < 200 or n > 550:
+        from app.services.linkedin_copy_quality import linkedin_copy_issues
+
+        for issue in linkedin_copy_issues(
+            body,
+            company=prospect.get("company_name") or "",
+            product=(product or {}).get("name") or "",
+        ):
+            acc.issues.append(issue)
+        if n < 200 or n > 480:
             acc.issues.append(
-                f"longitud: LinkedIn primer toque tiene {n} caracteres (obligatorio 200-550)"
+                f"longitud: LinkedIn primer toque tiene {n} caracteres (obligatorio 200-480)"
             )
         elif len(paras) < 2:
             acc.issues.append(
                 "formato: LinkedIn primer toque debe dividirse en párrafos "
                 "(línea en blanco entre bloques; no un solo muro de texto)"
+            )
+        if not any(x in low for x in ("cómo estás", "como estas", "cómo va", "como va")):
+            acc.issues.append(
+                "estructura: LinkedIn primer toque debe preguntar cómo está en el saludo («Hola X, ¿cómo estás?»)"
+            )
+        from app.services.outreach_human_anchor import has_outreach_human_anchor
+
+        if not has_outreach_human_anchor(body):
+            acc.issues.append(
+                "estructura: LinkedIn primer toque debe contextualizar empresa/rol del prospecto "
+                "(enganche humano, no solo pitch de producto)"
+            )
+        if "lo hacemos mediante" in low or "plataforma multicanal de outreach" in low:
+            acc.issues.append(
+                "contenido: LinkedIn no debe pegar la ficha del producto; reescribí valor en 1–2 oraciones"
             )
     elif first_touch and channel == "whatsapp":
         wc = _word_count(body)
@@ -2083,16 +2143,125 @@ def generate_sdr_playbook_touch(
     step_objective: str,
     prior_touches: list[dict[str, Any]],
     tone: str = "",
+    prospect_model: Any | None = None,
+    campaign_model: Any | None = None,
+    seller_style: Any | None = None,
+) -> tuple[str | None, str, SdrReasoningRead]:
+    from app.services.cold_message_bank import first_touch_on_channel
+    from app.services.first_touch_polish import polish_first_touch
+
+    subject, body, reasoning = _generate_sdr_playbook_touch_raw(
+        channel=channel,
+        prospect=prospect,
+        campaign=campaign,
+        product=product,
+        education=education,
+        step_day=step_day,
+        step_objective=step_objective,
+        prior_touches=prior_touches,
+        tone=tone,
+        prospect_model=prospect_model,
+        campaign_model=campaign_model,
+        seller_style=seller_style,
+    )
+    if first_touch_on_channel(prior_touches, channel):
+        body = polish_first_touch(body)
+        if channel == "linkedin":
+            from app.services.linkedin_copy_quality import polish_linkedin_outbound
+
+            body = polish_linkedin_outbound(
+                body,
+                company=prospect.get("company_name") or "",
+                product=(product or {}).get("name") or "",
+            )
+    return subject, body, reasoning
+
+
+def _generate_sdr_playbook_touch_raw(
+    *,
+    channel: Channel,
+    prospect: dict[str, str],
+    campaign: dict[str, str],
+    product: dict[str, str],
+    education: str,
+    step_day: int,
+    step_objective: str,
+    prior_touches: list[dict[str, Any]],
+    tone: str = "",
+    prospect_model: Any | None = None,
+    campaign_model: Any | None = None,
+    seller_style: Any | None = None,
 ) -> tuple[str | None, str, SdrReasoningRead]:
     """
     Cold / follow-up outbound: banco determinístico por canal (B2B/B2C).
-    Sin inventar industria; valor desde ficha de producto.
+    Si el SDR tiene ejemplos del canal, adapta saludo/CTA (y LI completo si aplica).
     """
-    del education, step_objective, tone  # contexto LLM legacy; el banco no lo usa
+    del step_objective, tone  # contexto LLM legacy; el banco no lo usa
     from app.services.cold_message_bank import first_touch_on_channel, render_cold_bank_touch
     from app.services.outbound_text_normalize import normalize_outbound_email_body
+    from app.services.seller_style_compose import (
+        render_style_guided_cold_body,
+        render_style_guided_linkedin,
+        seller_template_for_channel,
+    )
 
     first_on_ch = first_touch_on_channel(prior_touches, channel)
+    seller_template = (
+        seller_template_for_channel(
+            seller_style,
+            channel,
+            seed=f"{prospect.get('id') or ''}|{campaign.get('id') or ''}",
+            first_touch=first_on_ch,
+            step_day=step_day,
+        )
+        if seller_style is not None
+        else None
+    )
+    if seller_template:
+        from app.services.seller_style_templates import is_variant_turn
+
+        rendered = render_cold_bank_touch(
+            channel=channel,
+            prospect=prospect,
+            campaign=campaign,
+            product=product,
+            prior_touches=prior_touches,
+            first_touch=first_on_ch,
+            step_day=step_day,
+            seller_template=seller_template,
+            seller_variant=is_variant_turn(
+                prospect.get("id"),
+                f"{campaign.get('id') or ''}|{channel}|{'cold' if first_on_ch else 'fu'}",
+            ),
+        )
+        if rendered.template_id.startswith("seller-"):
+            body = rendered.body
+            reasoning = rendered.reasoning
+            reasoning.bank_template_id = rendered.template_id
+            return rendered.subject, body, reasoning
+
+    if (
+        channel == "linkedin"
+        and first_on_ch
+        and seller_style is not None
+        and prospect_model is not None
+        and campaign_model is not None
+    ):
+        styled = render_style_guided_linkedin(prospect_model, campaign_model, style=seller_style)
+        if styled:
+            from app.services.message_structure_variants import pick_first_touch_variant
+
+            return None, styled, SdrReasoningRead(
+                why_it_matters="Borrador guiado por ejemplos del SDR (Mi estilo)",
+                response_question="CTA inferido del ejemplo del SDR",
+                bank_template_id="seller_style_linkedin",
+                structure_variant=pick_first_touch_variant(
+                    channel="linkedin",
+                    prospect_id=prospect.get("id"),
+                    campaign_id=campaign.get("id"),
+                ),
+            )
+
     rendered = render_cold_bank_touch(
         channel=channel,
         prospect=prospect,
@@ -2104,6 +2273,55 @@ def generate_sdr_playbook_touch(
     )
     body = rendered.body
     subject = rendered.subject
+    if seller_style is not None:
+        seed = f"{prospect.get('id') or ''}|{campaign.get('id') or ''}|{step_day}"
+        body = render_style_guided_cold_body(
+            channel=channel,
+            body=body,
+            style=seller_style,
+            seed=seed,
+            first_touch=first_on_ch,
+            known_terms=(
+                campaign.get("sender_name") or "",
+                campaign.get("brand_name") or campaign.get("company_name") or "",
+                product.get("name") or "",
+            ),
+        )
     if channel == "email":
         body = normalize_outbound_email_body(body)
-    return subject, body, rendered.reasoning
+    _ = education  # incluye estilo SDR para paths LLM; cold bank usa seller_style directo
+
+    from app.services.message_structure_variants import (
+        pick_first_touch_variant,
+        pick_follow_up_variant,
+    )
+
+    if first_on_ch:
+        structure_variant = pick_first_touch_variant(
+            channel=channel,
+            prospect_id=prospect.get("id"),
+            campaign_id=campaign.get("id"),
+        )
+    else:
+        structure_variant = pick_follow_up_variant(
+            channel=channel,
+            prospect_id=prospect.get("id"),
+            campaign_id=campaign.get("id"),
+        )
+    reasoning = rendered.reasoning
+    reasoning.bank_template_id = rendered.template_id
+    reasoning.structure_variant = structure_variant
+
+    from app.services.outreach_language import (
+        adapt_outbound_text_to_language,
+        language_from_campaign_dict,
+    )
+
+    lang = language_from_campaign_dict(campaign)
+    subject, body = adapt_outbound_text_to_language(
+        body=body,
+        subject=subject,
+        channel=channel,
+        lang=lang,
+    )
+    return subject, body, reasoning

@@ -80,7 +80,7 @@ def test_gmail_usable_when_status_error_but_refresh_exists(_mock_decrypt, _mock_
     assert gmail.status == IntegrationStatus.connected.value
 
 
-@patch("app.services.gmail_drafts._probe_google_token", return_value=False)
+@patch("app.services.gmail_drafts._probe_google_token", side_effect=[False, True])
 @patch("app.services.gmail_drafts._refresh_access_token", return_value="token-refreshed")
 @patch(
     "app.services.gmail_drafts.decrypt_secret",
@@ -101,6 +101,31 @@ def test_gmail_refreshes_instead_of_staying_disconnected(
     access, _row = get_valid_gmail_connection(db, company_id=company.id, user_id=user.id)
     assert access == "token-refreshed"
     _mock_refresh.assert_called_once()
+
+
+@patch("app.services.gmail_drafts._probe_google_token", return_value=False)
+@patch("app.services.gmail_drafts._refresh_access_token", return_value="token-refreshed")
+@patch(
+    "app.services.gmail_drafts.decrypt_secret",
+    side_effect=lambda v: {
+        "enc-access": "stale",
+        "enc-refresh": "refresh-plain",
+    }.get(v, v),
+)
+def test_gmail_403_without_scopes_is_not_a_valid_connection(
+    _mock_decrypt, _mock_refresh, _mock_probe
+):
+    db = _session()
+    company, user = _user_with_google(
+        db,
+        gmail_status=IntegrationStatus.connected.value,
+        cal_status=IntegrationStatus.connected.value,
+    )
+    try:
+        get_valid_gmail_connection(db, company_id=company.id, user_id=user.id)
+        raise AssertionError("expected reconnect error")
+    except RuntimeError as exc:
+        assert "permiso" in str(exc)
 
 
 @patch("app.services.gmail_drafts._probe_google_token", return_value=True)

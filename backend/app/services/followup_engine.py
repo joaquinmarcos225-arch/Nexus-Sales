@@ -19,6 +19,7 @@ from app.models.enums import ProspectStatus
 from app.models.outreach import OutreachMessage
 from app.models.outreach_task import OutreachTask
 from app.models.prospect import Prospect
+from app.schemas.campaign_channels import coerce_allowed_channels
 from app.services.campaign_outreach_context import campaign_dict_for_outreach
 
 FOLLOWUP_DELAY_DAYS = int(os.getenv("NEXUS_FOLLOWUP_DELAY_DAYS", "30"))
@@ -43,6 +44,23 @@ def _effective_followup_days(days: int | None, campaign: Campaign | None) -> int
             except (TypeError, ValueError):
                 pass
     return FOLLOWUP_DELAY_DAYS
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def followup_status_allowed(prospect: Prospect) -> bool:
+    """Contactado, o respondió y lo re-contactamos después (postergado retomado)."""
+    if prospect.status == ProspectStatus.contacted.value:
+        return True
+    if prospect.status != ProspectStatus.replied.value:
+        return False
+    ra = _aware(getattr(prospect, "reactivation_sent_at", None))
+    li = _aware(getattr(prospect, "last_inbound_at", None))
+    return ra is not None and (li is None or ra > li)
 
 
 def effective_max_auto_followups(campaign: Campaign | None) -> int:
@@ -125,7 +143,13 @@ def schedule_followup_task(
         return None
     d = _effective_followup_days(days, campaign)
     cancel_pending_followup_tasks(db, prospect_id)
-    due = _now() + timedelta(days=d)
+    from app.services.prospect_timezone import prospect_timezone
+    from app.services.send_window import snap_to_send_window
+
+    due = snap_to_send_window(
+        _now() + timedelta(days=d),
+        timezone=prospect_timezone(db.get(Prospect, prospect_id), campaign),
+    )
     t = OutreachTask(
         company_id=company_id,
         campaign_id=campaign_id,
@@ -149,18 +173,29 @@ def create_review_inbound_task(
     company_id: int,
     campaign_id: int,
     prospect_id: int,
-) -> None:
-    t = OutreachTask(
+    inbound_at: datetime | None = None,
+) -> OutreachTask | None:
+    from app.services.outreach_task_enqueue import (
+        DEDUP_REVIEW_INBOUND,
+        EnqueueResult,
+        encode_task_notes_meta,
+        enqueue_outreach_task,
+    )
+
+    ref_inbound = _aware(inbound_at)
+    notes = encode_task_notes_meta(inbound_at=ref_inbound) or "Nueva respuesta inbound clasificada."
+    result: EnqueueResult = enqueue_outreach_task(
+        db,
         company_id=company_id,
         campaign_id=campaign_id,
         prospect_id=prospect_id,
         task_kind="review_inbound",
         title="Revisar respuesta del prospecto",
-        notes="Nueva respuesta inbound clasificada.",
+        notes=notes,
         due_at=_now(),
-        status="pending",
+        dedup_key=DEDUP_REVIEW_INBOUND,
     )
-    db.add(t)
+    return result.task
 
 
 def create_awaiting_reply_task(
@@ -189,18 +224,37 @@ def create_hot_lead_task(
     company_id: int,
     campaign_id: int,
     prospect_id: int,
-) -> None:
-    t = OutreachTask(
+    inbound_at: datetime | None = None,
+) -> OutreachTask | None:
+    from app.services.outreach_task_enqueue import (
+        DEDUP_HOT_LEAD,
+        encode_task_notes_meta,
+        enqueue_outreach_task,
+    )
+
+    ref_inbound = _aware(inbound_at)
+    notes = encode_task_notes_meta(inbound_at=ref_inbound) or "Interés alto detectado por IA + reglas."
+    result = enqueue_outreach_task(
+        db,
         company_id=company_id,
         campaign_id=campaign_id,
         prospect_id=prospect_id,
         task_kind="hot_lead",
         title="Prospecto caliente (alto interés)",
-        notes="Interés alto detectado por IA + reglas.",
+        notes=notes,
         due_at=_now(),
-        status="pending",
+        dedup_key=DEDUP_HOT_LEAD,
     )
-    db.add(t)
+    return result.task
+
+
+def should_close_inbound_review_on_outbound(prospect: Prospect) -> bool:
+    """True si hay inbound sin outbound posterior (respuesta humana/IA al prospecto)."""
+    li = _aware(prospect.last_inbound_at)
+    if li is None:
+        return False
+    lo = _aware(prospect.last_outbound_at)
+    return lo is None or li > lo
 
 
 def record_ai_outbound(
@@ -209,7 +263,9 @@ def record_ai_outbound(
     *,
     campaign_calendar_link: str | None,
     outbound_text: str,
+    closes_inbound_review: bool = False,
 ) -> None:
+    inbound_at_for_close = _aware(prospect.last_inbound_at) if closes_inbound_review else None
     prev = int(prospect.outreach_touch_count or 0)
     prospect.outreach_touch_count = prev + 1
     prospect.last_outbound_at = _now()
@@ -218,6 +274,48 @@ def record_ai_outbound(
         prospect.last_followup_at = _now()
     if campaign_calendar_link and campaign_calendar_link.strip() in (outbound_text or ""):
         prospect.meeting_nudge_sent_at = _now()
+    if closes_inbound_review:
+        close_obsolete_inbound_review_tasks(
+            db,
+            prospect.id,
+            inbound_at=inbound_at_for_close,
+        )
+
+
+def close_obsolete_inbound_review_tasks(
+    db: Session,
+    prospect_id: int,
+    *,
+    inbound_at: datetime | None = None,
+) -> int:
+    """Cierra review/hot_lead pendientes solo si el outbound responde ese inbound (no follow-ups)."""
+    if prospect_id is None or int(prospect_id) <= 0:
+        return 0
+    from app.services.outreach_task_kinds import INBOUND_REVIEW_TASK_KINDS
+    from app.services.outreach_task_enqueue import inbound_at_from_notes
+
+    ref_inbound = _aware(inbound_at)
+    ref_iso = ref_inbound.isoformat() if ref_inbound else None
+
+    tasks = list(
+        db.scalars(
+            select(OutreachTask).where(
+                OutreachTask.prospect_id == int(prospect_id),
+                OutreachTask.status == "pending",
+                OutreachTask.task_kind.in_(tuple(sorted(INBOUND_REVIEW_TASK_KINDS))),
+            )
+        ).all()
+    )
+    closed = 0
+    now = _now()
+    for task in tasks:
+        task_inbound = inbound_at_from_notes(task.notes)
+        if ref_iso and task_inbound and task_inbound != ref_iso:
+            continue
+        task.status = "done"
+        task.updated_at = now
+        closed += 1
+    return closed
 
 
 def record_prospect_inbound(db: Session, prospect: Prospect) -> None:
@@ -238,6 +336,12 @@ def apply_inbound_signals(
     if lvl not in ("low", "medium", "high"):
         lvl = "low"
     prospect.interest_level = lvl
+    try:
+        from app.services.conversation_summary import refresh_conversation_summary
+
+        refresh_conversation_summary(db, prospect)
+    except Exception:
+        pass
 
 
 def count_inbound_prospect_messages(db: Session, prospect_id: int) -> int:
@@ -262,10 +366,9 @@ def _messages_desc(db: Session, prospect_id: int) -> list[OutreachMessage]:
 
 
 def _payload(msgs: list[OutreachMessage]) -> list[dict[str, str]]:
-    return [
-        {"sender_type": m.sender_type, "direction": m.direction, "message": m.message}
-        for m in msgs
-    ]
+    from app.services.conversation_history import conversation_payload
+
+    return conversation_payload(msgs)
 
 
 def _campaign_dict(campaign: Campaign) -> dict[str, str]:
@@ -282,13 +385,20 @@ def _product_dict(campaign: Campaign) -> dict[str, str]:
 
 
 def _prospect_dict(prospect: Prospect) -> dict[str, str]:
-    return {
+    data = {
         "name": prospect.name,
         "company_name": prospect.company_name,
         "role": prospect.role or "",
         "industry": prospect.industry or "",
         "country": prospect.country or "",
+        "email": prospect.email or "",
+        "company_website": getattr(prospect, "company_website", None) or "",
+        "source_provider": getattr(prospect, "source_provider", None) or "",
     }
+    summary = (getattr(prospect, "conversation_summary", None) or "").strip()
+    if summary:
+        data["conversation_summary"] = summary
+    return data
 
 
 def run_due_followups_for_campaign_real(
@@ -299,6 +409,8 @@ def run_due_followups_for_campaign_real(
 ) -> dict[str, int]:
     """Follow-ups vencidos en NEXUS_REAL_MODE vía Gmail (borrador o envío)."""
     from app.services import real_followup_gmail as rfg
+    from app.services.prospect_timezone import prospect_timezone
+    from app.services.send_window import is_within_send_window
 
     now = _now()
     camp = db.scalars(
@@ -341,7 +453,7 @@ def run_due_followups_for_campaign_real(
             task.status = "cancelled"
             skipped += 1
             continue
-        if prospect.status != ProspectStatus.contacted.value:
+        if not followup_status_allowed(prospect):
             task.status = "cancelled"
             skipped += 1
             continue
@@ -354,6 +466,9 @@ def run_due_followups_for_campaign_real(
         history = _messages_desc(db, prospect.id)
         if history and history[-1].direction == "inbound" and history[-1].sender_type == "prospect":
             task.status = "cancelled"
+            skipped += 1
+            continue
+        if not is_within_send_window(now, timezone=prospect_timezone(prospect, camp)):
             skipped += 1
             continue
 
@@ -441,7 +556,7 @@ def run_due_followups_for_campaign(
             task.status = "cancelled"
             skipped += 1
             continue
-        if prospect.status != ProspectStatus.contacted.value:
+        if not followup_status_allowed(prospect):
             task.status = "cancelled"
             skipped += 1
             continue

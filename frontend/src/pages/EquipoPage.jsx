@@ -7,6 +7,7 @@ import { PageHeader } from '../layout/PageHeader'
 import {
   createTeam,
   fetchEquipoWorkspace,
+  offboardUser,
   updateTeam,
   updateUser,
 } from '../utils/api.js'
@@ -58,9 +59,10 @@ function MemberActions({
   teamOptions,
   saving,
   onFieldChange,
+  onOffboard,
   showTeamSelect = true,
 }) {
-  if (!(caps.can_assign_team || caps.can_change_role || caps.can_toggle_active)) {
+  if (!(caps.can_assign_team || caps.can_change_role || m.can_offboard)) {
     return null
   }
   return (
@@ -98,23 +100,21 @@ function MemberActions({
           <option value={ROLES.owner}>Owner</option>
         </select>
       ) : null}
-      {caps.can_toggle_active ? (
+      {m.can_offboard ? (
         <button
           type="button"
-          disabled={saving || m.is_self}
-          onClick={() => {
-            void onFieldChange(m, 'is_active', !m.is_active)
-          }}
-          className="rounded border border-nx-border px-2 py-1 text-xs hover:bg-nx-card-muted disabled:opacity-50"
+          disabled={saving}
+          onClick={() => onOffboard(m)}
+          className="rounded border border-red-200 px-2 py-1 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50"
         >
-          {m.is_active ? 'Desactivar' : 'Activar'}
+          Desvincular
         </button>
       ) : null}
     </div>
   )
 }
 
-function MemberCard({ member: m, caps, teamOptions, saving, onFieldChange, showMetrics, showTeamSelect }) {
+function MemberCard({ member: m, caps, teamOptions, saving, onFieldChange, onOffboard, showMetrics, showTeamSelect }) {
   return (
     <li className="rounded-lg border border-nx-border/80 bg-white px-3 py-2.5 shadow-sm">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -146,6 +146,7 @@ function MemberCard({ member: m, caps, teamOptions, saving, onFieldChange, showM
           teamOptions={teamOptions}
           saving={saving}
           onFieldChange={onFieldChange}
+          onOffboard={onOffboard}
           showTeamSelect={showTeamSelect}
         />
       </div>
@@ -166,6 +167,10 @@ export default function EquipoPage() {
   const [teamForm, setTeamForm] = useState(emptyTeamForm())
   const [openTeamIds, setOpenTeamIds] = useState(() => new Set())
   const [unassignedOpen, setUnassignedOpen] = useState(false)
+  const [offboardedOpen, setOffboardedOpen] = useState(false)
+  const [offboarding, setOffboarding] = useState(null)
+  const [offboardReceiverId, setOffboardReceiverId] = useState('')
+  const [notice, setNotice] = useState(null)
 
   const loadWorkspace = useCallback(async () => {
     if (!companyId) {
@@ -198,20 +203,28 @@ export default function EquipoPage() {
     [teams],
   )
 
+  const activeMembers = useMemo(() => members.filter((m) => m.is_active !== false), [members])
+  const offboardedMembers = useMemo(() => members.filter((m) => m.is_active === false), [members])
+
   const membersByTeam = useMemo(() => {
     const map = new Map()
     for (const t of teams) map.set(t.id, [])
-    for (const m of members) {
+    for (const m of activeMembers) {
       if (m.team_id != null && map.has(m.team_id)) {
         map.get(m.team_id).push(m)
       }
     }
     return map
-  }, [teams, members])
+  }, [teams, activeMembers])
 
   const unassignedMembers = useMemo(
-    () => members.filter((m) => m.team_id == null),
-    [members],
+    () => activeMembers.filter((m) => m.team_id == null),
+    [activeMembers],
+  )
+
+  const receiverOptions = useMemo(
+    () => (offboarding ? activeMembers.filter((m) => m.id !== offboarding.id) : []),
+    [activeMembers, offboarding],
   )
 
   const showMetrics = caps.show_metrics
@@ -266,6 +279,36 @@ export default function EquipoPage() {
     }
   }
 
+  function openOffboard(member) {
+    setOffboarding(member)
+    const self = activeMembers.find((m) => m.is_self && m.id !== member.id)
+    setOffboardReceiverId(self ? String(self.id) : '')
+  }
+
+  async function handleOffboardSubmit(ev) {
+    ev.preventDefault()
+    if (!offboarding || !offboardReceiverId) {
+      return
+    }
+    setSaving(true)
+    try {
+      setError(null)
+      const res = await offboardUser(offboarding.id, Number(offboardReceiverId))
+      const receiver = activeMembers.find((m) => m.id === Number(offboardReceiverId))
+      const parts = [`${res.prospects_reassigned} prospectos`, `${res.campaigns_reassigned} campañas`]
+      setNotice(
+        `${offboarding.name} fue desvinculado. ${parts.join(' y ')} pasaron a ${receiver?.name ?? 'la persona elegida'}` +
+          (res.credits_returned ? `; ${res.credits_returned} créditos volvieron a la empresa.` : '.'),
+      )
+      setOffboarding(null)
+      await loadWorkspace()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function handleUserFieldChange(member, field, value) {
     setSaving(true)
     try {
@@ -284,6 +327,14 @@ export default function EquipoPage() {
     <>
       <PageHeader title="Equipo" description={pageDescription(viewerRole)} />
       <AlertBanner message={error} onDismiss={() => setError(null)} />
+      {notice ? (
+        <div className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice(null)} className="text-xs font-medium hover:underline">
+            Cerrar
+          </button>
+        </div>
+      ) : null}
 
       {(ctxLoading || loading) && companyId ? (
         <p className="text-sm text-nx-ink/70">Cargando equipo...</p>
@@ -385,6 +436,7 @@ export default function EquipoPage() {
                             teamOptions={teamOptions}
                             saving={saving}
                             onFieldChange={handleUserFieldChange}
+                            onOffboard={openOffboard}
                             showMetrics={showMetrics}
                             showTeamSelect
                           />
@@ -438,7 +490,7 @@ export default function EquipoPage() {
           {unassignedOpen ? (
             <div className="border-t border-nx-border px-3 py-2.5">
               <p className="mb-2 text-xs text-nx-ink">
-                Personas que todavía no estánán asignadas a ningún equipo.
+                Personas que todavía no están asignadas a ningún equipo.
               </p>
               {unassignedMembers.length === 0 ? (
                 <p className="rounded-md border border-dashed border-nx-border px-2 py-3 text-center text-[11px] text-nx-ink/70">
@@ -454,6 +506,7 @@ export default function EquipoPage() {
                       teamOptions={teamOptions}
                       saving={saving}
                       onFieldChange={handleUserFieldChange}
+                      onOffboard={openOffboard}
                       showMetrics={showMetrics}
                       showTeamSelect
                     />
@@ -463,6 +516,112 @@ export default function EquipoPage() {
             </div>
           ) : null}
         </section>
+      ) : null}
+
+      {companyId && !loading && caps.can_toggle_active && offboardedMembers.length > 0 ? (
+        <section className="mt-2 overflow-hidden rounded-lg border border-nx-border bg-white">
+          <button
+            type="button"
+            aria-expanded={offboardedOpen}
+            onClick={() => setOffboardedOpen((v) => !v)}
+            className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition hover:bg-nx-card-muted/60"
+          >
+            <span
+              className={[
+                'inline-flex shrink-0 text-nx-ink/50 transition-transform',
+                offboardedOpen ? 'rotate-90' : '',
+              ].join(' ')}
+              aria-hidden
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M9 6l6 6-6 6"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </span>
+            <span className="min-w-0 flex-1 text-sm font-semibold text-nx-ink/70">Desvinculados</span>
+            <span className="shrink-0 text-[11px] font-medium tabular-nums text-nx-ink/70">
+              {offboardedMembers.length}
+            </span>
+          </button>
+          {offboardedOpen ? (
+            <ul className="space-y-1.5 border-t border-nx-border px-3 py-2.5">
+              {offboardedMembers.map((m) => (
+                <li
+                  key={m.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-nx-border/80 px-3 py-2"
+                >
+                  <p className="text-sm text-nx-ink/70">
+                    {m.name} · {roleLabel(m.role)}
+                    {m.email ? ` · ${m.email}` : ''}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleUserFieldChange(m, 'is_active', true)}
+                    className="rounded border border-nx-border px-2 py-1 text-xs hover:bg-nx-card-muted disabled:opacity-50"
+                  >
+                    Reactivar
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
+
+      {offboarding ? (
+        <Modal title={`Desvincular a ${offboarding.name}`} onClose={() => setOffboarding(null)}>
+          <form onSubmit={handleOffboardSubmit} className="space-y-4">
+            <p className="text-sm text-nx-ink/80">
+              Va a perder el acceso a Nexus. Sus prospectos, secuencias y campañas pasan a la persona que elijas, y
+              los créditos que no usó vuelven a la empresa.
+            </p>
+            {offboarding.metrics ? (
+              <p className="rounded-lg bg-nx-card-muted px-3 py-2 text-xs tabular-nums text-nx-ink/80">
+                Prospectos {offboarding.metrics.prospects_claimed ?? 0} · Secuencias activas{' '}
+                {offboarding.metrics.active_sequences ?? 0} · Campañas {offboarding.metrics.active_campaigns ?? 0}
+              </p>
+            ) : null}
+            <label className="block text-sm">
+              <span className="mb-1 block font-medium text-nx-ink">¿Quién se queda con su cartera?</span>
+              <select
+                required
+                value={offboardReceiverId}
+                onChange={(ev) => setOffboardReceiverId(ev.target.value)}
+                className="w-full rounded-lg border border-nx-border px-3 py-2 text-sm"
+              >
+                <option value="">Elegí una persona</option>
+                {receiverOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} · {roleLabel(m.role)}
+                    {m.is_self ? ' (vos)' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setOffboarding(null)}
+                className="rounded-lg border border-nx-border px-4 py-2 text-sm"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={saving || !offboardReceiverId}
+                className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {saving ? 'Desvinculando...' : 'Desvincular'}
+              </button>
+            </div>
+          </form>
+        </Modal>
       ) : null}
 
       {teamModalOpen ? (

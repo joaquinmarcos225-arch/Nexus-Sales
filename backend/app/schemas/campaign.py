@@ -65,9 +65,10 @@ class CampaignCreate(BaseModel):
     calendar_link: str = Field(default="", max_length=2048)
     timezone: str = Field(min_length=1, max_length=128)
     available_hours: str = Field(min_length=1)
-    tone: str = Field(min_length=1, max_length=255)
+    # El tono sale de «Mi estilo»; el form ya no lo pide. Default si el cliente no manda nada.
+    tone: str = Field(default="Mi estilo", min_length=1, max_length=255)
 
-    allowed_channels: list[str] = Field(default_factory=lambda: ["linkedin", "email"])
+    allowed_channels: list[str] = Field(default_factory=lambda: ["linkedin", "email", "whatsapp"])
 
     status: CampaignStatus = Field(default=CampaignStatus.draft)
 
@@ -76,12 +77,12 @@ class CampaignCreate(BaseModel):
     ai_context: str | None = Field(default=None, max_length=50_000)
     followup_delay_days: int | None = Field(default=None, ge=1, le=365)
     max_auto_followups: int | None = Field(default=None, ge=1, le=10)
-    post_sequence_followup_enabled: bool = Field(default=True)
+    post_sequence_followup_enabled: bool = Field(default=False)
 
     outreach_email_mode: OutreachEmailMode = Field(default=OutreachEmailMode.auto_send)
     automation_paused: bool = Field(default=False)
     inbound_reply_mode: InboundReplyMode = Field(default=InboundReplyMode.auto_send)
-    inbound_reply_delay_minutes: int = Field(default=2)
+    inbound_reply_delay_minutes: int = Field(default=0)
 
     sequence_plan: dict | None = Field(default=None)
 
@@ -118,7 +119,7 @@ class CampaignCreate(BaseModel):
     @classmethod
     def _validate_inbound_delay(cls, v: int) -> int:
         if v not in INBOUND_REPLY_DELAY_CHOICES:
-            raise ValueError("inbound_reply_delay_minutes debe ser 1, 2 o 5")
+            raise ValueError("inbound_reply_delay_minutes debe ser 0, 1 o 5")
         return v
 
 
@@ -155,7 +156,7 @@ class CampaignUpdate(BaseModel):
     ai_context: str | None = Field(default=None, max_length=50_000)
     followup_delay_days: int | None = Field(default=None, ge=1, le=365)
     max_auto_followups: int | None = Field(default=None, ge=1, le=10)
-    post_sequence_followup_enabled: bool = Field(default=True)
+    post_sequence_followup_enabled: bool = Field(default=False)
 
     outreach_email_mode: OutreachEmailMode | None = None
     automation_paused: bool | None = None
@@ -201,7 +202,7 @@ class CampaignUpdate(BaseModel):
         if v is None:
             return None
         if v not in INBOUND_REPLY_DELAY_CHOICES:
-            raise ValueError("inbound_reply_delay_minutes debe ser 1, 2 o 5")
+            raise ValueError("inbound_reply_delay_minutes debe ser 0, 1 o 5")
         return v
 
 class CampaignRead(BaseModel):
@@ -216,6 +217,7 @@ class CampaignRead(BaseModel):
     seller_name: str
 
     name: str
+    kind: str | None = None
     status: CampaignStatus
     autopilot_status: AutopilotStatus = Field(default=AutopilotStatus.off)
     autopilot_last_cycle_at: datetime | None = None
@@ -233,6 +235,7 @@ class CampaignRead(BaseModel):
     target_interests: str | None = None
 
     prospect_count: int
+    prospects_found_total: int = 0
 
     calendar_link: str
     timezone: str
@@ -254,12 +257,12 @@ class CampaignRead(BaseModel):
     ai_context: str | None = None
     followup_delay_days: int | None = None
     max_auto_followups: int | None = None
-    post_sequence_followup_enabled: bool = True
+    post_sequence_followup_enabled: bool = False
 
     outreach_email_mode: OutreachEmailMode = Field(default=OutreachEmailMode.auto_send)
     automation_paused: bool = False
     inbound_reply_mode: InboundReplyMode = Field(default=InboundReplyMode.auto_send)
-    inbound_reply_delay_minutes: int = Field(default=2)
+    inbound_reply_delay_minutes: int = Field(default=0)
 
     icp_ai_last_analysis: dict | None = None
     outreach_activity_log: list[dict[str, Any]] | None = None

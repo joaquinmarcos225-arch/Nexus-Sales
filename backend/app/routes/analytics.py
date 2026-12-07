@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select
@@ -26,13 +27,22 @@ from app.schemas.analytics import (
     AnalyticsDashboardRead,
     AnalyticsTotals,
     CampaignAnalyticsRow,
+    ChannelFunnelRow,
     CommercialSnapshot,
     CompanyAnalyticsRead,
     IntelligenceSnapshot,
     RecommendedActionItem,
     ResponsesByCampaignPoint,
     SellerAnalyticsRow,
+    SequenceStepFunnelRow,
+    VariantFunnelRow,
     WeeklyMeetingsPoint,
+)
+from app.services.analytics_csv_export import build_analytics_funnels_csv
+from app.services.analytics_funnels import (
+    build_channel_funnel,
+    build_sequence_step_funnel,
+    build_variant_funnel,
 )
 from app.services.followup_engine import count_inbound_prospect_messages
 from app.services import outreach_metrics as om
@@ -465,15 +475,9 @@ def build_company_analytics_read(
         )
         or 0
     )
-    pending_tasks_total = int(
-        db.scalar(
-            select(func.count(OutreachTask.id)).where(
-                OutreachTask.company_id == company_id,
-                OutreachTask.status == "pending",
-            )
-        )
-        or 0
-    )
+    from app.services.outreach_task_kinds import count_pending_operational_tasks
+
+    pending_tasks_total = count_pending_operational_tasks(db, company_id=company_id)
     ia_meeting_nudges = int(
         db.scalar(
             select(func.count(Prospect.id)).where(
@@ -616,7 +620,10 @@ def company_analytics(
     _company=Depends(get_company),
     user: User = Depends(get_current_user),
 ) -> CompanyAnalyticsRead:
-    return build_company_analytics_read(db, company_id, viewer=user)
+    from app.services.creator_dashboard_display import apply_creator_personal_display
+
+    out = build_company_analytics_read(db, company_id, viewer=user)
+    return apply_creator_personal_display(out, user, db=db)
 
 
 def _recommended_action_item_from_curated(
@@ -678,6 +685,21 @@ def build_analytics_dashboard_read(
     outreach_messages_by_channel = [
         {"channel": str(r[0]), "count": int(r[1])} for r in sorted(ch_rows, key=lambda x: -int(x[1]))
     ]
+    channel_funnel = [ChannelFunnelRow.model_validate(row) for row in build_channel_funnel(db, company_id)]
+    sequence_step_funnel = [
+        SequenceStepFunnelRow.model_validate(row) for row in build_sequence_step_funnel(db, company_id)
+    ]
+    from app.services.message_learning import learning_summary
+
+    variant_rows = build_variant_funnel(db, company_id)
+    variant_funnel = [VariantFunnelRow.model_validate(row) for row in variant_rows]
+    message_learning = learning_summary(variant_rows)
+    try:
+        from app.services.inbound_reply_learning import summary as inbound_reply_summary
+
+        inbound_reply_learning = inbound_reply_summary(db, company_id)
+    except Exception:
+        inbound_reply_learning = []
 
     # Sin respuesta = contactados (con outbound) que aún no respondieron.
     # Comparable con "Contactados" / "Respondieron", no con "Mensajes enviados".
@@ -854,7 +876,7 @@ def build_analytics_dashboard_read(
                 continue
     avg_reply_hours = round(sum(reply_deltas) / len(reply_deltas), 2) if reply_deltas else None
 
-    return AnalyticsDashboardRead(
+    out = AnalyticsDashboardRead(
         totals=base.totals,
         prospect_status_breakdown=base.prospect_status_breakdown,
         intelligence=base.intelligence,
@@ -880,6 +902,11 @@ def build_analytics_dashboard_read(
         funnel=dict(base.prospect_status_breakdown),
         recommended_actions=recommended,
         outreach_messages_by_channel=outreach_messages_by_channel,
+        channel_funnel=channel_funnel,
+        sequence_step_funnel=sequence_step_funnel,
+        variant_funnel=variant_funnel,
+        message_learning=message_learning,
+        inbound_reply_learning=inbound_reply_learning,
         prospects_no_reply=prospects_no_reply,
         followups_sent_total=int(followups_sent_total),
         responses_positive=responses_positive,
@@ -893,6 +920,9 @@ def build_analytics_dashboard_read(
         interest_histogram=interest_histogram,
         avg_reply_hours=avg_reply_hours,
     )
+    from app.services.creator_dashboard_display import apply_creator_personal_display
+
+    return apply_creator_personal_display(out, viewer, db=db)
 
 
 analytics_dashboard_router = APIRouter(tags=["analytics"])
@@ -913,7 +943,7 @@ def analytics_dashboard(
     t0 = time.perf_counter()
     log.info("[analytics] dashboard company_id=%s start", company_id)
     if int(user.company_id) != int(company_id):
-        raise HTTPException(status_code=403, detail="No tenés acceso a esta empresa")
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
     if db.get(Company, company_id) is None:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
     try:
@@ -942,3 +972,26 @@ def analytics_dashboard(
         len(result.campaigns),
     )
     return result
+
+
+@analytics_dashboard_router.get("/analytics/export.csv")
+def analytics_export_csv(
+    company_id: int = Query(..., ge=1, description="ID de empresa (multi-tenant)"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> Response:
+    if int(user.company_id) != int(company_id):
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
+    if db.get(Company, company_id) is None:
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
+    csv_text = build_analytics_funnels_csv(
+        channel_funnel=build_channel_funnel(db, company_id),
+        sequence_step_funnel=build_sequence_step_funnel(db, company_id),
+        variant_funnel=build_variant_funnel(db, company_id),
+    )
+    filename = f"nexus-analytics-company-{company_id}.csv"
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

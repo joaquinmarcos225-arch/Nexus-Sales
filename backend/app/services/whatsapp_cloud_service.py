@@ -325,8 +325,8 @@ def verify_whatsapp_api(*, deep: bool = False) -> dict[str, Any]:
             "phone_number_id": None,
             "display_phone_number": None,
             "verification_summary": (
-                "WhatsApp Web asistido (extensión Nexus). Los toques salen por la cola manual, "
-                "igual que LinkedIn — no usa Meta Cloud API."
+                "WhatsApp nativo (QR / whatsmeow). Vinculá el número en Integraciones; "
+                "no usa Meta Cloud API ni extensión de Chrome."
             ),
         }
     if cfg["dry_run"]:

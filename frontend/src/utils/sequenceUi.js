@@ -6,7 +6,7 @@
 import { CHANNEL_LABELS, CHANNEL_ORDER, orderChannels } from './campaignChannels.js'
 
 export const PLAYBOOK_NAME = 'SDR Nexus 7 toques'
-export const PLAYBOOK_VERSION = '1.0'
+export const PLAYBOOK_VERSION = '1.1'
 
 export const SEQUENCE_TOUCH_DAYS = [1, 4, 7, 10, 13, 16, 19]
 export const REACTIVATION_DAY = 42
@@ -19,15 +19,15 @@ export const SEQUENCE_MILESTONES = [...SEQUENCE_TOUCH_DAYS, REACTIVATION_DAY]
 /** Esquema antiguo multicanal 21d → playbook actual. */
 export const LEGACY_MILESTONE_DAY_MAP = { 14: 13, 18: 16, 21: 19 }
 
-/** Canal primario por día del playbook default (Nexus 7). */
+/** Canal primario por día del playbook default (Nexus 7) — WA desde día 10 (COGS B). */
 export const PLAYBOOK_CHANNEL_BY_DAY = {
   1: 'email',
   4: 'linkedin',
-  7: 'whatsapp',
-  10: 'email',
+  7: 'email',
+  10: 'whatsapp',
   13: 'linkedin',
-  16: 'whatsapp',
-  19: 'email',
+  16: 'email',
+  19: 'whatsapp',
 }
 
 export function normalizeMilestoneDay(day) {
@@ -67,11 +67,62 @@ export function planChannelByDay(campaign) {
       .trim()
       .toLowerCase()
     if (!Number.isFinite(day) || day < 1) continue
-    if (channel === 'email' || channel === 'linkedin' || channel === 'whatsapp') {
+    if (channel === 'email' || channel === 'linkedin' || channel === 'whatsapp' || channel === 'call') {
       out[day] = channel
     }
   }
   return Object.keys(out).length ? out : null
+}
+
+const SEQUENCE_CHANNEL_IDS = ['email', 'linkedin', 'whatsapp', 'call']
+
+function normalizeSequenceChannel(raw) {
+  const ch = String(raw || '')
+    .trim()
+    .toLowerCase()
+  if (ch === 'wa' || ch === 'phone') return 'whatsapp'
+  return SEQUENCE_CHANNEL_IDS.includes(ch) ? ch : null
+}
+
+/**
+ * Canales que la campaña usa en su secuencia (pasos + follow-up explícito).
+ * No incluye canales solo listados en allowed_channels si no hay toque planificado.
+ */
+export function campaignSequenceChannels(campaign) {
+  /** @type {Set<string>} */
+  const channels = new Set()
+  const plan = campaign?.sequence_plan
+  const mode = String(plan?.mode || 'fixed').toLowerCase()
+
+  if (!plan || typeof plan !== 'object' || mode === 'ia') {
+    for (const ch of Object.values(PLAYBOOK_CHANNEL_BY_DAY)) {
+      channels.add(ch)
+    }
+  } else {
+    const steps = Array.isArray(plan.steps) ? plan.steps : []
+    for (const step of steps) {
+      const ch = normalizeSequenceChannel(step?.channel)
+      if (ch) channels.add(ch)
+    }
+    if (channels.size === 0) {
+      for (const ch of Object.values(PLAYBOOK_CHANNEL_BY_DAY)) {
+        channels.add(ch)
+      }
+    }
+  }
+
+  if (campaignFollowUpEnabled(campaign)) {
+    const fuCh = normalizeSequenceChannel(plan?.follow_up?.channel)
+    if (fuCh) channels.add(fuCh)
+  }
+
+  return orderChannels([...channels])
+}
+
+export function campaignUsesSequenceChannel(campaign, channel) {
+  const ch = normalizeSequenceChannel(channel)
+  if (!ch) return false
+  return campaignSequenceChannels(campaign).includes(ch)
 }
 
 /**
@@ -167,8 +218,19 @@ function channelWaOrMail(prospect, allowed) {
   return allowed[0] || 'email'
 }
 
+function hasCallablePhone(prospect) {
+  const landline = (prospect.landline_phone || '').trim()
+  const phone = (prospect.phone || prospect.whatsapp || prospect.whatsapp_number || '').trim()
+  const raw = landline || phone
+  const digits = raw.replace(/\D/g, '')
+  return digits.length >= 10
+}
+
 function channelAvailable(prospect, channel, allowed) {
   const ch = String(channel || '').toLowerCase()
+  if (ch === 'call') {
+    return hasCallablePhone(prospect)
+  }
   if (!allowed.includes(ch)) {
     return false
   }
@@ -205,7 +267,7 @@ export function milestoneChannel(m, prospect, campaign) {
   if (day === REACTIVATION_DAY) {
     const fu = campaign?.sequence_plan?.follow_up
     const fuCh = String(fu?.channel || 'auto').toLowerCase()
-    if (fuCh === 'email' || fuCh === 'linkedin' || fuCh === 'whatsapp') {
+    if (fuCh === 'email' || fuCh === 'linkedin' || fuCh === 'whatsapp' || fuCh === 'call') {
       if (channelAvailable(prospect, fuCh, allowed)) return fuCh
       return fallbackChannel(fuCh, prospect, allowed)
     }
@@ -214,6 +276,9 @@ export function milestoneChannel(m, prospect, campaign) {
 
   const planMap = planChannelByDay(campaign)
   const primary = (planMap && planMap[day]) || PLAYBOOK_CHANNEL_BY_DAY[day]
+  if (primary === 'call') {
+    return hasCallablePhone(prospect) ? 'call' : fallbackChannel('email', prospect, allowed)
+  }
   if (!primary) {
     return channelDay1(allowed)
   }
@@ -356,6 +421,46 @@ export function prospectNextMilestoneSummary(prospect, campaign) {
   }
 }
 
+/**
+ * Canal operativo actual de la campaña (un solo panel de mensajes a la vez).
+ * @returns {'email' | 'linkedin' | 'whatsapp' | null}
+ */
+export function resolveCampaignFocusChannel({
+  sequenceBlock,
+  liPending = 0,
+  waPending = 0,
+  callPending = 0,
+  mailPending = 0,
+  activeProspects = [],
+  campaign = null,
+}) {
+  const blocked = String(sequenceBlock?.channel || '')
+    .trim()
+    .toLowerCase()
+  if (blocked === 'linkedin' || blocked === 'whatsapp' || blocked === 'email' || blocked === 'call') {
+    return blocked
+  }
+  if (liPending > 0) return 'linkedin'
+  if (waPending > 0) return 'whatsapp'
+  if (callPending > 0) return 'call'
+  if (mailPending > 0) return 'email'
+
+  const tally = { email: 0, linkedin: 0, whatsapp: 0, call: 0 }
+  for (const p of activeProspects) {
+    const g = String(p?.sequence_group || '').toLowerCase()
+    if (g === 'encajonado' || g === 'postergado' || g === 'reuniones') continue
+    if (p?.sequence_paused || !p?.sequence_started_at) continue
+    const summary = prospectNextMilestoneSummary(p, campaign)
+    const ch = String(summary.channel || '').toLowerCase()
+    if (ch in tally) tally[ch] += 1
+  }
+  const ranked = Object.entries(tally).sort((a, b) => b[1] - a[1])
+  if (ranked[0]?.[1] > 0) {
+    return /** @type {'email' | 'linkedin' | 'whatsapp' | 'call'} */ (ranked[0][0])
+  }
+  return null
+}
+
 export function milestoneCompletionCounts(prospects, campaign = null) {
   const milestones = campaignMilestones(campaign)
   const counts = Object.fromEntries(milestones.map((d) => [d, 0]))
@@ -394,7 +499,7 @@ export function milestoneChannelKey(day, campaign = null) {
   const d = normalizeMilestoneDay(day)
   if (d === REACTIVATION_DAY) {
     const fuCh = String(campaign?.sequence_plan?.follow_up?.channel || 'auto').toLowerCase()
-    if (fuCh === 'email' || fuCh === 'linkedin' || fuCh === 'whatsapp') return fuCh
+    if (fuCh === 'email' || fuCh === 'linkedin' || fuCh === 'whatsapp' || fuCh === 'call') return fuCh
     return 'followup'
   }
   const planMap = planChannelByDay(campaign)
@@ -422,6 +527,11 @@ export function milestoneChannelChipClass(day, campaign = null, { completed = fa
     return completed
       ? `${base} border-orange-300 bg-orange-50 text-orange-950 shadow-sm shadow-orange-900/5`
       : `${base} border-orange-200/90 bg-orange-50/70 text-orange-900`
+  }
+  if (ch === 'call') {
+    return completed
+      ? `${base} border-violet-300 bg-violet-50 text-violet-950 shadow-sm shadow-violet-900/5`
+      : `${base} border-violet-200/90 bg-violet-50/70 text-violet-900`
   }
   // follow-up / desconocido
   return completed

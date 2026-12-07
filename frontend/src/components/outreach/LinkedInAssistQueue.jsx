@@ -70,7 +70,6 @@ export function LinkedInAssistQueue({
   busyProspectId = null,
   onContactar,
   onEnviarMensaje,
-  onOpenLinkedIn,
   onMarkSent,
   invitesRemaining = null,
   invitesLimit = null,
@@ -78,6 +77,7 @@ export function LinkedInAssistQueue({
   dmsLimit = null,
   hiddenByCap = 0,
   contactarTick = 0,
+  showDailyCaps = false,
 }) {
   const [expandedId, setExpandedId] = useState(null)
   const [query, setQuery] = useState('')
@@ -104,6 +104,11 @@ export function LinkedInAssistQueue({
     [dayBuckets],
   )
 
+  const replyTasksAll = useMemo(
+    () => allTasks.filter((t) => Boolean(t.is_reply) || t.action === 'reply'),
+    [allTasks],
+  )
+
   useEffect(() => {
     if (expandedId == null) return
     const stillThere = allTasks.some((t) => taskKey(t) === Number(expandedId))
@@ -116,45 +121,38 @@ export function LinkedInAssistQueue({
     return null
   }
 
-  const showCaps = invitesLimit != null && dmsLimit != null
+  const showCaps = showDailyCaps && invitesLimit != null && dmsLimit != null
 
   function openOnly(prospectId) {
     const id = Number(prospectId)
     setExpandedId((cur) => (Number(cur) === id ? null : id))
   }
 
-  function TaskCard({ task, mode, readOnly = false }) {
+  function isReplyTask(task) {
+    return Boolean(task?.is_reply) || task?.action === 'reply'
+  }
+
+  function TaskCard({ task, readOnly = false }) {
     const id = taskKey(task)
     const status = task.assist_status || 'suggested'
-    const isReply = mode === 'reply'
     const busy = Number(busyProspectId) === id
     const expanded = Number(expandedId) === id
     void contactarTick
     const contactarDone = wasLiContactarDone(id)
     const hasMessage = Boolean((task.message || '').trim())
     const locked = readOnly || freeze
+    const reply = isReplyTask(task)
 
     return (
       <article
         className={[
-          'flex flex-col rounded-lg border p-2 shadow-sm transition-shadow',
-          isReply
-            ? 'border-red-400/60 bg-red-50/50 ring-1 ring-red-300/40'
-            : 'border-[#0A66C2]/30 bg-white ring-1 ring-[#0A66C2]/10',
+          'flex flex-col rounded-lg border border-[#0A66C2]/30 bg-white p-2 shadow-sm ring-1 ring-[#0A66C2]/10 transition-shadow',
           expanded ? 'shadow-md ring-2 ring-[#0A66C2]/35' : 'hover:shadow-md',
-          isReply && expanded ? 'ring-red-400/60' : '',
           readOnly ? 'opacity-75' : '',
         ].join(' ')}
       >
         {readOnly ? (
           <p className="mb-1 text-[10px] font-medium text-zinc-500">Programado · aún no disponible hoy</p>
-        ) : null}
-        {isReply ? (
-          <div className="mb-1">
-            <span className="rounded-md bg-white/90 px-1.5 py-0.5 text-[10px] font-semibold text-red-800 ring-1 ring-red-200">
-              Responder
-            </span>
-          </div>
         ) : null}
 
         <button
@@ -175,7 +173,7 @@ export function LinkedInAssistQueue({
                 linkedInAssistStatusClass(status),
               ].join(' ')}
             >
-              {linkedInAssistStatusLabel(status)}
+              {reply ? 'Responder' : linkedInAssistStatusLabel(status)}
             </span>
           </div>
           {task.linkedin_url ? (
@@ -190,13 +188,19 @@ export function LinkedInAssistQueue({
             >
               {task.message}
             </p>
+          ) : task.action === 'connect' ? (
+            <p className="mt-0.5 text-[11px] text-nx-muted">
+              Primero enviá la solicitud de conexión con Contactar.
+            </p>
           ) : (
-            <p className="mt-0.5 text-[11px] text-nx-muted">Preparando mensaje…</p>
+            <p className="mt-0.5 text-[11px] text-nx-muted">
+              {reply ? 'Generando respuesta…' : 'Generando mensaje…'}
+            </p>
           )}
         </button>
 
         <div className="mt-auto flex flex-col gap-1.5 pt-1.5">
-          {!isReply ? (
+          {!reply ? (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -221,32 +225,23 @@ export function LinkedInAssistQueue({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={locked || busy || (!hasMessage && !isReply)}
+              disabled={locked || busy || !hasMessage}
               className="min-h-8 flex-1 rounded-lg border border-[#0A66C2]/35 bg-[#0A66C2] px-2.5 text-left text-[11px] font-semibold text-white hover:bg-[#004182] disabled:opacity-50"
-              onClick={() => {
-                if (onEnviarMensaje) onEnviarMensaje(task)
-                else if (isReply && onOpenLinkedIn) onOpenLinkedIn(task)
-              }}
+              onClick={() => onEnviarMensaje?.(task)}
             >
-              {busy ? '…' : isReply ? 'Responder' : 'Enviar mensaje'}
+              {busy ? '…' : reply ? 'Responder' : 'Enviar mensaje'}
             </button>
-            {!isReply ? (
-              <StepCheck
-                done={false}
-                clickable
-                disabled={locked || busy || !hasMessage}
-                title="Marcar como enviado (sale de la cola)"
-                onClick={() => onMarkSent?.(task)}
-              />
-            ) : (
-              <StepCheck
-                done={false}
-                clickable
-                disabled={locked || busy || !hasMessage}
-                title="Marcar respuesta enviada"
-                onClick={() => onMarkSent?.(task)}
-              />
-            )}
+            <StepCheck
+              done={false}
+              clickable
+              disabled={locked || busy || !hasMessage}
+              title={
+                reply
+                  ? 'Marcar respuesta enviada (vuelve a Respondieron si contestan de nuevo)'
+                  : 'Marcar como enviado (sale de la cola)'
+              }
+              onClick={() => onMarkSent?.(task)}
+            />
           </div>
         </div>
 
@@ -257,26 +252,15 @@ export function LinkedInAssistQueue({
     )
   }
 
-  function SectionDivider({ title, count, subtitle, urgent = false }) {
+  function SectionDivider({ title, count, subtitle }) {
     return (
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
-          <h3
-            className={[
-              'text-sm font-semibold',
-              urgent ? 'text-red-800' : 'text-nx-ink',
-            ].join(' ')}
-          >
+          <h3 className="text-sm font-semibold text-nx-ink">
             {title}{' '}
-            <span className={['tabular-nums', urgent ? 'text-red-600' : 'text-nx-muted'].join(' ')}>
-              ({count})
-            </span>
+            <span className="tabular-nums text-nx-muted">({count})</span>
           </h3>
-          {subtitle ? (
-            <p className={['text-[11px]', urgent ? 'font-medium text-red-700/90' : 'text-nx-muted'].join(' ')}>
-              {subtitle}
-            </p>
-          ) : null}
+          {subtitle ? <p className="text-[11px] text-nx-muted">{subtitle}</p> : null}
         </div>
       </div>
     )
@@ -300,16 +284,15 @@ export function LinkedInAssistQueue({
           </span>
           {hiddenByCap > 0 ? (
             <span className="rounded-full bg-zinc-50 px-2.5 py-1 font-semibold text-zinc-900 ring-1 ring-zinc-200">
-              {hiddenByCap} programado{hiddenByCap === 1 ? '' : 's'} en días siguientes · límite diario
-              para cuidar tu cuenta
+              {hiddenByCap} prospecto{hiddenByCap === 1 ? '' : 's'} para días siguientes
             </span>
           ) : null}
         </div>
       ) : null}
 
       <p className="text-[11px] text-nx-muted">
-        Contactar abre el perfil. Enviar mensaje copia y abre LinkedIn; la tilde gris confirma el envío.
-        Si te responden, usá Respondieron y pegá su mensaje: Nexus arma el borrador y pausa la secuencia.
+        Contactar abre el perfil. Enviar / Responder copia y abre LinkedIn; la tilde gris confirma el
+        envío. Si te contestan, pegá el mensaje en Respondieron (no es Handoff).
       </p>
 
       {totalRaw > 0 || q ? (
@@ -323,77 +306,64 @@ export function LinkedInAssistQueue({
         />
       ) : null}
 
+      {(() => {
+        const replyFiltered = replyTasksAll.filter((t) => taskMatchesQuery(t, q))
+        if (!replyFiltered.length) return null
+        return (
+          <section className="space-y-2">
+            <SectionDivider
+              title="Responder"
+              count={replyFiltered.length}
+              subtitle="Contestaron · copiá la respuesta y confirmá con la tilde"
+            />
+            <div className="max-h-[min(28rem,50vh)] overflow-y-auto overscroll-contain pr-0.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                {replyFiltered.map((task) => (
+                  <TaskCard key={`r-${taskKey(task)}`} task={task} readOnly={false} />
+                ))}
+              </div>
+            </div>
+          </section>
+        )
+      })()}
+
       {dayBuckets.map((day) => {
         const dayTasks = (day.tasks || []).filter((t) => taskMatchesQuery(t, q))
-        const replyTasks = dayTasks.filter((t) => Boolean(t.is_reply) || t.action === 'reply')
         const messageTasks = dayTasks.filter(
           (t) =>
-            !Boolean(t.is_reply) &&
-            t.action !== 'reply' &&
+            !isReplyTask(t) &&
             (t.action === 'message' || t.action === 'connect' || t.action === 'verify_connect'),
         )
-        if (!replyTasks.length && !messageTasks.length) return null
+        if (!messageTasks.length) return null
         const readOnly = day.actionable === false || Number(day.day_offset) > 0
-        const inviteDetail =
-          day.invites_limit > 0
-            ? `Conexiones: ${day.invites_scheduled}/${day.invites_limit} · Mensajes: ${day.dms_scheduled}/${day.dms_limit}`
-            : null
         return (
           <div key={`li-day-${day.day_offset}`} className="space-y-3">
             <QueueDayHeader
               label={day.label || (day.day_offset === 0 ? 'Hoy' : `Día +${day.day_offset}`)}
-              scheduled={(day.invites_scheduled || 0) + (day.dms_scheduled || 0)}
-              limit={(day.invites_limit || 0) + (day.dms_limit || 0) || null}
               actionable={!readOnly}
-              detail={inviteDetail}
             />
-            {replyTasks.length ? (
-              <section>
-                <SectionDivider
-                  title="Responder"
-                  count={replyTasks.length}
-                  subtitle="Respondieron — actuar pronto"
-                  urgent
-                />
-                <div className="mt-2 max-h-[min(22rem,45vh)] overflow-y-auto overscroll-contain pr-0.5">
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                    {replyTasks.map((task) => (
-                      <TaskCard
-                        key={`r-${day.day_offset}-${taskKey(task)}`}
-                        task={task}
-                        mode="reply"
-                        readOnly={readOnly}
-                      />
-                    ))}
-                  </div>
+            <section>
+              <SectionDivider
+                title="LinkedIn"
+                count={messageTasks.length}
+                subtitle={
+                  readOnly
+                    ? 'Visible para planificar · acciones habilitadas ese día'
+                    : 'Contactar · Enviar · confirmar con la tilde'
+                }
+              />
+              <div className="mt-2 max-h-[min(28rem,50vh)] overflow-y-auto overscroll-contain pr-0.5">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                  {messageTasks.map((task) => (
+                    <TaskCard
+                      key={`m-${day.day_offset}-${taskKey(task)}`}
+                      task={task}
+                      readOnly={readOnly}
+                    />
+                  ))}
                 </div>
-              </section>
-            ) : null}
-            {messageTasks.length ? (
-              <section>
-                <SectionDivider
-                  title="LinkedIn"
-                  count={messageTasks.length}
-                  subtitle={
-                    readOnly
-                      ? 'Visible para planificar · acciones habilitadas ese día'
-                      : 'Contactar · Enviar · confirmar con la tilde'
-                  }
-                />
-                <div className="mt-2 max-h-[min(28rem,50vh)] overflow-y-auto overscroll-contain pr-0.5">
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                    {messageTasks.map((task) => (
-                      <TaskCard
-                        key={`m-${day.day_offset}-${taskKey(task)}`}
-                        task={task}
-                        mode="message"
-                        readOnly={readOnly}
-                      />
-                    ))}
-                  </div>
-                </div>
-              </section>
-            ) : null}
+              </div>
+            </section>
           </div>
         )
       })}

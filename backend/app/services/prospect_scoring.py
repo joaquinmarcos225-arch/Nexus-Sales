@@ -8,7 +8,29 @@ from app.services.lead_sourcing.icp_import_gate import (
     MIN_ROLE_MATCH_FOR_IMPORT,
     is_noisy_prospect,
 )
+from app.services.lead_sourcing.fit_refinement import refine_fit_score
 from app.services.lead_sourcing.role_alignment import best_icp_role_match
+
+
+def _industry_rank_pts(
+    prospect_industry: str | None,
+    campaign_industry: str | None,
+    *,
+    origin: str | None = None,
+    scale: int = 35,
+) -> int:
+    from app.services.lead_sourcing.firmographics import assess_company_firmographics
+    from app.services.lead_sourcing.icp_import_gate import _FIRMO_STATUS_SCORE
+
+    firm = assess_company_firmographics(
+        campaign_industry=campaign_industry,
+        industry=prospect_industry,
+        industry_origin=origin,
+    )
+    st = firm.industry.status
+    if st is None:
+        return 0
+    return int(round(scale * int(_FIRMO_STATUS_SCORE.get(st, 0)) / 100))
 
 
 def _norm(value: str | None) -> str:
@@ -28,48 +50,23 @@ def score_prospect_against_campaign(
     campaign_country: str | None,
     campaign_industry: str | None,
     campaign_role: str | None,
+    campaign_company_size: str | None = None,
+    company_icp_relevance_score: int | None = None,
 ) -> tuple[int, int, ProspectStatus]:
     """
     Devuelve (compatibility_score 0–100, interest_probability 0–100, estado inicial clase).
-
-    Si hay target_role y el rol no alinea, el score queda capado bajo 70 (no_compatible).
+    Score alineado con compute_icp_score_breakdown (import gate / auditoría).
     """
-    pts = 0
-    max_pts = 0
-    role_score = 0
+    from app.services.prospect_icp_admission import compute_admission_breakdown
 
-    p_industry = _norm(prospect_fields.get("industry"))
-
-    if _icp_usable_campaign_field(campaign_country):
-        p_country = (prospect_fields.get("country") or "").strip()
-        # País desconocido ≠ fuera de región: no penalizar en el denominador.
-        if p_country:
-            max_pts += 35
-            from app.services.lead_sourcing.icp_region import score_region_alignment
-
-            region_pts, _ = score_region_alignment(campaign_country, p_country)
-            pts += int(round(35 * max(0, min(100, region_pts)) / 100))
-
-    if _icp_usable_campaign_field(campaign_industry):
-        max_pts += 35
-        ci = _norm(campaign_industry)
-        if p_industry and ci:
-            if p_industry == ci:
-                pts += 35
-            elif ci in p_industry or p_industry in ci:
-                pts += 24
-
-    if _icp_usable_campaign_field(campaign_role):
-        max_pts += 30
-        role_score, _ = best_icp_role_match(campaign_role, prospect_fields.get("role"))
-        pts += int(round(30 * role_score / 100))
-
-    if max_pts == 0:
-        compatibility = 55
-    else:
-        compatibility = int(round(100 * pts / max_pts))
-
-    compatibility = max(0, min(100, compatibility))
+    breakdown, tier, compatibility = compute_admission_breakdown(
+        prospect_fields,
+        campaign_country=campaign_country,
+        campaign_industry=campaign_industry,
+        campaign_role=campaign_role,
+        campaign_company_size=campaign_company_size,
+    )
+    role_score = int(breakdown.role_score)
 
     noisy = is_noisy_prospect(
         role=prospect_fields.get("role"),
@@ -104,41 +101,32 @@ def explain_compatibility(
     campaign_country: str | None,
     campaign_industry: str | None,
     campaign_role: str | None,
+    campaign_company_size: str | None = None,
     product_name: str | None = None,
 ) -> tuple[int, str]:
-    parts: list[str] = []
+    from app.services.prospect_icp_score import (
+        breakdown_score_reason,
+        compute_campaign_compatibility_breakdown,
+    )
+
+    breakdown = compute_campaign_compatibility_breakdown(
+        prospect_fields,
+        campaign_country=campaign_country,
+        campaign_industry=campaign_industry,
+        campaign_role=campaign_role,
+        campaign_company_size=campaign_company_size,
+    )
     compat, _, _ = score_prospect_against_campaign(
         prospect_fields,
         campaign_country=campaign_country,
         campaign_industry=campaign_industry,
         campaign_role=campaign_role,
+        campaign_company_size=campaign_company_size,
     )
-    p_industry = _norm(prospect_fields.get("industry"))
-    if _icp_usable_campaign_field(campaign_country):
-        from app.services.lead_sourcing.icp_region import score_region_alignment
-
-        region_pts, _ = score_region_alignment(campaign_country, prospect_fields.get("country"))
-        parts.append("pais alineado" if region_pts >= 50 else "pais fuera ICP")
-    if _icp_usable_campaign_field(campaign_industry):
-        ci = _norm(campaign_industry)
-        ok = p_industry and ci and (p_industry == ci or ci in p_industry or p_industry in ci)
-        parts.append("industria alineada" if ok else "industria parcial/no alineada")
-    if _icp_usable_campaign_field(campaign_role):
-        role_score, _ = best_icp_role_match(campaign_role, prospect_fields.get("role"))
-        parts.append(
-            "rol alineado" if role_score >= MIN_ROLE_MATCH_FOR_IMPORT else "rol no alineado"
-        )
-    if is_noisy_prospect(
-        role=prospect_fields.get("role"),
-        company_name=prospect_fields.get("company_name"),
-        linkedin_url=prospect_fields.get("linkedin_url"),
-    ):
-        parts.append("fuente/rol ruidoso")
+    reason = breakdown_score_reason(breakdown)
     if product_name:
-        parts.append(f"producto: {product_name}")
-    if not parts:
-        parts.append("sin ICP estricto, score basado en datos disponibles")
-    return compat, "; ".join(parts)
+        reason = f"{reason}; producto: {product_name}"
+    return compat, reason
 
 
 def score_prospect_breakdown(
@@ -147,105 +135,43 @@ def score_prospect_breakdown(
     campaign_country: str | None,
     campaign_industry: str | None,
     campaign_role: str | None,
+    campaign_company_size: str | None = None,
 ) -> tuple[int, str, dict[str, int | str | bool]]:
-    """Igual que score_prospect_against_campaign, con desglose para debug Lead Sourcing."""
-    pts = 0
-    max_pts = 0
-    country_pts = 0
-    industry_pts = 0
-    role_pts = 0
-    role_score = 0
+    """Desglose alineado con compute_icp_score_breakdown (Lead Sourcing / import)."""
+    from app.services.prospect_icp_admission import compute_admission_breakdown
+    from app.services.prospect_icp_score import breakdown_score_reason
 
-    p_country = _norm(prospect_fields.get("country"))
-    p_industry = _norm(prospect_fields.get("industry"))
-    p_role = _norm(prospect_fields.get("role"))
-
-    country_active = _icp_usable_campaign_field(campaign_country)
-    industry_active = _icp_usable_campaign_field(campaign_industry)
-    role_active = _icp_usable_campaign_field(campaign_role)
-
-    if country_active and p_country:
-        max_pts += 35
-        from app.services.lead_sourcing.icp_region import score_region_alignment
-
-        region_pts, _ = score_region_alignment(campaign_country, prospect_fields.get("country"))
-        country_pts = int(round(35 * max(0, min(100, region_pts)) / 100))
-        pts += country_pts
-
-    if industry_active:
-        max_pts += 35
-        ci = _norm(campaign_industry)
-        if p_industry and ci:
-            if p_industry == ci:
-                industry_pts = 35
-                pts += 35
-            elif ci in p_industry or p_industry in ci:
-                industry_pts = 24
-                pts += 24
-
-    if role_active:
-        max_pts += 30
-        role_score, _ = best_icp_role_match(campaign_role, prospect_fields.get("role"))
-        role_pts = int(round(30 * role_score / 100))
-        pts += role_pts
-
-    if max_pts == 0:
-        compatibility = 55
-        score_mode = "no_strict_icp"
-    else:
-        compatibility = int(round(100 * pts / max_pts))
-        score_mode = "weighted_icp"
-
-    compatibility = max(0, min(100, compatibility))
+    breakdown, tier, compatibility = compute_admission_breakdown(
+        prospect_fields,
+        campaign_country=campaign_country,
+        campaign_industry=campaign_industry,
+        campaign_role=campaign_role,
+        campaign_company_size=campaign_company_size,
+    )
+    role_score = int(breakdown.role_score)
     noisy = is_noisy_prospect(
         role=prospect_fields.get("role"),
         company_name=prospect_fields.get("company_name"),
         linkedin_url=prospect_fields.get("linkedin_url"),
     )
+    role_active = _icp_usable_campaign_field(campaign_role)
     role_fail = role_active and role_score < MIN_ROLE_MATCH_FOR_IMPORT
+    score_mode = "icp_breakdown"
     if noisy or role_fail:
-        compatibility = min(compatibility, 45)
         score_mode = "capped_role_or_noise"
-
-    email_bonus = 8 if prospect_fields.get("email") else 0
-    linkedin_bonus = 5 if prospect_fields.get("linkedin_url") else 0
-
-    explain_parts: list[str] = []
-    if country_active:
-        explain_parts.append(f"país {country_pts}/35" if country_pts else "país 0/35")
-    if industry_active:
-        explain_parts.append(f"industria {industry_pts}/35")
-    if role_active:
-        explain_parts.append(f"rol {role_pts}/30")
-    if noisy:
-        explain_parts.append("ruido")
-    if role_fail:
-        explain_parts.append("rol insuficiente → cap")
-    if not explain_parts:
-        explain_parts.append("ICP campaña vacío → base 55")
-    if email_bonus:
-        explain_parts.append(f"+{email_bonus} email")
-    if linkedin_bonus:
-        explain_parts.append(f"+{linkedin_bonus} linkedin (solo interés)")
-
-    breakdown: dict[str, int | str | bool] = {
-        "country_pts": country_pts,
-        "industry_pts": industry_pts,
-        "role_pts": role_pts,
-        "role_score": role_score,
-        "max_pts": max_pts,
-        "email_bonus": email_bonus,
-        "linkedin_bonus": linkedin_bonus,
+    breakdown_dict: dict[str, int | str | bool] = {
+        "industry_score": breakdown.industry_score,
+        "role_score": breakdown.role_score,
+        "country_score": breakdown.country_score,
+        "company_size_score": breakdown.company_size_score,
+        "additional_signals_score": breakdown.additional_signals_score,
+        "final_score": breakdown.final_score,
+        "admission_tier": tier,
         "score_mode": score_mode,
         "noisy": noisy,
-        "prospect_country": p_country or "",
-        "prospect_industry": p_industry or "",
-        "prospect_role": p_role or "",
-        "campaign_country": _norm(campaign_country),
-        "campaign_industry": _norm(campaign_industry),
-        "campaign_role": _norm(campaign_role),
+        "role_fail": role_fail,
     }
-    return compatibility, "; ".join(explain_parts), breakdown
+    return compatibility, breakdown_score_reason(breakdown), breakdown_dict
 
 
 def compute_interest_probability(

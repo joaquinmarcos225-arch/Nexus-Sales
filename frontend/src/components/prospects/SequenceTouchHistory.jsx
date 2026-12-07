@@ -1,6 +1,12 @@
 import { useState } from 'react'
 import { SdrValidationDebugPanel } from '../outreach/SdrValidationDebugPanel.jsx'
 import { fmtDate, fmtDateTime, fmtTime } from '../../utils/ownershipUi.js'
+import {
+  sequenceOmitBadgeLabel,
+  sequenceOmitInterventionHint,
+  sequenceOmitSummaryText,
+  showNoContactAttemptedNotice,
+} from './sequenceOmitStepUi.js'
 
 const CHANNEL_LABELS = {
   email: 'Email',
@@ -51,6 +57,8 @@ function StepRow({ step, busy, generationStatus, openaiRetryDay, hideErrors, onE
   const [open, setOpen] = useState(false)
   const channel = CHANNEL_LABELS[step.channel] || step.channel
   const showErrors = !hideErrors
+  const omitSummary = sequenceOmitSummaryText(step)
+  const sdrHint = sequenceOmitInterventionHint(step)
 
   return (
     <div className="rounded-lg border border-nx-border bg-white p-3 text-sm">
@@ -104,11 +112,24 @@ function StepRow({ step, busy, generationStatus, openaiRetryDay, hideErrors, onE
               Borrador en Gmail listo. Enviá desde tu cuenta y marcá como enviado acá.
             </p>
           ) : null}
+          {omitSummary ? (
+            <p className="mt-2 text-xs text-nx-ink">{omitSummary}</p>
+          ) : null}
+          {showNoContactAttemptedNotice(step) ? (
+            <p className="mt-1 text-[10px] font-semibold uppercase tracking-wide text-nx-muted">
+              Sin intento de contacto registrado
+            </p>
+          ) : null}
+          {sdrHint ? (
+            <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs font-medium text-amber-950">
+              {sdrHint}
+            </p>
+          ) : null}
         </div>
         <span
           className={`inline-flex shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${statusBadgeClass(step.status, step.touch_status)}`}
         >
-          {step.status_label || step.touch_status}
+          {sequenceOmitBadgeLabel(step)}
         </span>
       </div>
 

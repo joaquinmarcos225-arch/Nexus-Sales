@@ -67,7 +67,7 @@ def _set_fired(p: Prospect, days: list[int]) -> None:
     p.sequence_fired_milestones = json.dumps(sorted(set(days)))
 
 
-def _append_log(campaign: Campaign, line: str, *, kind: str = "info") -> None:
+def _append_log(campaign: Campaign, line: str, *, kind: str = "info", channel: str | None = None) -> None:
     log = getattr(campaign, "outreach_activity_log", None)
     if not isinstance(log, list):
         log = []
@@ -76,6 +76,9 @@ def _append_log(campaign: Campaign, line: str, *, kind: str = "info") -> None:
         "kind": kind,
         "message": line,
     }
+    ch = (channel or "").strip().lower()
+    if ch:
+        entry["channel"] = ch
     log = [*log[-199:], entry]
     campaign.outreach_activity_log = log
 
@@ -105,23 +108,36 @@ def _campaign_payload(campaign: Campaign) -> dict[str, str]:
 
 
 def _product_payload(campaign: Campaign) -> dict[str, str]:
-    p = campaign.product
+    p = getattr(campaign, "product", None)
+
+    def _as_str(val: object | None) -> str:
+        return val.strip() if isinstance(val, str) else ""
+
+    if p is None:
+        return {"name": "", "value_proposition": "", "description": ""}
     return {
-        "name": (p.name if p else "") or "",
-        "value_proposition": p.value_proposition if p and p.value_proposition else "",
-        "description": p.description if p and p.description else "",
+        "name": _as_str(getattr(p, "name", None)),
+        "value_proposition": _as_str(getattr(p, "value_proposition", None)),
+        "description": _as_str(getattr(p, "description", None)),
     }
 
 
 def _prospect_payload(prospect: Prospect) -> dict[str, str]:
-    return {
+    data = {
         "id": str(getattr(prospect, "id", "") or ""),
         "name": prospect.name,
         "company_name": prospect.company_name,
         "role": prospect.role or "",
         "industry": prospect.industry or "",
         "country": prospect.country or "",
+        "email": prospect.email or "",
+        "company_website": getattr(prospect, "company_website", None) or "",
+        "source_provider": getattr(prospect, "source_provider", None) or "",
     }
+    summary = (getattr(prospect, "conversation_summary", None) or "").strip()
+    if summary:
+        data["conversation_summary"] = summary
+    return data
 
 
 def _day_index_one_based(started_at: datetime | None, now: datetime | None = None) -> int:
@@ -517,6 +533,8 @@ def process_due_milestones(
                         continue
                     if li_action == "skip":
                         # Sin conexión: se omite el toque LinkedIn (sin InMail).
+                        from app.services.prospect_sequence import _append_fired
+
                         _append_fired(prospect, m)
                         stats["touches"] += 1
                         continue
@@ -661,17 +679,24 @@ def prospect_in_meeting_priority(db: Session, prospect: Prospect) -> bool:
 
 
 def enforce_meeting_priority_over_sequence(
-    db: Session, prospect: Prospect, campaign: Campaign
+    db: Session,
+    prospect: Prospect,
+    campaign: Campaign,
+    *,
+    silence_chat: bool = False,
 ) -> bool:
     """
     Si hay reunión confirmada: Reuniones, pausa secuencia, sin postergado ni follow-ups.
     Devuelve True si aplicó (el caller debe omitir postergación).
+
+    silence_chat=True en sync de Calendar externo. False cuando Nexus acaba de agendar
+    (el aviso de invite todavía tiene que salir).
     """
     if not prospect_in_meeting_priority(db, prospect):
         return False
     if getattr(prospect, "status", None) != ProspectStatus.meeting_booked.value:
         prospect.status = ProspectStatus.meeting_booked.value
-    apply_real_calendar_booking(db, prospect, campaign)
+    apply_real_calendar_booking(db, prospect, campaign, silence_chat=silence_chat)
     pipeline_sync.sync_pipeline_from_status(prospect)
     from app.services.meeting_booking import prospect_has_calendar_confirmed_meeting
     from app.services import prospect_commercial_state as pcs
@@ -738,17 +763,31 @@ def apply_prospect_timing_deferral(
     *,
     defer_resume_at: datetime,
     inbound_snippet: str,
+    move_to_postergados: bool = True,
 ) -> None:
-    """Postergados: pausa secuencia y agenda re-contacto automático."""
+    """Postergados: pausa secuencia, pasa a la campaña Postergados del vendedor y agenda re-contacto."""
     if prospect_in_meeting_priority(db, prospect):
         enforce_meeting_priority_over_sequence(db, prospect, campaign)
         return
+    from app.services import postergados_campaign as pgc
+    from app.services.defer_timing import KIND_LATER, KIND_LLM, DeferDecision, defer_note, resolve_defer
+
     followup_engine.cancel_pending_followup_tasks(db, prospect.id)
     followup_engine.cancel_deferred_resume_tasks(db, prospect.id)
+    pgc.cancel_reactivation_tasks(db, prospect.id)
+    if move_to_postergados:
+        campaign = pgc.move_to_postergados(db, prospect, campaign)
     d = defer_resume_at
     if d.tzinfo is None:
         d = d.replace(tzinfo=UTC)
     d = d.astimezone(UTC)
+    decision = resolve_defer(inbound_snippet)
+    if decision.kind == KIND_LATER and decision.resume_at.date() != d.date():
+        decision = DeferDecision(resume_at=d, kind=KIND_LLM)
+    from app.services.prospect_timezone import prospect_timezone
+    from app.services.send_window import snap_to_send_window
+
+    d = snap_to_send_window(d, timezone=prospect_timezone(prospect, campaign))
     prospect.defer_resume_at = d
     prospect.sequence_group = SEQUENCE_GROUP_POSTERGADO
     prospect.sequence_paused = True
@@ -761,16 +800,23 @@ def apply_prospect_timing_deferral(
             prospect_id=prospect.id,
             task_kind="deferred_sequence_resume",
             title="Reanudar postergado (automático)",
-            notes=f"Snippet inbound: {(inbound_snippet or '')[:480]}",
+            notes=f"{defer_note(decision)}\nSnippet inbound: {(inbound_snippet or '')[:480]}",
             due_at=d,
             status="pending",
         )
     )
     _append_log(
         campaign,
-        f"{prospect.name} quedó en Postergados — re-contacto automático programado.",
+        f"{prospect.name} quedó en Postergados — Nexus le vuelve a escribir el {d.strftime('%d/%m/%Y')}.",
         kind="defer",
     )
+
+
+def _in_postergados_campaign(db: Session, prospect: Prospect) -> bool:
+    from app.services.postergados_campaign import is_postergados_campaign
+
+    cid = getattr(prospect, "campaign_id", None)
+    return bool(cid) and is_postergados_campaign(db.get(Campaign, int(cid)))
 
 
 def clear_postergado_state(
@@ -790,7 +836,7 @@ def clear_postergado_state(
     followup_engine.cancel_deferred_resume_tasks(db, prospect.id)
     prospect.defer_resume_at = None
     prospect.sequence_group = SEQUENCE_GROUP_FOLLOW_UPS
-    prospect.sequence_paused = False
+    prospect.sequence_paused = _in_postergados_campaign(db, prospect)
     _append_log(
         campaign,
         f"{prospect.name} salió de Postergados — {reason}.",
@@ -823,23 +869,45 @@ def process_due_deferred_resume_tasks(db: Session, campaign: Campaign) -> int:
         if getattr(prospect, "sequence_group", None) != SEQUENCE_GROUP_POSTERGADO:
             task.status = "cancelled"
             continue
-        prospect.sequence_paused = False
+        from app.services.prospect_timezone import prospect_timezone
+        from app.services.send_window import is_within_send_window
+
+        if not is_within_send_window(now, timezone=prospect_timezone(prospect, campaign)):
+            continue
+        from app.services import postergados_campaign as pgc
+        from app.services.deferred_recontact import send_deferred_recontact
+
+        in_postergados = pgc.is_postergados_campaign(campaign)
+        # En Postergados la secuencia original no se retoma: la reactivación corta va por tareas.
+        prospect.sequence_paused = in_postergados
         prospect.sequence_group = SEQUENCE_GROUP_FOLLOW_UPS
         prospect.defer_resume_at = None
         task.status = "done"
         task.updated_at = now
-        followup_engine.schedule_followup_task(
-            db,
-            company_id=campaign.company_id,
-            campaign_id=campaign.id,
-            prospect_id=prospect.id,
-            days=1,
-            campaign=campaign,
-            title="Seguimiento tras postergación",
+        outcome = send_deferred_recontact(
+            db, campaign=campaign, prospect=prospect, task_notes=task.notes
         )
+        if in_postergados:
+            if outcome != "skipped":
+                pgc.schedule_reactivation_touch(db, campaign=campaign, prospect=prospect, step=2, after=now)
+        else:
+            followup_engine.schedule_followup_task(
+                db,
+                company_id=campaign.company_id,
+                campaign_id=campaign.id,
+                prospect_id=prospect.id,
+                days=7,
+                campaign=campaign,
+                title="Seguimiento tras postergación",
+            )
+        detail = {
+            "sent": "mensaje de re-contacto enviado por mail",
+            "draft": "borrador de re-contacto en Gmail",
+            "queued": "mensaje de re-contacto en la bandeja",
+        }.get(outcome, "sin canal disponible para re-contactar")
         _append_log(
             campaign,
-            f"Nexus reanudó contacto para {prospect.name} (fin postergación).",
+            f"Nexus retomó a {prospect.name} (fin postergación) — {detail}.",
             kind="defer",
         )
         n += 1
@@ -851,16 +919,28 @@ def reactivate_from_postergado(db: Session, prospect: Prospect, campaign: Campai
         return
     followup_engine.cancel_deferred_resume_tasks(db, prospect.id)
     prospect.sequence_group = SEQUENCE_GROUP_FOLLOW_UPS
-    prospect.sequence_paused = False
     prospect.defer_resume_at = None
-    followup_engine.schedule_followup_task(
-        db,
-        company_id=campaign.company_id,
-        campaign_id=campaign.id,
-        prospect_id=prospect.id,
-        title="Reactivación manual SDR (postergado)",
-        campaign=campaign,
-    )
+    if _in_postergados_campaign(db, prospect):
+        from app.services import postergados_campaign as pgc
+
+        prospect.sequence_paused = True
+        pgc.schedule_reactivation_touch(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            step=2,
+            after=datetime.now(UTC) - timedelta(days=pgc.REACTIVATION_TOUCH_DAYS[2]),
+        )
+    else:
+        prospect.sequence_paused = False
+        followup_engine.schedule_followup_task(
+            db,
+            company_id=campaign.company_id,
+            campaign_id=campaign.id,
+            prospect_id=prospect.id,
+            title="Reactivación manual SDR (postergado)",
+            campaign=campaign,
+        )
     _append_log(
         campaign,
         f"SDR reactivó manualmente a {prospect.name} (salió de Postergados).",
@@ -915,14 +995,40 @@ def sync_agendado_if_meeting(db: Session, prospect: Prospect) -> None:
         prospect.sequence_state = STATE_AGENDADO
 
 
-def apply_real_calendar_booking(
+def hold_sequence_for_pending_invite(
     db: Session,
     prospect: Prospect,
     campaign: Campaign,
 ) -> None:
     """
-    Reunión real en Google Calendar (evento futuro confirmado): prioridad sobre secuencia automática.
-    Pausa outreach, cancela follow-ups y postergaciones pendientes, grupo Reuniones.
+    Hay evento Calendar pero todavía no salió el outbound de confirmación.
+    Pausa follow-ups; no marca «agendado» / Reuniones ni cierra el chat.
+    """
+    followup_engine.cancel_pending_followup_tasks(db, prospect.id)
+    followup_engine.cancel_deferred_resume_tasks(db, prospect.id)
+    prospect.sequence_paused = True
+    if getattr(prospect, "defer_resume_at", None) is not None:
+        prospect.defer_resume_at = None
+    _append_log(
+        campaign,
+        f"{prospect.name} — horario reservado en Calendar; esperando confirmación al prospecto.",
+        kind="calendar",
+    )
+
+
+def apply_real_calendar_booking(
+    db: Session,
+    prospect: Prospect,
+    campaign: Campaign,
+    *,
+    silence_chat: bool = False,
+) -> None:
+    """
+    Reunión confirmada al prospecto (o sync externo con invite ya enviado):
+    prioridad sobre secuencia automática → grupo Reuniones / agendado.
+
+    silence_chat=True solo en sync externo (ya hay invite). Si Nexus acaba de crear
+    el evento, el cierre del chat va DESPUÉS del aviso «invite enviado / nos vemos».
     """
     followup_engine.cancel_pending_followup_tasks(db, prospect.id)
     followup_engine.cancel_deferred_resume_tasks(db, prospect.id)
@@ -938,6 +1044,22 @@ def apply_real_calendar_booking(
             f"{prospect.name} — reunión detectada en Google Calendar (secuencia en pausa, sin follow-ups automáticos).",
             kind="calendar",
         )
+    if silence_chat:
+        try:
+            from app.services.meeting_scheduling_extras import (
+                cancel_pending_auto_replies_for_prospect,
+                chat_closed_after_booking,
+                close_chat_after_booking,
+            )
+
+            if not chat_closed_after_booking(prospect):
+                close_chat_after_booking(prospect)
+                if getattr(prospect, "id", None) is not None:
+                    cancel_pending_auto_replies_for_prospect(
+                        db, int(prospect.id), reason="calendar_meeting_detected"
+                    )
+        except Exception:
+            pass
 
 
 def resume_from_reuniones(db: Session, prospect: Prospect, campaign: Campaign) -> None:

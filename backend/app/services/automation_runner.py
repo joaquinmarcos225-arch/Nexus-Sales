@@ -25,9 +25,11 @@ from app.services.ai_instruction_context import campaign_education_blob
 from app.services.automation_job_lock import finish_job_error, finish_job_success, try_acquire_job
 from app.services.gmail_automation_flags import gmail_automation_enabled, log_gmail_automation_skipped
 from app.services.gmail_inbound_sync import sync_campaign_gmail_inbound
+from app.services.gmail_api_quota import GmailQuotaContext
 from app.services.google_calendar_sync import sync_calendar_events_for_seller
 from app.services.inbound_auto_reply import process_due_inbound_auto_reply_tasks
 from app.services.manual_sequence_kickoff import try_find_gmail_operator
+from app.services.postergados_campaign import is_postergados_campaign, process_due_reactivation_tasks
 from app.services.real_initial_outreach import ensure_outreach_sequence_running, process_campaign_initial_outreach
 from app.models.user import User
 
@@ -117,10 +119,30 @@ def _active_campaigns(db: Session) -> list[Campaign]:
     return out
 
 
+def _listening_campaigns(db: Session) -> list[Campaign]:
+    """Campañas cuyas respuestas se leen. La pausa frena envíos, no la lectura."""
+    out = _active_campaigns(db)
+    seen = {c.id for c in out}
+    paused = db.scalars(
+        select(Campaign)
+        .where(Campaign.status.in_(("ready", "running", "paused")))
+        .options(selectinload(Campaign.product))
+    ).all()
+    for c in paused:
+        if c.id in seen or _company_automation_stopped(db, c.company_id):
+            continue
+        seen.add(c.id)
+        out.append(c)
+    return out
+
+
 def run_gmail_inbound_tick() -> dict[str, Any]:
     if not gmail_automation_enabled():
         log_gmail_automation_skipped("run_gmail_inbound_tick")
         return {"skipped": True, "reason": "gmail_automation_disabled"}
+    if not om.is_real_mode():
+        logger.info("gmail inbound tick skipped: real_mode_required")
+        return {"skipped": True, "reason": "real_mode_required"}
     if not _automation_engine_active():
         logger.info("gmail inbound tick skipped: automation_disabled")
         return {"skipped": True, "reason": "automation_disabled"}
@@ -131,7 +153,7 @@ def run_gmail_inbound_tick() -> dict[str, Any]:
         if try_acquire_job(db, JOB_GMAIL_INBOUND, lock_ttl_seconds=_DEFAULT_LOCK_GMAIL) is None:
             logger.info("gmail inbound tick skipped: locked")
             return {"skipped": True, "reason": "locked"}
-        campaigns = _active_campaigns(db)
+        campaigns = _listening_campaigns(db)
         campaign_ids = [c.id for c in campaigns]
         logger.info(
             "gmail inbound tick campaigns=%s ids=%s",
@@ -144,8 +166,10 @@ def run_gmail_inbound_tick() -> dict[str, Any]:
         matched_total = 0
         errors: list[str] = []
         per_campaign: list[dict[str, Any]] = []
+        per_operator: list[dict[str, Any]] = []
+
+        grouped: dict[tuple[int, int], list[tuple[Any, Any]]] = {}
         for c in campaigns:
-            # Misma regla que outbound: preferí Gmail del seller; si no, otro de la empresa.
             preferred = db.get(User, int(c.seller_id)) if c.seller_id else None
             operator = try_find_gmail_operator(
                 db, company_id=int(c.company_id), preferred=preferred
@@ -157,54 +181,76 @@ def run_gmail_inbound_tick() -> dict[str, Any]:
                     c.seller_id,
                 )
                 continue
-            if preferred is not None and int(operator.id) != int(preferred.id):
-                logger.info(
-                    "gmail inbound campaign=%s using company gmail operator=%s "
-                    "(seller=%s sin Gmail)",
-                    c.id,
-                    operator.id,
-                    c.seller_id,
-                )
-            try:
-                stats = sync_campaign_gmail_inbound(
-                    db,
-                    company_id=c.company_id,
-                    user_id=operator.id,
-                    campaign_id=c.id,
-                    allow_company_gmail_operator=True,
-                )
-                db.commit()
-                imp = int(stats.get("imported") or 0)
-                imported_total += imp
-                threads_total += int(stats.get("threads_examined") or 0)
-                replies_total += int(stats.get("replies_detected") or 0)
-                matched_total += int(stats.get("prospects_matched") or 0)
-                per_campaign.append(
-                    {
-                        "campaign_id": c.id,
-                        "imported": imp,
-                        "replies_detected": stats.get("replies_detected"),
-                        "threads_examined": stats.get("threads_examined"),
-                        "prospects_matched": stats.get("prospects_matched"),
-                        "auto_drafts": stats.get("auto_drafts"),
-                        "auto_sent": stats.get("auto_sent"),
-                        "trace_tail": (stats.get("trace") or [])[-6:],
-                    }
-                )
-                if imp > 0:
+            key = (int(c.company_id), int(operator.id))
+            grouped.setdefault(key, []).append((c, operator))
+
+        for (company_id, operator_user_id), items in grouped.items():
+            quota_ctx = GmailQuotaContext.for_tick()
+            for c, operator in items:
+                if int(operator.id) != int(c.seller_id or 0):
                     logger.info(
-                        "gmail inbound campaign=%s imported=%s replies=%s",
+                        "gmail inbound campaign=%s using company gmail operator=%s "
+                        "(seller=%s sin Gmail)",
                         c.id,
-                        imp,
-                        stats.get("replies_detected"),
+                        operator.id,
+                        c.seller_id,
                     )
-                for e in stats.get("errors") or []:  # type: ignore[union-attr]
-                    if isinstance(e, str):
-                        errors.append(f"campaign={c.id}: {e[:400]}")
-            except Exception as exc:
-                db.rollback()
-                errors.append(f"campaign={c.id}: {type(exc).__name__}: {exc}"[:500])
-                logger.exception("gmail inbound tick failed campaign_id=%s", c.id)
+                try:
+                    stats = sync_campaign_gmail_inbound(
+                        db,
+                        company_id=company_id,
+                        user_id=operator_user_id,
+                        campaign_id=c.id,
+                        allow_company_gmail_operator=True,
+                        quota_ctx=quota_ctx,
+                    )
+                    db.commit()
+                    imp = int(stats.get("imported") or 0)
+                    imported_total += imp
+                    threads_total += int(stats.get("threads_examined") or 0)
+                    replies_total += int(stats.get("replies_detected") or 0)
+                    matched_total += int(stats.get("prospects_matched") or 0)
+                    per_campaign.append(
+                        {
+                            "campaign_id": c.id,
+                            "imported": imp,
+                            "replies_detected": stats.get("replies_detected"),
+                            "threads_examined": stats.get("threads_examined"),
+                            "prospects_matched": stats.get("prospects_matched"),
+                            "auto_drafts": stats.get("auto_drafts"),
+                            "auto_sent": stats.get("auto_sent"),
+                            "rate_limited": stats.get("rate_limited"),
+                            "prospects_deferred_count": stats.get("prospects_deferred_count"),
+                            "trace_tail": (stats.get("trace") or [])[-6:],
+                        }
+                    )
+                    if imp > 0:
+                        logger.info(
+                            "gmail inbound campaign=%s imported=%s replies=%s",
+                            c.id,
+                            imp,
+                            stats.get("replies_detected"),
+                        )
+                    for e in stats.get("errors") or []:  # type: ignore[union-attr]
+                        if isinstance(e, str):
+                            errors.append(f"campaign={c.id}: {e[:400]}")
+                    if quota_ctx.should_stop_prospect_loop():
+                        logger.info(
+                            "gmail inbound operator=%s rate/quota stop; defer remaining campaigns",
+                            operator_user_id,
+                        )
+                        break
+                except Exception as exc:
+                    db.rollback()
+                    errors.append(f"campaign={c.id}: {type(exc).__name__}: {exc}"[:500])
+                    logger.exception("gmail inbound tick failed campaign_id=%s", c.id)
+            per_operator.append(
+                {
+                    "company_id": company_id,
+                    "operator_user_id": operator_user_id,
+                    **quota_ctx.public_stats(),
+                }
+            )
         meta = {
             "campaigns_considered": len(campaigns),
             "campaign_ids": campaign_ids[:48],
@@ -213,6 +259,7 @@ def run_gmail_inbound_tick() -> dict[str, Any]:
             "replies_detected": replies_total,
             "prospects_matched": matched_total,
             "per_campaign": per_campaign[:24],
+            "per_operator": per_operator[:12],
             "errors": errors[:24],
             "finished_at": datetime.now(UTC).isoformat(),
         }
@@ -303,7 +350,17 @@ def run_calendar_sync_tick() -> dict[str, Any]:
                     company_id,
                     user_id,
                 )
+        try:
+            from app.services.meeting_confirmation import run_meeting_confirmations
+
+            confirmations = run_meeting_confirmations(db)
+        except Exception as exc:
+            db.rollback()
+            confirmations = {"error": 1}
+            errors.append(f"meeting_confirmations: {type(exc).__name__}: {exc}"[:500])
+            logger.exception("[calendar_sync] meeting confirmations failed")
         meta = {
+            "meeting_confirmations": confirmations,
             "sellers_synced": len(pairs),
             "matched": matched,
             "meetings_touched": updated,
@@ -344,6 +401,8 @@ def run_followups_tick() -> dict[str, Any]:
                 blob = campaign_education_blob(db, c)
                 dr = mseq.process_due_deferred_resume_tasks(db, c)
                 total_def += int(dr or 0)
+                if is_postergados_campaign(c):
+                    total_proc += process_due_reactivation_tasks(db, c)
                 st = followup_engine.run_due_followups_for_campaign(db, c.id, education=blob)
                 db.commit()
                 total_proc += int(st.get("processed") or 0)
@@ -352,12 +411,61 @@ def run_followups_tick() -> dict[str, Any]:
             except Exception as exc:
                 db.rollback()
                 errors.append(f"campaign={c.id}: {type(exc).__name__}: {exc}"[:500])
+        silent_meta = {"created": 0, "scanned": 0, "skipped": 0}
+        try:
+            from app.models.prospect import Prospect
+            from app.services.silent_reactivation import scan_and_enqueue_silent_reactivations
+
+            for row in db.execute(select(Prospect.company_id).distinct()):
+                cid = int(row[0])
+                st = scan_and_enqueue_silent_reactivations(db, company_id=cid)
+                silent_meta["created"] += int(st.get("created") or 0)
+                silent_meta["scanned"] += int(st.get("scanned") or 0)
+                silent_meta["skipped"] += int(st.get("skipped") or 0)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            errors.append(f"silent_reactivation: {type(exc).__name__}: {exc}"[:500])
+
+        reconcile_meta: dict[str, object] = {}
+        try:
+            from app.models.prospect import Prospect
+            from app.services.outreach_task_recovery import (
+                reconcile_hot_lead_tasks,
+                reconcile_inbound_review_tasks,
+            )
+
+            reconcile_meta = {"review": {}, "hot": {}}
+            for row in db.execute(select(Prospect.company_id).distinct()):
+                cid = int(row[0])
+                reconcile_meta["review"][str(cid)] = reconcile_inbound_review_tasks(  # type: ignore[index]
+                    db, company_id=cid, limit=80
+                )
+                reconcile_meta["hot"][str(cid)] = reconcile_hot_lead_tasks(  # type: ignore[index]
+                    db, company_id=cid, limit=40
+                )
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            errors.append(f"task_reconcile: {type(exc).__name__}: {exc}"[:500])
+
+        auto_paused: list[int] = []
+        try:
+            from app.services.campaign_completion import auto_pause_finished_campaigns
+
+            auto_paused = auto_pause_finished_campaigns(db, campaigns)
+        except Exception as exc:
+            db.rollback()
+            errors.append(f"auto_pause: {type(exc).__name__}: {exc}"[:500])
         meta = {
             "campaigns": len(campaigns),
+            "campaigns_auto_paused": auto_paused,
             "deferred_resumed": total_def,
             "followups_processed": total_proc,
             "followups_skipped": total_skip,
             "followups_errors": total_err,
+            "silent_reactivation": silent_meta,
+            "task_reconcile": reconcile_meta,
             "errors": errors[:24],
             "finished_at": datetime.now(UTC).isoformat(),
         }
@@ -375,6 +483,9 @@ def run_inbound_auto_reply_tick() -> dict[str, Any]:
     if not gmail_automation_enabled():
         log_gmail_automation_skipped("run_inbound_auto_reply_tick")
         return {"skipped": True, "reason": "gmail_automation_disabled"}
+    if not om.is_real_mode():
+        logger.info("[inbound_auto_reply] tick skipped: real_mode_required")
+        return {"skipped": True, "reason": "real_mode_required"}
     if not _automation_engine_active():
         logger.info(
             "[inbound_auto_reply] tick skipped: automation_disabled (real_mode=%s scheduler=%s)",
@@ -441,10 +552,38 @@ def _campaigns_for_initial_outreach(db: Session) -> list[Campaign]:
             if seq.is_running:
                 rows.append(c)
                 seen.add(c.id)
-    return rows
+    return [c for c in rows if not _company_automation_stopped(db, c.company_id)]
+
+
+def _kickoff_pending_referrals(db: Session, campaign: Campaign) -> int:
+    """Derivados solo con WhatsApp/LinkedIn (o día 1 no email): arrancar su secuencia."""
+    from app.models.user import User
+    from app.services import prospect_referral
+    from app.services.campaign_day1_assisted import kickoff_assisted_day1_for_prospects
+
+    pending = prospect_referral.referrals_awaiting_kickoff(db, campaign)
+    if not pending:
+        return 0
+    seller = db.get(User, int(campaign.seller_id)) if campaign.seller_id else None
+    if seller is None:
+        return 0
+    out = kickoff_assisted_day1_for_prospects(
+        db, campaign, actor=seller, prospect_ids=[p.id for p in pending]
+    )
+    started = int(out.get("started") or 0)
+    if started:
+        mseq._append_log(
+            campaign,
+            f"Secuencia iniciada para {started} contacto(s) derivado(s).",
+            kind="referral",
+        )
+    db.commit()
+    return started
 
 
 def run_initial_outreach_tick() -> dict[str, Any]:
+    if not om.is_real_mode():
+        return {"skipped": True, "reason": "real_mode_required"}
     db = SessionLocal()
     try:
         if try_acquire_job(db, JOB_INITIAL_OUTREACH, lock_ttl_seconds=_DEFAULT_LOCK_INITIAL) is None:
@@ -455,6 +594,11 @@ def run_initial_outreach_tick() -> dict[str, Any]:
         batch = int(os.getenv("NEXUS_INITIAL_OUTREACH_BATCH_SIZE", "500"))
         batch = max(1, min(batch, 500))
         for c in campaigns:
+            try:
+                _kickoff_pending_referrals(db, c)
+            except Exception as exc:
+                db.rollback()
+                errors.append(f"campaign={c.id} referrals: {type(exc).__name__}: {exc}"[:500])
             if not _seller_has_gmail(db, c.company_id, c.seller_id):
                 continue
             try:
@@ -522,6 +666,32 @@ def run_sequence_touches_tick() -> dict[str, Any]:
         db.close()
 
 
+def _sourcing_refill_campaigns(db: Session) -> list[Campaign]:
+    """Campañas que aún deben llenar cupo ICP (incluye borrador recién creado)."""
+    active = _active_campaigns(db)
+    drafts = list(
+        db.scalars(
+            select(Campaign)
+            .where(
+                Campaign.status == "draft",
+                Campaign.automation_paused.is_(False),
+                Campaign.prospect_count > 0,
+            )
+            .options(selectinload(Campaign.product))
+        ).all()
+    )
+    seen: set[int] = {int(c.id) for c in active}
+    out = list(active)
+    for c in drafts:
+        if int(c.id) in seen:
+            continue
+        if _company_automation_stopped(db, c.company_id):
+            continue
+        seen.add(int(c.id))
+        out.append(c)
+    return out
+
+
 def run_sourcing_refill_tick() -> dict[str, Any]:
     from app.services.campaign_prospects import count_campaign_prospects
     from app.services.lead_sourcing.auto_bootstrap import (
@@ -532,6 +702,8 @@ def run_sourcing_refill_tick() -> dict[str, Any]:
 
     if not sourcing_refill_enabled():
         return {"skipped": True, "reason": "sourcing_refill_disabled"}
+    if not om.is_real_mode():
+        return {"skipped": True, "reason": "real_mode_required"}
     if not _automation_engine_active():
         return {"skipped": True, "reason": "automation_disabled"}
 
@@ -545,7 +717,7 @@ def run_sourcing_refill_tick() -> dict[str, Any]:
 
         if try_acquire_job(db, JOB_SOURCING_REFILL, lock_ttl_seconds=_DEFAULT_LOCK_SOURCING_REFILL) is None:
             return {"skipped": True, "reason": "locked"}
-        campaigns = _active_campaigns(db)
+        campaigns = _sourcing_refill_campaigns(db)
         refilled = 0
         attempted = 0
         imported_total = 0
@@ -555,9 +727,9 @@ def run_sourcing_refill_tick() -> dict[str, Any]:
         for c in campaigns:
             if refilled >= max_campaigns:
                 break
-            from app.services.manual_sequence_kickoff import is_individual_container_campaign
+            from app.services.postergados_campaign import is_system_container_campaign
 
-            if is_individual_container_campaign(c):
+            if is_system_container_campaign(c):
                 continue
             target = int(c.prospect_count or 0)
             if target <= 0:
@@ -673,6 +845,32 @@ def run_plan_credit_renewal_tick() -> dict[str, Any]:
     except BaseException as e:
         db.rollback()
         finish_job_error(db, JOB_PLAN_RENEWAL, e)
+        raise
+    finally:
+        db.close()
+
+
+JOB_MAILBOX_HEALTH = "automation:tick_mailbox_health"
+_DEFAULT_LOCK_MAILBOX_HEALTH = 600
+
+
+def run_mailbox_health_tick() -> dict[str, Any]:
+    """Rebotes, freno por casilla y chequeo de dominio (cuidado de Gmail)."""
+    if not _automation_engine_active():
+        return {"skipped": True, "reason": "automation_disabled"}
+
+    from app.services.mailbox_health import run_mailbox_health
+
+    db = SessionLocal()
+    try:
+        if try_acquire_job(db, JOB_MAILBOX_HEALTH, lock_ttl_seconds=_DEFAULT_LOCK_MAILBOX_HEALTH) is None:
+            return {"skipped": True, "reason": "locked"}
+        meta = run_mailbox_health(db)
+        finish_job_success(db, JOB_MAILBOX_HEALTH, meta=meta)
+        return meta
+    except BaseException as e:
+        db.rollback()
+        finish_job_error(db, JOB_MAILBOX_HEALTH, e)
         raise
     finally:
         db.close()

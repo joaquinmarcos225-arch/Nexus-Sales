@@ -11,8 +11,10 @@ from app.models.enums import UserRole
 from app.models.seller_allocation import SellerCreditAllocation
 from app.models.team import Team
 from app.models.user import User
+from app.schemas.team import UserOffboardRequest, UserOffboardResult
 from app.schemas.user import UserCreate, UserReadWithCredit, UserUpdate
 from app.services import user_avatar as avatar_svc
+from app.services import user_offboarding as offboarding_svc
 
 router = APIRouter(tags=["users"])
 
@@ -71,7 +73,9 @@ def list_users(
     _company=Depends(get_company),
     _user: User = Depends(get_current_user),
 ) -> list[UserReadWithCredit]:
-    users = db.scalars(select(User).where(User.company_id == company_id).order_by(User.id)).all()
+    users = db.scalars(
+        select(User).where(User.company_id == company_id, User.deleted_at.is_(None)).order_by(User.id)
+    ).all()
     team_names = {
         t.id: t.name
         for t in db.scalars(select(Team).where(Team.company_id == company_id)).all()
@@ -197,3 +201,20 @@ def update_user(
     if user.role == UserRole.sdr.value:
         extra = {"allocated_balance": 0, "used_balance": 0, "available_balance": 0}
     return UserReadWithCredit.model_validate({**_user_dict(user), **extra})
+
+
+@router.post("/users/{user_id}/offboard", response_model=UserOffboardResult)
+def offboard_user(
+    user_id: int,
+    payload: UserOffboardRequest,
+    db: Session = Depends(get_db),
+    actor: User = Depends(get_current_user),
+) -> UserOffboardResult:
+    user = db.get(User, user_id)
+    if user is None or user.company_id != actor.company_id:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    receiver = db.get(User, payload.reassign_to_user_id)
+    if receiver is None or receiver.company_id != actor.company_id:
+        raise HTTPException(status_code=400, detail="La persona que recibe la cartera no es válida")
+    result = offboarding_svc.offboard_user(db, actor=actor, user=user, reassign_to=receiver)
+    return UserOffboardResult(**result)

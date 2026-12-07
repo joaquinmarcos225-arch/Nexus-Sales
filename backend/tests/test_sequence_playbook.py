@@ -24,9 +24,9 @@ def test_playbook_days_match_mvp_definition():
 
 
 def test_channel_days_derived_from_playbook():
-    assert PLAYBOOK_EMAIL_DAYS == frozenset({1, 10, 19})
+    assert PLAYBOOK_EMAIL_DAYS == frozenset({1, 7, 16})
     assert PLAYBOOK_LINKEDIN_DAYS == frozenset({4, 13})
-    assert PLAYBOOK_WHATSAPP_DAYS == frozenset({7, 16})
+    assert PLAYBOOK_WHATSAPP_DAYS == frozenset({10, 19})
 
 
 def test_all_milestones_include_reactivation():

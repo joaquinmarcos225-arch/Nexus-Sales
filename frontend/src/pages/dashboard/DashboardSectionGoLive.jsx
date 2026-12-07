@@ -3,9 +3,13 @@ import { Link } from 'react-router-dom'
 import { PageHeader } from '../../layout/PageHeader'
 import { AlertBanner } from '../../components/AlertBanner.jsx'
 import { useCompany } from '../../context/CompanyContext.jsx'
-import { fetchCompanyGoLive, fetchGoogleIntegrationVerify, fetchWhatsAppIntegrationVerify } from '../../utils/api.js'
+import {
+  fetchCompanyGoLive,
+  fetchGoogleIntegrationVerify,
+  fetchWhatsappMeowEngineStatus,
+  fetchWhatsappMeowSessions,
+} from '../../utils/api.js'
 import { buildGoLiveClientFallback, isGoLiveNotFoundError } from '../../utils/goLiveClient.js'
-import { isNexusWhatsAppExtensionReady } from '../../utils/whatsappAssistExtension.js'
 import { useAuth } from '../../context/AuthContext.jsx'
 import { currentUserId } from '../../utils/campaignUsers.js'
 
@@ -65,7 +69,6 @@ export default function DashboardSectionGoLive() {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
-  const [extOk, setExtOk] = useState(false)
   const [gmailOk, setGmailOk] = useState(false)
   const [waOk, setWaOk] = useState(false)
 
@@ -97,19 +100,31 @@ export default function DashboardSectionGoLive() {
   }, [load])
 
   useEffect(() => {
-    const ext = isNexusWhatsAppExtensionReady()
-    setExtOk(ext)
     if (!companyId || !userId) return
     void (async () => {
       try {
         const v = await fetchGoogleIntegrationVerify(companyId, userId, { deep: false })
         setGmailOk(Boolean(v?.gmail?.connected || v?.google_calendar?.connected))
-        const wa = await fetchWhatsAppIntegrationVerify(companyId, userId, { deep: false })
-        const assisted = wa?.mode === 'assisted' || (wa?.configured && !wa?.dry_run)
-        setWaOk(Boolean(assisted && ext) && !wa?.dry_run)
+        const [engine, sessions] = await Promise.all([
+          fetchWhatsappMeowEngineStatus(companyId, userId).catch(() => null),
+          fetchWhatsappMeowSessions(companyId, userId).catch(() => null),
+        ])
+        const engineReady = Boolean(engine?.can_pair_real_qr || engine?.go_reachable)
+        const rows = Array.isArray(sessions)
+          ? sessions
+          : Array.isArray(sessions?.sessions)
+            ? sessions.sessions
+            : []
+        const paired = rows.some(
+          (s) =>
+            String(s?.status || '').toLowerCase() === 'connected' ||
+            Boolean(s?.connected_at) ||
+            Boolean(s?.phone_e164),
+        )
+        setWaOk(Boolean(engineReady && paired))
       } catch {
         setGmailOk(false)
-        setWaOk(ext)
+        setWaOk(false)
       }
     })()
   }, [companyId, userId])
@@ -124,21 +139,14 @@ export default function DashboardSectionGoLive() {
         to: '/configuracion/integraciones',
       },
       {
-        id: 'ext',
-        ok: extOk,
-        label: 'Extensión Nexus en Chrome',
-        hint: 'Chrome Web Store (WhatsApp). LinkedIn es LI-SAFE desde Nexus.',
-        to: '/configuracion/integraciones',
-      },
-      {
         id: 'wa',
         ok: waOk,
-        label: 'WhatsApp Web listo',
-        hint: 'Misma extensión + WhatsApp Web abierto en Chrome.',
+        label: 'WhatsApp conectado (QR)',
+        hint: 'Integraciones → Conectar número y escaneá el QR. Sin extensión de WhatsApp.',
         to: '/configuracion/integraciones',
       },
     ],
-    [gmailOk, extOk, waOk],
+    [gmailOk, waOk],
   )
 
   const workspaceChecks = (data?.workspace?.checks || []).map((c) => ({
@@ -199,8 +207,7 @@ export default function DashboardSectionGoLive() {
                   Integraciones
                 </Link>
               </li>
-              <li>Extensión Chrome Nexus en el mismo perfil</li>
-              <li>WhatsApp Web abierto en ese Chrome</li>
+              <li>WhatsApp: Integraciones → Conectar número (QR)</li>
               <li>
                 Primera campaña LI → Email → WA →{' '}
                 <Link to="/campanas" className="font-semibold text-nx-brand">

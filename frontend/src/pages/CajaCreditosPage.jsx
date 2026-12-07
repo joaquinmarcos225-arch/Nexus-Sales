@@ -6,19 +6,17 @@ import { PageHeader } from '../layout/PageHeader'
 import { normalizeRole, ROLES, isCompanyAdmin } from '../data/navigation.js'
 import { isCreditEligibleUser, currentUserId } from '../utils/campaignUsers.js'
 import {
-  applyPlanWalletCredits,
   fetchCreditAllocations,
   fetchCreditLedger,
   fetchUsers,
   fetchWallet,
+  fetchWhatsAppUsage,
 } from '../utils/api.js'
 import { formatContactCredits } from '../utils/format.js'
-import { planContactCredits } from '../data/contactPlans.js'
 import { MyCreditsSummary } from '../components/credits/MyCreditsSummary.jsx'
 import { CreditsUsageBar } from '../components/credits/CreditsUsageBar.jsx'
 import { CreditsStatCard } from '../components/credits/CreditsStatCard.jsx'
 import { CreditsTransferChat } from '../components/credits/CreditsTransferChat.jsx'
-import { CreditTopUpPanel } from '../components/credits/CreditTopUpPanel.jsx'
 import { notifyCreditsChanged, useMyCredits } from '../hooks/useMyCredits.js'
 
 const TABS = [
@@ -50,9 +48,6 @@ export default function CajaCreditosPage() {
   const [ledger, setLedger] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
-  const [busy, setBusy] = useState(false)
-  const [clientError, setClientError] = useState(null)
-
   const eligibleUsers = useMemo(() => users.filter(isCreditEligibleUser), [users])
 
   const managers = useMemo(
@@ -116,27 +111,13 @@ export default function CajaCreditosPage() {
     void loadAll()
   }, [loadAll])
 
-  async function handleApplyPlan() {
-    if (!companyId) return
-    setClientError(null)
-    setBusy(true)
-    try {
-      await applyPlanWalletCredits(companyId)
-      await loadAll()
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e)
-      if (msg.toLowerCase().includes('ya fue acreditado')) {
-        setClientError(msg)
-      } else {
-        setError(msg)
-      }
-    } finally {
-      setBusy(false)
-    }
-  }
+  const [waUsage, setWaUsage] = useState(null)
+  useEffect(() => {
+    if (!companyId || !isGerente) return
+    fetchWhatsAppUsage(companyId).then(setWaUsage).catch(() => {})
+  }, [companyId, isGerente])
 
   const total = wallet?.total_balance ?? 0
-  const planCreditsPerCycle = planContactCredits(wallet?.plan, wallet?.plan_contact_credits)
 
   const assignedToManagers = useMemo(() => {
     if (!isGerente) return 0
@@ -170,6 +151,14 @@ export default function CajaCreditosPage() {
     <>
       <PageHeader title="Créditos de contacto" description={pageDescription} />
 
+      {waUsage?.over_fair_use ? (
+        <p className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+          Este mes {Math.round(waUsage.share * 100)}% de tus secuencias usaron WhatsApp con celular revelado
+          (uso razonable del plan: hasta {Math.round(waUsage.fair_use_ratio * 100)}%). Si necesitás más WhatsApp,
+          te conviene un plan mayor; escribinos y lo vemos.
+        </p>
+      ) : null}
+
       <nav
         className="mb-6 flex gap-1 overflow-x-auto border-b border-nx-border pb-px"
         aria-label="Secciones de créditos"
@@ -200,12 +189,6 @@ export default function CajaCreditosPage() {
 
       {tab === 'gestion' ? (
         <div className="space-y-8">
-          <CreditTopUpPanel
-            availableBalance={
-              isGerente ? directorAvailable : myCreditsAvailable ?? myAvailable
-            }
-          />
-
           {showMyCredits && !myCreditsLoading && !ctxLoading ? (
             <section className="rounded-2xl border border-nx-border bg-white p-5 shadow-sm shadow-nx-ink/5">
               <MyCreditsSummary
@@ -258,36 +241,10 @@ export default function CajaCreditosPage() {
                 </p>
                 {total < 1 ? (
                   <p className="mt-3 text-sm text-nx-ink">
-                    El pool está en 0. Usá <strong>Recargar créditos</strong> arriba o pedile a Nexus Support.
+                    El pool está en 0. Pedile a Nexus Support o a operaciones que acrediten créditos.
                   </p>
                 ) : null}
               </div>
-
-              <details className="group mt-5">
-                <summary className="cursor-pointer list-none text-sm font-medium text-nx-ink transition [&::-webkit-details-marker]:hidden">
-                  <span className="inline-flex items-center gap-2">
-                    <span className="text-nx-brand transition-transform group-open:rotate-90">▸</span>
-                    Acreditación del plan (backup)
-                  </span>
-                </summary>
-                <div className="mt-3 max-w-lg space-y-3 rounded-xl border border-nx-border bg-[#FAFAF8] p-4">
-                  <p className="text-sm font-semibold text-nx-ink">
-                    {wallet.plan_label || 'Starter'} — {formatContactCredits(planCreditsPerCycle)} / ciclo
-                  </p>
-                  {wallet.plan_description ? (
-                    <p className="text-sm text-nx-ink">{wallet.plan_description}</p>
-                  ) : null}
-                  <button
-                    type="button"
-                    disabled={busy || !companyId}
-                    onClick={() => void handleApplyPlan()}
-                    className="rounded-lg border border-nx-border bg-white px-3 py-2 text-xs font-medium text-nx-ink hover:bg-nx-card-muted disabled:opacity-50"
-                  >
-                    Acreditar cupo del plan al pool
-                  </button>
-                  {clientError ? <p className="text-xs font-medium text-red-700">{clientError}</p> : null}
-                </div>
-              </details>
             </section>
           ) : null}
 
@@ -306,7 +263,6 @@ export default function CajaCreditosPage() {
               myUserId={myUserId}
               peers={eligibleUsers}
               myAvailable={directorAvailable}
-              disabled={busy}
               onTransferred={loadAll}
               title="Asignar créditos al equipo"
               description="Desde el pool sin asignar. Elegí cualquier SDR o Manager, escribí el monto y enviá."
@@ -324,7 +280,6 @@ export default function CajaCreditosPage() {
               myUserId={myUserId}
               peers={transferPeers}
               myAvailable={myAvailable}
-              disabled={busy}
               onTransferred={loadAll}
             />
           ) : null}

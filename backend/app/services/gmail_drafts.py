@@ -23,12 +23,23 @@ GMAIL_PROFILE_URL = "https://gmail.googleapis.com/gmail/v1/users/me/profile"
 CALENDAR_LIST_URL = "https://www.googleapis.com/calendar/v3/users/me/calendarList"
 
 
-def _rfc822_raw(*, to_addr: str, subject: str, body: str) -> str:
+def _rfc822_raw(
+    *,
+    to_addr: str,
+    subject: str,
+    body: str,
+    in_reply_to: str | None = None,
+    references: str | None = None,
+) -> str:
     from app.services.outbound_text_normalize import normalize_outbound_email_body
 
     msg = EmailMessage()
     msg["To"] = to_addr
     msg["Subject"] = subject
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+    if references:
+        msg["References"] = references
     msg.set_content(normalize_outbound_email_body(body))
     raw_bytes = msg.as_bytes()
     return base64.urlsafe_b64encode(raw_bytes).decode("utf-8").rstrip("=")
@@ -192,6 +203,7 @@ def _resolve_google_oauth_row(
 
 
 def _probe_google_token(token: str, *, for_calendar: bool) -> bool:
+    """False si el token no sirve para esa API (vencido o sin scopes de Gmail/Calendar)."""
     with httpx.Client(timeout=20.0) as client:
         if for_calendar:
             res = client.get(
@@ -201,7 +213,8 @@ def _probe_google_token(token: str, *, for_calendar: bool) -> bool:
             )
         else:
             res = client.get(GMAIL_PROFILE_URL, headers={"Authorization": f"Bearer {token}"})
-    return res.status_code != 401
+    # 401 = vencido; 403 = conectó Google sin permiso de Gmail/Calendar (solo email/openid).
+    return res.status_code not in (401, 403)
 
 
 def get_valid_google_oauth_connection(
@@ -218,29 +231,38 @@ def get_valid_google_oauth_connection(
     row = _resolve_google_oauth_row(db, company_id, user_id, for_calendar=for_calendar)
     access = decrypt_secret(row.access_token_encrypted)
     refresh = _get_refresh_token(db, company_id, user_id)
+    label = "Google Calendar" if for_calendar else "Gmail"
+
+    def _accept(token: str) -> tuple[str, ConnectedAccount]:
+        live_row = _resolve_google_oauth_row(db, company_id, user_id, for_calendar=for_calendar)
+        if live_row.status != IntegrationStatus.connected.value:
+            _heal_google_rows_connected(db, company_id, user_id)
+            db.commit()
+        return token, live_row
 
     if not access:
         if not refresh:
             raise ValueError("No hay access/refresh token de Google. Reconectá Google en Integraciones.")
         access = _refresh_access_token(db, company_id, user_id, refresh)
-        row = _resolve_google_oauth_row(db, company_id, user_id, for_calendar=for_calendar)
-        return access, row
+        if _probe_google_token(access, for_calendar=for_calendar):
+            return _accept(access)
+        raise RuntimeError(
+            f"{label} no tiene permiso de Google. Volvé a conectar Google en Integraciones."
+        )
 
-    alive = _probe_google_token(access, for_calendar=for_calendar)
-    if alive:
-        if row.status != IntegrationStatus.connected.value:
-            _heal_google_rows_connected(db, company_id, user_id)
-            db.commit()
-        return access, row
+    if _probe_google_token(access, for_calendar=for_calendar):
+        return _accept(access)
 
     if refresh:
         access = _refresh_access_token(db, company_id, user_id, refresh)
-        row = _resolve_google_oauth_row(db, company_id, user_id, for_calendar=for_calendar)
-        return access, row
+        if _probe_google_token(access, for_calendar=for_calendar):
+            return _accept(access)
+        raise RuntimeError(
+            f"{label} no tiene permiso de Google. Volvé a conectar Google en Integraciones."
+        )
 
-    label = "Google Calendar" if for_calendar else "Gmail"
     raise RuntimeError(
-        f"{label} rechazó el token (401) y no hay refresh token guardado. "
+        f"{label} rechazó el token y no hay refresh token guardado. "
         "Reconectá Google en Integraciones.",
     )
 
@@ -278,9 +300,36 @@ def get_valid_google_calendar_connection(
     )
 
 
-def _post_draft(access_token: str, *, to_addr: str, subject: str, body: str) -> dict[str, Any]:
-    raw = _rfc822_raw(to_addr=to_addr, subject=subject, body=body)
-    payload = {"message": {"raw": raw}}
+def _post_draft(
+    access_token: str,
+    *,
+    to_addr: str,
+    subject: str,
+    body: str,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    in_reply_to: str | None = None
+    references: str | None = None
+    if thread_id:
+        from app.services.gmail_send import thread_reply_context, thread_reply_subject
+
+        with httpx.Client(timeout=45.0) as client:
+            in_reply_to, references, original_subject = thread_reply_context(
+                client, access_token, thread_id
+            )
+        if in_reply_to:
+            subject = thread_reply_subject(original_subject, subject)
+    raw = _rfc822_raw(
+        to_addr=to_addr,
+        subject=subject,
+        body=body,
+        in_reply_to=in_reply_to,
+        references=references,
+    )
+    message: dict[str, Any] = {"raw": raw}
+    if thread_id:
+        message["threadId"] = thread_id
+    payload = {"message": message}
     with httpx.Client(timeout=45.0) as client:
         res = client.post(
             GMAIL_DRAFTS_URL,
@@ -301,19 +350,30 @@ def create_draft_for_user(
     to_addr: str,
     subject: str,
     body: str,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Crea un borrador real en Gmail.
+    Con ``thread_id`` el borrador queda en ese hilo (threadId + In-Reply-To + References).
     Devuelve dict con draft_id, message_id, gmail_web_link, thread_id.
     """
     access, _row = get_valid_gmail_connection(db, company_id=company_id, user_id=user_id)
+    tid = (thread_id or "").strip() or None
 
-    result = _post_draft(access, to_addr=to_addr.strip(), subject=subject, body=body)
+    try:
+        result = _post_draft(access, to_addr=to_addr.strip(), subject=subject, body=body, thread_id=tid)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if not tid or status not in (400, 404):
+            raise
+        logger.warning("Gmail draft: hilo %s no disponible (HTTP %s), se crea fuera del hilo", tid, status)
+        tid = None
+        result = _post_draft(access, to_addr=to_addr.strip(), subject=subject, body=body)
     if result.get("_unauthorized"):
         refresh = decrypt_secret(_row.refresh_token_encrypted)
         if refresh:
             access = _refresh_access_token(db, company_id, user_id, refresh)
-            result = _post_draft(access, to_addr=to_addr.strip(), subject=subject, body=body)
+            result = _post_draft(access, to_addr=to_addr.strip(), subject=subject, body=body, thread_id=tid)
 
     if result.get("_unauthorized"):
         refresh = decrypt_secret(_row.refresh_token_encrypted)

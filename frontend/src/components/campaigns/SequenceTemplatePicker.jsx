@@ -7,8 +7,7 @@ import {
 import { CHANNEL_LABELS } from '../../utils/campaignChannels.js'
 import { SEQUENCE_TOUCH_DAYS } from '../../utils/sequenceUi.js'
 
-const CHANNELS = ['email', 'linkedin', 'whatsapp']
-const FOLLOWUP_CHANNELS = ['auto', ...CHANNELS]
+const CHANNELS = ['email', 'linkedin', 'whatsapp', 'call']
 const MAX_TOUCHES = SEQUENCE_TOUCH_DAYS.length
 
 /** Colores de marca de cada app. */
@@ -16,37 +15,34 @@ const CHANNEL_DOT = {
   email: 'bg-[#EA4335]',
   linkedin: 'bg-[#0A66C2]',
   whatsapp: 'bg-[#25D366]',
+  call: 'bg-violet-600',
 }
 
 const CHANNEL_SELECTED = {
   email: 'border-[#EA4335] bg-[#EA4335]/10 text-nx-ink',
   linkedin: 'border-[#0A66C2] bg-[#0A66C2]/10 text-nx-ink',
   whatsapp: 'border-[#25D366] bg-[#25D366]/10 text-nx-ink',
+  call: 'border-violet-500 bg-violet-50 text-nx-ink',
 }
 
 function channelLabel(ch) {
   return CHANNEL_LABELS[String(ch || '').toLowerCase()] || ch
 }
 
-function followupLabel(ch) {
-  if (ch === 'auto') return 'Automático (mejor disponible)'
-  return channelLabel(ch)
-}
-
 function defaultDraftSteps(count = MAX_TOUCHES) {
   const n = Math.min(MAX_TOUCHES, Math.max(1, Number(count) || MAX_TOUCHES))
-  const base = { 1: 'email', 4: 'linkedin', 7: 'whatsapp', 10: 'email', 13: 'linkedin', 16: 'whatsapp', 19: 'email' }
+  const base = { 1: 'email', 4: 'linkedin', 7: 'email', 10: 'whatsapp', 13: 'linkedin', 16: 'email', 19: 'whatsapp' }
   return SEQUENCE_TOUCH_DAYS.slice(0, n).map((day) => ({ day, channel: base[day] || 'email' }))
 }
 
-function planFromTemplate(t, campaignFollowupEnabled = true) {
+function planFromTemplate(t) {
   return {
     template_id: t.template_id,
     template_name: t.name,
     mode: t.mode,
     steps: (t.steps || []).map((s) => ({ day: s.day, channel: s.channel })),
     follow_up: {
-      enabled: Boolean(campaignFollowupEnabled),
+      enabled: false,
       channel: t.follow_up?.channel || 'auto',
     },
   }
@@ -154,14 +150,13 @@ function TemplateCard({ t, selected, onSelect, onDelete }) {
 /**
  * Selector de plantilla de secuencia + editor "crear nueva".
  * Personalizada: 1–7 toques (cadencia Nexus) + canal por toque.
- * Follow-up: solo canal si la campaña tiene follow-up activo (pregunta única en ICP).
+ * Follow-up post-secuencia se dispara manualmente desde Pipeline (no por campaña).
  *
  * @param {{
  *   companyId: number,
  *   value: object | null,
  *   onChange: (plan: object | null) => void,
  *   allowedChannels?: string[],
- *   campaignFollowupEnabled?: boolean,
  * }} props
  */
 export function SequenceTemplatePicker({
@@ -169,7 +164,6 @@ export function SequenceTemplatePicker({
   value,
   onChange,
   allowedChannels = [],
-  campaignFollowupEnabled = true,
 }) {
   const [templates, setTemplates] = useState([])
   const [loading, setLoading] = useState(false)
@@ -178,7 +172,6 @@ export function SequenceTemplatePicker({
   const [editing, setEditing] = useState(false)
   const [draftName, setDraftName] = useState('')
   const [draftSteps, setDraftSteps] = useState(() => defaultDraftSteps(MAX_TOUCHES))
-  const [draftFollowUpChannel, setDraftFollowUpChannel] = useState('auto')
   const [savingTpl, setSavingTpl] = useState(false)
 
   const selectedId = value?.template_id ?? (value ? '__custom__' : 'nexus_3_li_email_wa')
@@ -209,25 +202,9 @@ export function SequenceTemplatePicker({
       templates.find((t) => t.template_id === 'nexus_3_li_email_wa') ||
       templates.find((t) => t.template_id === 'nexus_7') ||
       templates[0]
-    if (preferred) onChange(planFromTemplate(preferred, campaignFollowupEnabled))
+    if (preferred) onChange(planFromTemplate(preferred))
     // eslint-disable-next-line react-hooks/exhaustive-deps -- solo al cargar plantillas sin valor
   }, [templates, value])
-
-  // Sync follow_up.enabled con la pregunta única del ICP (evitar loop con onChange inline).
-  useEffect(() => {
-    if (!value || typeof value !== 'object') return
-    const enabled = Boolean(campaignFollowupEnabled)
-    const current = Boolean(value.follow_up?.enabled)
-    if (current === enabled) return
-    onChange({
-      ...value,
-      follow_up: {
-        enabled,
-        channel: value.follow_up?.channel || 'auto',
-      },
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- solo reaccionar al toggle del ICP
-  }, [campaignFollowupEnabled])
 
   const allowedSet = useMemo(
     () => new Set((allowedChannels || []).map((c) => String(c).toLowerCase())),
@@ -238,50 +215,61 @@ export function SequenceTemplatePicker({
     if (allowedSet.size === 0) return []
     const missing = new Set()
     for (const s of draftSteps) {
-      if (!allowedSet.has(s.channel)) missing.add(s.channel)
+      if (s.channel !== 'call' && !allowedSet.has(s.channel)) missing.add(s.channel)
     }
     return [...missing]
   }, [draftSteps, allowedSet])
 
   function selectTemplate(t) {
     setEditing(false)
-    onChange(planFromTemplate(t, campaignFollowupEnabled))
+    onChange(planFromTemplate(t))
+  }
+
+  function buildPlanFromSteps(steps, templateId = null, name = null) {
+    return {
+      template_id: templateId,
+      template_name: name || draftName.trim() || 'Secuencia personalizada',
+      mode: 'fixed',
+      steps: steps.map((s) => ({ day: s.day, channel: s.channel })),
+      follow_up: {
+        enabled: false,
+        channel: 'auto',
+      },
+    }
   }
 
   function startEditor() {
     const base = value && value.template_id == null ? value : null
     setDraftName(base?.template_name && base.template_name !== 'Secuencia personalizada' ? base.template_name : '')
-    setDraftSteps(base?.steps?.length ? base.steps.map((s) => ({ ...s })) : defaultDraftSteps(MAX_TOUCHES))
-    setDraftFollowUpChannel(base?.follow_up?.channel || 'auto')
+    const steps = base?.steps?.length ? base.steps.map((s) => ({ ...s })) : defaultDraftSteps(MAX_TOUCHES)
+    setDraftSteps(steps)
     setEditing(true)
+    // Al abrir el editor, el plan custom queda activo (no la plantilla con 2 LinkedIn).
+    onChange(buildPlanFromSteps(steps, null))
   }
 
   function setTouchCount(n) {
     const count = Math.min(MAX_TOUCHES, Math.max(1, Number(n) || 1))
     setDraftSteps((prev) => {
-      const next = defaultDraftSteps(count)
-      return next.map((s, i) => ({
+      const next = defaultDraftSteps(count).map((s, i) => ({
         day: s.day,
         channel: prev[i]?.channel || s.channel,
       }))
+      onChange(buildPlanFromSteps(next, null))
+      return next
     })
   }
 
   function setStepChannel(day, channel) {
-    setDraftSteps((prev) => prev.map((s) => (s.day === day ? { ...s, channel } : s)))
+    setDraftSteps((prev) => {
+      const next = prev.map((s) => (s.day === day ? { ...s, channel } : s))
+      onChange(buildPlanFromSteps(next, null))
+      return next
+    })
   }
 
   function buildDraftPlan(templateId = null, name = null) {
-    return {
-      template_id: templateId,
-      template_name: name || draftName.trim() || 'Secuencia personalizada',
-      mode: 'fixed',
-      steps: draftSteps.map((s) => ({ day: s.day, channel: s.channel })),
-      follow_up: {
-        enabled: Boolean(campaignFollowupEnabled),
-        channel: campaignFollowupEnabled ? draftFollowUpChannel || 'auto' : 'auto',
-      },
-    }
+    return buildPlanFromSteps(draftSteps, templateId, name)
   }
 
   function useWithoutSaving() {
@@ -302,12 +290,12 @@ export function SequenceTemplatePicker({
         mode: 'fixed',
         steps: draftSteps.map((s) => ({ day: s.day, channel: s.channel })),
         follow_up: {
-          enabled: Boolean(campaignFollowupEnabled),
-          channel: campaignFollowupEnabled ? draftFollowUpChannel || 'auto' : 'auto',
+          enabled: false,
+          channel: 'auto',
         },
       })
       await load()
-      onChange(planFromTemplate(created, campaignFollowupEnabled))
+      onChange(planFromTemplate(created))
       setEditing(false)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -323,7 +311,7 @@ export function SequenceTemplatePicker({
       await deleteSequenceTemplate(companyId, numericId)
       if (selectedId === t.template_id) {
         const fallback = templates.find((x) => x.template_id === 'nexus_7')
-        if (fallback) onChange(planFromTemplate(fallback, campaignFollowupEnabled))
+        if (fallback) onChange(planFromTemplate(fallback))
       }
       await load()
     } catch (e) {
@@ -466,30 +454,24 @@ export function SequenceTemplatePicker({
             ))}
           </div>
 
-          {campaignFollowupEnabled ? (
-            <div className="border-t border-nx-border pt-3">
-              <p className="text-xs font-medium text-nx-ink">Canal del follow-up</p>
-              <p className="mt-0.5 text-[11px] text-nx-subtle">
-                El follow-up está activo en la campaña (pregunta del ICP). Elegí el canal de recontacto.
-              </p>
-              <select
-                className="mt-2 rounded-lg border border-nx-border bg-white px-2 py-1.5 text-xs text-nx-ink focus:border-nx-brand focus:outline-none"
-                value={draftFollowUpChannel}
-                onChange={(e) => setDraftFollowUpChannel(e.target.value)}
-              >
-                {FOLLOWUP_CHANNELS.map((ch) => (
-                  <option key={ch} value={ch}>
-                    {followupLabel(ch)}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : null}
-
           {draftWarnings.length > 0 ? (
             <p className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-[11px] text-zinc-800">
-              Ojo: usás {draftWarnings.map(channelLabel).join(', ')} pero no está en los canales permitidos de
-              la campaña. Si el canal no está disponible en un prospecto, Nexus remapea a un canal habilitado.
+              {draftWarnings.map(channelLabel).join(', ')} no está en los canales conectados de la campaña: esos
+              toques se pasan a un canal habilitado.
+            </p>
+          ) : null}
+
+          {draftSteps.some((s) => s.channel === 'call') ? (
+            <p className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-[11px] text-zinc-800">
+              Las llamadas las hacés vos: ese día te queda la tarea en Llamadas (Centro de outreach) con el teléfono
+              y un guion. Si el prospecto no tiene teléfono, ese toque se saltea.
+            </p>
+          ) : null}
+
+          {draftSteps.slice(0, 2).some((s) => s.channel === 'whatsapp') ? (
+            <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900">
+              Tip: WhatsApp rinde más después de un primer contacto por email o LinkedIn. Probá moverlo al toque 3
+              o más adelante: la persona ya te tiene ubicado y responde mejor.
             </p>
           ) : null}
 
@@ -506,7 +488,7 @@ export function SequenceTemplatePicker({
               className="rounded-lg border border-nx-brand bg-white px-3 py-2 text-sm font-medium text-nx-brand hover:bg-nx-brand/5"
               onClick={useWithoutSaving}
             >
-              Usar sin guardar
+              Listo · usar esta secuencia
             </button>
             <button
               type="button"

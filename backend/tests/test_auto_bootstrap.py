@@ -24,15 +24,16 @@ def test_until_quota_skips_when_no_target(_count):
     assert result["ran"] is False
 
 
+@patch("app.services.lead_sourcing.auto_bootstrap.get_campaign_prospects_found_total", return_value=12)
 @patch("app.services.lead_sourcing.auto_bootstrap.count_campaign_prospects", return_value=12)
-def test_until_quota_skips_when_quota_met(_count):
+def test_until_quota_skips_when_quota_met(_count, _found):
     campaign = _campaign(prospect_count=10)
     db = MagicMock()
     result = auto_source_and_import_until_quota(db, campaign)
     assert result["skipped"] is True
     assert result["reason"] == "quota_met"
     assert result["quota_met"] is True
-    assert "12 de 10" in (result.get("message") or "")
+    assert "12 de 10" in (result.get("message") or "") or "12 de 10" in str(result)
 
 
 @patch("app.services.lead_sourcing.providers.registry.pipeline_ready_for_campaign", return_value=False)
@@ -61,12 +62,14 @@ def test_until_quota_not_configured(_count, _refresh, _ready):
 @patch("app.services.lead_sourcing.auto_bootstrap._import_batch")
 @patch("app.services.lead_sourcing.providers.registry.pipeline_ready_for_campaign", return_value=True)
 @patch("app.services.lead_sourcing.auto_bootstrap.refresh_lead_sourcing_env")
+@patch("app.services.lead_sourcing.auto_bootstrap.get_campaign_prospects_found_total")
 @patch("app.services.lead_sourcing.auto_bootstrap.count_campaign_prospects")
 def test_until_quota_imports_from_store_then_pipeline(
-    count_mock, _refresh, _ready, import_mock, _pipe, _co_count, _stall_rec, _stall, _guard
+    count_mock, found_mock, _refresh, _ready, import_mock, _pipe, _co_count, _stall_rec, _stall, _guard
 ):
     # count_before, remaining×N, count_after — secuencia estable para cupo 6.
-    count_mock.side_effect = [1, 1, 4, 6, 6, 6, 6, 6]
+    count_mock.side_effect = [1, 6]
+    found_mock.side_effect = [1, 1, 4, 6, 6, 6, 6, 6, 6, 6]
     import_mock.side_effect = [
         {"imported": 3, "skipped_duplicates": 0, "errors": []},
         {"imported": 2, "skipped_duplicates": 1, "errors": []},

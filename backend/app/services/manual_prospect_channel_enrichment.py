@@ -132,6 +132,7 @@ def format_channel_find_summary(
     # needed se acepta por compatibilidad de callers; la línea de resultado es siempre 3 canales.
     _ = needed
     show = ["email", "linkedin", "phone"]
+    filled = filled or {}
 
     if status == "searching":
         still_missing = _missing_channels(prospect) & set(show)
@@ -160,7 +161,6 @@ def format_channel_find_summary(
                 )
         return " · ".join(bits) if bits else None
 
-    filled = filled or {}
     bits = []
     for k in show:
         if k == "email":
@@ -212,6 +212,120 @@ def channels_needed_from_sequence_plan(plan: dict[str, Any] | None) -> set[str]:
     return needed
 
 
+def channels_needed_for_channel(channel: str | None) -> set[str]:
+    """L8: set mínimo de datos para un canal de toque concreto."""
+    ch = str(channel or "").strip().lower()
+    if ch == "email":
+        return {"email"}
+    if ch == "linkedin":
+        return {"linkedin"}
+    if ch in ("whatsapp", "wa", "phone"):
+        return {"phone"}
+    if ch == "call":
+        return {"phone"}
+    return set()
+
+
+def channels_needed_for_first_touch(
+    plan: dict[str, Any] | None,
+    *,
+    campaign: Any | None = None,
+) -> set[str]:
+    """L8: en kickoff solo enriquecer lo del primer toque (no todo el plan)."""
+    from app.services.campaign_sequence_channels import first_touch_channel
+
+    first = first_touch_channel(campaign)
+    if not first and isinstance(plan, dict):
+        steps = plan.get("steps") or []
+        if steps and isinstance(steps[0], dict):
+            first = str(steps[0].get("channel") or "").strip().lower()
+    needed = channels_needed_for_channel(first)
+    if needed:
+        return needed
+    # Fallback conservador: plan completo (mejor enriquecer de más que bloquear kickoff).
+    return channels_needed_from_sequence_plan(plan)
+
+
+def apply_whatsapp_channel_gate(
+    needed: set[str],
+    *,
+    campaign: Any | None = None,
+    allow_mobile: bool | None = None,
+) -> set[str]:
+    """L2: sin WhatsApp en la campaña, nunca pedir enrich de teléfono/móvil."""
+    out = set(needed)
+    if allow_mobile is None:
+        if campaign is None:
+            return out
+        from app.services.campaign_sequence_channels import campaign_requires_whatsapp
+
+        allow_mobile = campaign_requires_whatsapp(campaign)
+    if not allow_mobile:
+        out.discard("phone")
+        out.discard("whatsapp")
+        out.discard("wa")
+    return out
+
+
+def apply_linkedin_channel_gate(
+    needed: set[str],
+    *,
+    campaign: Any | None = None,
+    allow_linkedin: bool | None = None,
+) -> set[str]:
+    """Espejo L2 WA: sin LinkedIn en la campaña/plan, no pedir URL LI (Brave/Prospeo)."""
+    out = set(needed)
+    if allow_linkedin is None:
+        if campaign is None:
+            return out
+        from app.services.campaign_sequence_channels import campaign_requires_linkedin
+
+        allow_linkedin = campaign_requires_linkedin(campaign)
+    if not allow_linkedin:
+        out.discard("linkedin")
+    return out
+
+
+def apply_progressive_mobile_gate(
+    needed: set[str],
+    *,
+    campaign: Any | None = None,
+    sequence_plan: dict[str, Any] | None = None,
+    force_mobile: bool = False,
+) -> set[str]:
+    """
+    L1: en kickoff/activación no pedir teléfono solo porque el plan tiene WA más adelante.
+
+    Se pide phone ahora solo si:
+    - force_mobile (re-enrich explícito),
+    - campaña solo-WA, o
+    - el primer toque es WhatsApp.
+    """
+    out = set(needed)
+    if force_mobile:
+        return out
+    if "phone" not in out and "whatsapp" not in out and "wa" not in out:
+        return out
+    from app.services.campaign_sequence_channels import (
+        campaign_is_whatsapp_only,
+        first_touch_channel,
+    )
+
+    if campaign_is_whatsapp_only(campaign):
+        return out
+    first = first_touch_channel(campaign)
+    if not first and isinstance(sequence_plan, dict):
+        steps = sequence_plan.get("steps") or []
+        if steps and isinstance(steps[0], dict):
+            first = str(steps[0].get("channel") or "").strip().lower()
+    if first in ("whatsapp", "wa", "phone"):
+        return out
+    out.discard("phone")
+    out.discard("whatsapp")
+    out.discard("wa")
+    return out
+
+
 def _strip_masked_phones(prospect: Prospect) -> None:
     """Quita enmascarados y fijos/no-móviles que no sirven para WhatsApp."""
     from app.services.whatsapp_phone_validation import sanitize_whatsapp_mobile
@@ -237,19 +351,44 @@ def _resolve_person_with_full_mobile(
     *,
     need_phone: bool = False,
     need_email: bool = False,
+    wa_only_sequence: bool = False,
 ) -> dict[str, Any]:
     """Si hay person_id y faltan canales, enrich-person (móvil completo / mail)."""
     from app.services.lead_sourcing.providers.prospeo_mvp import enrich_person_by_id
-    from app.services.lead_sourcing.prospeo_phone import merge_contact_channels
+    from app.services.lead_sourcing.prospeo_phone import (
+        decide_enrich_mobile,
+        merge_contact_channels,
+        person_has_usable_mobile,
+    )
+
+    # D: si search ya trajo móvil WA usable, no pagar enrich_mobile.
+    if person_has_usable_mobile(person) and not need_email:
+        preview = merge_contact_channels(person)
+        has_email = bool((preview.get("email") or "").strip()) and "@" in (
+            preview.get("email") or ""
+        )
+        if not need_email or has_email:
+            return person
 
     preview = merge_contact_channels(person)
-    has_phone = bool(preview.get("phone"))
-    has_email = bool((preview.get("email") or "").strip())
-    want_phone = bool(need_phone) and not has_phone
+    # Solo WhatsApp móvil cuenta como "ya tiene phone" (fijo no sirve para WA).
+    has_phone = person_has_usable_mobile(person)
+    has_email = bool((preview.get("email") or "").strip()) and "@" in (
+        preview.get("email") or ""
+    )
     want_email = bool(need_email) and not has_email
-    # Compat: sin flags explícitos, si falta phone → profundizar (como antes).
+    raw_want_phone = bool(need_phone) and not has_phone
     if not need_phone and not need_email and not has_phone:
-        want_phone = True
+        raw_want_phone = True
+    # L3: si el prospecto ya no necesita email (need_email=False), el mail está
+    # resuelto en CRM aunque el hit de search no lo traiga → permitir móvil.
+    email_ok_for_mobile = True if (has_email or not need_email) else False
+    want_phone = decide_enrich_mobile(
+        person,
+        want_mobile=raw_want_phone,
+        has_usable_email=email_ok_for_mobile,
+        wa_only_sequence=wa_only_sequence,
+    )
     if not want_phone and not want_email:
         return person
 
@@ -264,22 +403,13 @@ def _resolve_person_with_full_mobile(
         _logger.info("enrich-person for full mobile failed id=%s: %s", pid, exc)
         detailed = {}
 
+    # D: un solo intento pago (sin segundo enrich_mobile fallback).
     det_ch = merge_contact_channels(detailed) if isinstance(detailed, dict) else {}
-    if want_phone and not det_ch.get("phone"):
-        # Reintento sin only_verified_mobile, pero sí pidiendo revelar móvil.
-        try:
-            fallback = enrich_person_by_id(pid, require_mobile=False, enrich_mobile=True) or {}
-        except Exception as exc:  # noqa: BLE001
-            _logger.info("enrich-person fallback failed id=%s: %s", pid, exc)
-            fallback = {}
-        if isinstance(fallback, dict) and fallback:
-            fb_ch = merge_contact_channels(fallback)
-            if fb_ch.get("phone") or fb_ch.get("email") or not det_ch:
-                detailed = fallback
-                det_ch = fb_ch
-
     if isinstance(detailed, dict) and detailed and (
-        det_ch.get("phone") or det_ch.get("email") or det_ch.get("linkedin_url")
+        det_ch.get("phone")
+        or det_ch.get("whatsapp_number")
+        or det_ch.get("email")
+        or det_ch.get("linkedin_url")
     ):
         return detailed
     return person
@@ -497,17 +627,25 @@ def _try_prospeo_search_person(
     if len(matched) > 1 and not company_raw:
         return {}
 
+    # D: preferir hit con móvil gratis del search.
+    from app.services.lead_sourcing.prospeo_phone import (
+        person_has_usable_mobile,
+        search_mobile_sort_key,
+    )
+
+    matched.sort(key=search_mobile_sort_key)
     best = matched[0]
+    # D: search ya trajo móvil completo → no pagar enrich solo por phone.
+    if person_has_usable_mobile(best) and need_phone:
+        return best
+
     pid = str(best.get("person_id") or best.get("id") or "").strip()
     if pid:
         try:
             detailed = enrich_person_by_id(pid, require_mobile=bool(need_phone))
             if isinstance(detailed, dict) and detailed:
                 return detailed
-            if need_phone:
-                detailed = enrich_person_by_id(pid, require_mobile=False, enrich_mobile=True)
-                if isinstance(detailed, dict) and detailed:
-                    return detailed
+            # D: sin segundo enrich_mobile pago si el primero falló.
         except Exception as exc:  # noqa: BLE001
             _logger.info(
                 "manual enrich person-id failed prospect=%s id=%s: %s",
@@ -551,6 +689,25 @@ def _try_prospeo_enrich(
         _ensure_company_website(prospect, max_seconds=6.0)
 
     person: dict[str, Any] = {}
+    from app.services.lead_sourcing.prospeo_phone import (
+        decide_enrich_mobile,
+        prospect_has_usable_whatsapp_mobile,
+    )
+
+    do_mobile = False
+    if "phone" in missing and not prospect_has_usable_whatsapp_mobile(prospect):
+        # L3: sin email no pedimos móvil acá (ensure_whatsapp_mobile / WA-only lo fuerza).
+        has_email = bool(anchor_email) and "@" in anchor_email
+        stub = {
+            "email": {"email": anchor_email, "revealed": True} if has_email else None,
+            "mobile": {"mobile": anchor_phone} if anchor_phone else None,
+        }
+        do_mobile = decide_enrich_mobile(
+            {k: v for k, v in stub.items() if v},
+            want_mobile=True,
+            has_usable_email=has_email,
+            wa_only_sequence=False,
+        )
     try:
         person = enrich_person_record(
             first_name=first,
@@ -562,8 +719,8 @@ def _try_prospeo_enrich(
             job_title=(getattr(prospect, "role", None) or "").strip() or None,
             email=anchor_email or None,
             mobile=anchor_phone or None,
-            enrich_mobile=("phone" in missing),
-            require_mobile=("phone" in missing),
+            enrich_mobile=do_mobile,
+            require_mobile=do_mobile,
         )
     except Exception as exc:  # noqa: BLE001
         _logger.info("manual enrich prospeo failed prospect=%s: %s", prospect.id, exc)
@@ -801,6 +958,92 @@ def _try_brave_email(prospect: Prospect, *, variant: int = 0) -> dict[str, Any]:
     return {}
 
 
+_PHONE_IN_TEXT_RE = re.compile(r"\+?\d[\d\s().\-]{7,18}\d")
+
+
+def _try_brave_phone(prospect: Prospect) -> dict[str, Any]:
+    """Celular publicado en la web en el mismo resultado que el nombre de la persona."""
+    from app.services.lead_sourcing.providers.base import ProviderAPIError
+    from app.services.lead_sourcing.providers.web_search_backends import search_web
+    from app.services.whatsapp_phone_validation import sanitize_whatsapp_mobile
+
+    name = (prospect.name or "").strip()
+    if not name_is_searchable(name):
+        return {}
+    company = (prospect.company_name or "").strip()
+    if company in {"—", "-"}:
+        company = ""
+    query = f'"{name}"' + (f' "{company}"' if company else "") + " whatsapp OR celular OR móvil"
+    try:
+        hits = search_web(query, limit=8, provider="manual_prospect_enrich_phone")
+    except ProviderAPIError as exc:
+        _logger.info("manual enrich brave-phone skipped prospect=%s: %s", prospect.id, exc)
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        _logger.info("manual enrich brave-phone failed prospect=%s: %s", prospect.id, exc)
+        return {}
+
+    name_l = _norm_name(name)
+    for url, title, snippet in hits:
+        blob = f"{title} {snippet}"
+        if not _names_match(name, title) and name_l not in _norm_name(blob):
+            continue
+        for raw in _PHONE_IN_TEXT_RE.findall(snippet or ""):
+            mobile = sanitize_whatsapp_mobile(re.sub(r"[^\d+]", "", raw))
+            if mobile:
+                return {"phone": mobile, "source": "brave", "url": url}
+    return {}
+
+
+def _try_free_sources(prospect: Prospect, missing: set[str]) -> dict[str, Any]:
+    """Cascada sin costo de Prospeo: sitio de la empresa y después búsqueda web.
+
+    Lo que se encuentra acá queda marcado como «sin verificar» (email_source / phone_source).
+    """
+    from app.services.lead_sourcing.company_site_contacts import find_contacts_on_company_site
+
+    filled: dict[str, Any] = {}
+    want = set(missing) & {"email", "phone"}
+    if not want:
+        return filled
+
+    site = (getattr(prospect, "company_website", None) or "").strip()
+    if site:
+        try:
+            got = find_contacts_on_company_site(site, person_name=prospect.name or "", want=want)
+        except Exception as exc:  # noqa: BLE001
+            _logger.info("manual enrich website skipped prospect=%s: %s", getattr(prospect, "id", None), exc)
+            got = {}
+        if got.get("email") and "email" in want:
+            prospect.email = got["email"]
+            prospect.email_source = "website"
+            filled["email"] = got["email"]
+        if got.get("phone") and "phone" in want:
+            _set_found_phone(prospect, got["phone"], source="website")
+            filled["phone"] = got["phone"]
+
+    if "email" in want and "email" not in filled:
+        brave_em = _try_brave_email(prospect, variant=0)
+        if brave_em.get("email"):
+            prospect.email_source = "brave"
+            filled["email"] = brave_em["email"]
+
+    if "phone" in want and "phone" not in filled:
+        brave_ph = _try_brave_phone(prospect)
+        if brave_ph.get("phone"):
+            _set_found_phone(prospect, brave_ph["phone"], source="brave")
+            filled["phone"] = brave_ph["phone"]
+    return filled
+
+
+def _set_found_phone(prospect: Prospect, phone: str, *, source: str) -> None:
+    if not (getattr(prospect, "phone", None) or "").strip():
+        prospect.phone = phone
+    if not (getattr(prospect, "whatsapp", None) or "").strip():
+        prospect.whatsapp = phone
+    prospect.phone_source = source
+
+
 def _seconds_left(deadline_at: Any | None) -> float | None:
     if deadline_at is None:
         return None
@@ -824,6 +1067,10 @@ def enrich_missing_channels(
     needed_channels: Iterable[str] | None = None,
     sequence_plan: dict[str, Any] | None = None,
     deadline_at: Any | None = None,
+    campaign: Any | None = None,
+    allow_mobile: bool | None = None,
+    force_mobile: bool = False,
+    first_touch_only: bool = False,
 ) -> dict[str, Any]:
     """
     Completa email / LinkedIn / teléfono faltantes con alta confianza.
@@ -834,8 +1081,6 @@ def enrich_missing_channels(
     Con `deadline_at`: reintenta (Prospeo + Brave) mientras quede tiempo y falten canales.
     Sin deadline (kickoff final): 1–2 intentos cortos, sin bloquear minutos.
     """
-    del db  # reserved for future ledger / audit rows
-
     missing = _missing_channels(prospect)
     if needed_channels is not None:
         wanted = {str(c).strip().lower() for c in needed_channels if str(c).strip()}
@@ -843,27 +1088,68 @@ def enrich_missing_channels(
             wanted.add("phone")
         missing &= wanted
     elif sequence_plan is not None:
-        needed = channels_needed_from_sequence_plan(sequence_plan)
+        if first_touch_only:
+            needed = channels_needed_for_first_touch(sequence_plan, campaign=campaign)
+        else:
+            needed = channels_needed_from_sequence_plan(sequence_plan)
         if needed:
             missing &= needed
 
+    missing = apply_whatsapp_channel_gate(
+        missing, campaign=campaign, allow_mobile=allow_mobile
+    )
+    missing = apply_linkedin_channel_gate(missing, campaign=campaign)
+    missing = apply_progressive_mobile_gate(
+        missing,
+        campaign=campaign,
+        sequence_plan=sequence_plan,
+        force_mobile=force_mobile or (allow_mobile is True),
+    )
+
+    # L4: hidratar desde cache antes de gastar Prospeo/Brave.
+    cache_filled: dict[str, Any] = {}
+    if db is not None and missing:
+        try:
+            from app.services.nexus_contact_cache import hydrate_prospect_from_cache
+
+            cache_filled = hydrate_prospect_from_cache(db, prospect, missing=missing)
+            if cache_filled:
+                missing = _missing_channels(prospect) & missing
+        except Exception:  # noqa: BLE001
+            cache_filled = {}
+
     if not missing:
         return {
-            "filled": {},
+            "filled": dict(cache_filled),
             "missing_before": [],
             "missing_after": [],
             "needed": [],
-            "skipped_reason": "nothing_needed",
+            "skipped_reason": "nothing_needed" if not cache_filled else "cache_hit",
+            "from_cache": cache_filled,
         }
 
     _strip_masked_phones(prospect)
 
-    # Resolver dominio temprano: Prospeo + Brave email lo usan en la 1.ª ronda.
-    if "email" in missing and not (getattr(prospect, "company_website", None) or "").strip():
+    # Resolver dominio temprano: el sitio, Prospeo y Brave lo usan.
+    if missing & {"email", "phone"} and not (getattr(prospect, "company_website", None) or "").strip():
         _ensure_company_website(prospect, max_seconds=6.0)
 
-    before = sorted(missing)
-    filled: dict[str, Any] = {}
+    before = sorted(set(list(missing) + list(cache_filled.keys())))
+    filled: dict[str, Any] = dict(cache_filled)
+
+    # Prospeo queda último: primero sitio de la empresa y búsqueda web.
+    free_filled = _try_free_sources(prospect, missing)
+    if free_filled:
+        filled.update(free_filled)
+        missing -= set(free_filled)
+        if not missing:
+            return {
+                "filled": filled,
+                "missing_before": before,
+                "missing_after": [],
+                "needed": before,
+                "from_free_sources": free_filled,
+            }
 
     if _past_deadline(deadline_at):
         return {
@@ -964,8 +1250,10 @@ def enrich_missing_channels(
             break
 
         if "email" in missing and not _past_deadline(effective_deadline):
-            brave_em = _try_brave_email(prospect, variant=round_idx)
+            # La variante 0 ya se probó en la cascada gratis.
+            brave_em = _try_brave_email(prospect, variant=round_idx + 1)
             if brave_em.get("email"):
+                prospect.email_source = "brave"
                 filled["email"] = brave_em["email"]
                 missing.discard("email")
                 _logger.info(
@@ -1003,11 +1291,167 @@ def enrich_prospect_for_sequence_plan(
     *,
     sequence_plan: dict[str, Any] | None,
     deadline_at: Any | None = None,
+    campaign: Any | None = None,
+    first_touch_only: bool = True,
+    force_mobile: bool = False,
 ) -> dict[str, Any]:
-    """Atajo: enrich solo canales que pide el plan de secuencia."""
+    """Atajo: enrich canales del plan (por defecto solo primer toque — L8)."""
     return enrich_missing_channels(
         db,
         prospect,
         sequence_plan=sequence_plan,
         deadline_at=deadline_at,
+        campaign=campaign,
+        first_touch_only=first_touch_only and not force_mobile,
+        force_mobile=force_mobile,
+        allow_mobile=True if force_mobile else None,
     )
+
+
+_CLOSED_FOR_MOBILE = frozenset({"meeting_booked", "not_interested", "failed", "not_compatible"})
+
+
+def prospect_sequence_closed_for_mobile(prospect: Prospect) -> bool:
+    """No pagar móvil si ya respondió (pausa), agendó, dijo que no o quedó descartado."""
+    if bool(getattr(prospect, "sequence_paused", False)):
+        return True
+    return str(getattr(prospect, "status", "") or "").strip().lower() in _CLOSED_FOR_MOBILE
+
+
+def ensure_whatsapp_mobile(
+    db: Session,
+    prospect: Prospect,
+    campaign: Any | None = None,
+) -> bool:
+    """
+    L1 lazy: paga enrich móvil solo al preparar un toque WhatsApp.
+
+    L9: no gasta si ya hay celular WA.
+    L3: sin email no gasta (salvo campaña solo-WA).
+    C: no gasta si el lead no “vale” (score/engagement).
+    """
+    from app.services.campaign_sequence_channels import (
+        campaign_is_whatsapp_only,
+        campaign_requires_whatsapp,
+    )
+    from app.services.lead_sourcing.prospeo_phone import (
+        prospect_has_usable_whatsapp_mobile,
+        prospect_worth_mobile_enrich,
+    )
+    from app.services.whatsapp_phone_validation import sanitize_whatsapp_mobile
+
+    if prospect_has_usable_whatsapp_mobile(prospect):
+        return True
+    if campaign is not None and not campaign_requires_whatsapp(campaign):
+        return False
+    if prospect_sequence_closed_for_mobile(prospect):
+        return False
+
+    wa_only = campaign_is_whatsapp_only(campaign)
+    email = (getattr(prospect, "email", None) or "").strip()
+    if not wa_only and (not email or "@" not in email):
+        return False
+
+    if not prospect_worth_mobile_enrich(prospect, campaign):
+        return False
+
+    # E: hidratar móvil desde cache antes de pagar Prospeo.
+    if db is not None:
+        try:
+            from app.services.nexus_contact_cache import hydrate_prospect_from_cache
+
+            hydrate_prospect_from_cache(db, prospect, missing={"phone"})
+            if prospect_has_usable_whatsapp_mobile(prospect):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+
+    # G: lista/CRM — no pagar enrich móvil; omitir toque WA si no hay número.
+    try:
+        from app.services.manual_channel_enrich_job import is_list_or_crm_source
+
+        if is_list_or_crm_source(prospect):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+
+    result = enrich_missing_channels(
+        db,
+        prospect,
+        needed_channels={"phone"},
+        campaign=campaign,
+        allow_mobile=True,
+        force_mobile=True,
+    )
+    wa = sanitize_whatsapp_mobile(prospect.whatsapp) or sanitize_whatsapp_mobile(prospect.phone)
+    paid = "phone" not in (result.get("from_free_sources") or {}) and "phone" not in (
+        result.get("from_cache") or {}
+    )
+    if db is not None and paid:
+        try:
+            from app.services.mobile_fair_use import record_mobile_paid
+
+            record_mobile_paid(db, int(prospect.company_id))
+        except Exception:  # noqa: BLE001
+            pass
+    if db is not None and wa and paid:
+        from app.services.nexus_contact_cache import safe_upsert_from_prospect
+
+        if not (prospect.phone_source or "").strip():
+            prospect.phone_source = "prospeo"
+        safe_upsert_from_prospect(db, prospect)
+    return bool(wa)
+
+
+def ensure_channel_for_touch(
+    db: Session,
+    prospect: Prospect,
+    channel: str,
+    campaign: Any | None = None,
+) -> bool:
+    """L8: completar el dato del canal justo antes del toque (email/LI)."""
+    ch = str(channel or "").strip().lower()
+    if ch == "whatsapp":
+        return ensure_whatsapp_mobile(db, prospect, campaign)
+    needed = channels_needed_for_channel(ch)
+    if not needed:
+        return True
+    if ch == "email" and (getattr(prospect, "email", None) or "").strip() and "@" in (
+        prospect.email or ""
+    ):
+        return True
+    if ch == "linkedin" and (getattr(prospect, "linkedin_url", None) or "").strip():
+        return True
+
+    # G: lista/CRM — solo cache; sin Prospeo para canales ausentes en el import.
+    try:
+        from app.services.manual_channel_enrich_job import is_list_or_crm_source
+
+        if is_list_or_crm_source(prospect):
+            if db is not None:
+                try:
+                    from app.services.nexus_contact_cache import hydrate_prospect_from_cache
+
+                    hydrate_prospect_from_cache(db, prospect, missing=needed)
+                except Exception:  # noqa: BLE001
+                    pass
+            if ch == "email":
+                return bool((prospect.email or "").strip()) and "@" in (prospect.email or "")
+            if ch == "linkedin":
+                return bool((prospect.linkedin_url or "").strip())
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+
+    enrich_missing_channels(
+        db,
+        prospect,
+        needed_channels=needed,
+        campaign=campaign,
+        allow_mobile=(ch in ("whatsapp", "wa", "phone", "call")),
+    )
+    if ch == "email":
+        return bool((prospect.email or "").strip()) and "@" in (prospect.email or "")
+    if ch == "linkedin":
+        return bool((prospect.linkedin_url or "").strip())
+    return True

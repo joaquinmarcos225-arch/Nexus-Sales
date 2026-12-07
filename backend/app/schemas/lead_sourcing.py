@@ -91,8 +91,19 @@ class LeadCandidateRead(BaseModel):
     name: str
     company_name: str
     role: str | None = None
+    role_normalized: str | None = None
     industry: str | None = None
     country: str | None = None
+    city: str | None = None
+    company_country: str | None = Field(
+        default=None,
+        description="País de la empresa (distinto del país de la persona).",
+    )
+    geo_status: Literal["confirmed", "contradictory", "incomplete", "review"] | None = Field(
+        default=None,
+        description="Clasificación geográfica: confirmed, contradictory, incomplete o review.",
+    )
+    geo_reason: str | None = None
     email: str | None = None
     linkedin_url: str | None = None
     phone: str | None = None
@@ -116,6 +127,8 @@ class LeadCandidateRead(BaseModel):
     has_email: bool = False
     has_phone: bool = False
     has_linkedin: bool = False
+    email_verified: bool = False
+    mobile_verified: bool = False
     already_in_campaign: bool = False
     enriched_by_prospeo: bool = False
     enrichment_source: str | None = None
@@ -126,9 +139,28 @@ class LeadCandidateRead(BaseModel):
         description="Confianza del dato de contacto (Prospeo / Web Search).",
     )
     company_domain: str | None = None
+    company_size: str | None = None
+    employee_count: int | None = None
+    industry_origin: str | None = Field(
+        default=None,
+        description="Procedencia de industria: prospeo | brave | icp | uncertain.",
+    )
+    size_origin: str | None = Field(
+        default=None,
+        description="Procedencia de tamaño: prospeo | brave | icp | uncertain.",
+    )
+    source_person_id: str | None = None
+    role_match_tier: Literal["exact", "equivalent", "similar"] | None = Field(
+        default=None,
+        description="Clasificación progresiva de cargo: exacto, equivalente o similar.",
+    )
     linked_company_key: str | None = None
     visible_in_panel: bool = True
     contact_kind: Literal["person", "company_placeholder", "generic_email"] = "person"
+    company_signals: dict | None = Field(
+        default=None,
+        description="Búsquedas laborales / inversión de la empresa (Prospeo search) para señales de intención.",
+    )
 
 
 class DiscardedLeadRead(BaseModel):
@@ -187,6 +219,18 @@ class CompanyCandidateRead(BaseModel):
     enrichment_confidence: int | None = Field(default=None, ge=0, le=100)
     corporate_email: str | None = None
     company_size: str | None = None
+    industry_origin: str | None = Field(
+        default=None,
+        description="Procedencia de industria: prospeo | brave | icp | uncertain.",
+    )
+    size_origin: str | None = Field(
+        default=None,
+        description="Procedencia de tamaño: prospeo | brave | icp | uncertain.",
+    )
+    industry_status: str | None = None
+    size_status: str | None = None
+    firmographic_status: str | None = None
+    firmographic_reason: str | None = None
 
 
 class PipelineStageLogRead(BaseModel):

@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.env
+.env.*
+data/
+browser-extension/
+tests/
+*.md
+_diag*
+_tmp*
+_*.txt
+*.zip
+*.db

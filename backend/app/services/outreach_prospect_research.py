@@ -72,7 +72,7 @@ def _research_brave_escalate_enabled() -> bool:
         return False
     if explicit in ("1", "true", "yes", "on"):
         return True
-    return True  # default: escalar solo si vale la pena (ver _worth_deep_research)
+    return False  # default off: light no llama Brave salvo opt-in explícito
 
 
 def _worth_deep_research(prospect: Prospect | None, campaign: Campaign | None) -> bool:
@@ -101,8 +101,11 @@ def resolve_research_depth(
     campaign: Campaign | None = None,
 ) -> ResearchDepth:
     """
-    Investigación progresiva: solo en primer compose (día 1, sin toques previos).
-    skip → crm → light (cache/fetch) → full (Brave) solo si light vacío y vale la pena.
+    Investigación progresiva al compose.
+
+    Primer contacto (día 1, sin toques previos): light (caché + fetch, sin Brave).
+    Brief guardado: skip (reutilizar notes). Seguimiento sin brief: crm (honesto, sin web).
+    Override: NEXUS_RESEARCH_DEPTH=skip|crm|light|full. force=True → full.
     """
     env = _research_depth_env_override()
     if env is not None:
@@ -112,11 +115,10 @@ def resolve_research_depth(
     if has_stored_brief:
         return "skip"
     prior = prior_touches or []
-    if any(isinstance(t, dict) and int(t.get("day") or 0) >= 1 for t in prior):
-        return "skip"
-    if int(day) > 1:
-        return "skip"
-    return "light"
+    if day == 1 and not prior:
+        return "light"
+    del prospect, campaign  # reserved for future progressive scoring
+    return "crm"
 
 
 def _crm_only_brief(
@@ -146,17 +148,6 @@ def _collect_web_snippets(
 ) -> list[str]:
     import time
 
-    try:
-        from app.services.lead_sourcing.providers.web_search_backends import (
-            configured_backend,
-            search_web,
-        )
-    except Exception:
-        return []
-
-    if not configured_backend():
-        return []
-
     name = (prospect.name or "").strip()
     company = (prospect.company_name or "").strip()
     role = (prospect.role or "").strip()
@@ -165,23 +156,34 @@ def _collect_web_snippets(
     country = prospect.country or campaign.target_country
 
     # B2B: reusar snippets de la misma empresa entre prospectos (TTL 7d).
-    cache_key = None
+    # L14: lookup por dominio (v2) y luego por nombre (v1).
+    cache_keys: list[str] = []
     if db is not None and mode != "b2c" and company:
         try:
+            from app.services.nexus_contact_cache import find_company_domain_by_name
             from app.services.nexus_research_cache import (
                 get_research_payload,
-                outreach_snippets_cache_key,
+                outreach_snippets_cache_keys,
             )
+            from app.services.lead_sourcing.nexus_public_fetch import resolve_domain_hint
 
-            cache_key = outreach_snippets_cache_key(
-                mode=mode, company_name=company, country=str(country) if country else None
+            dom_hint = resolve_domain_hint(prospect.company_website)
+            if not dom_hint:
+                hit = find_company_domain_by_name(db, company)
+                if hit:
+                    dom_hint = hit[0]
+            cache_keys = outreach_snippets_cache_keys(
+                mode=mode,
+                company_name=company,
+                country=str(country) if country else None,
+                company_domain=dom_hint,
             )
-            if cache_key:
+            for cache_key in cache_keys:
                 cached = get_research_payload(db, cache_key)
                 if isinstance(cached, list) and cached:
                     return [str(s) for s in cached if str(s).strip()][:_MAX_SNIPPETS]
         except Exception:
-            cache_key = None
+            cache_keys = []
 
     # B2B: fetch directo al sitio si hay dominio (Paso G — sin Brave).
     if mode != "b2c" and company:
@@ -218,26 +220,43 @@ def _collect_web_snippets(
                                 )
                             except Exception:
                                 pass
-                            if cache_key:
-                                try:
-                                    from app.services.nexus_research_cache import (
-                                        KIND_OUTREACH_SNIPPETS,
-                                        set_research_payload,
-                                    )
+                            try:
+                                from app.services.nexus_research_cache import (
+                                    KIND_OUTREACH_SNIPPETS,
+                                    outreach_snippets_cache_keys,
+                                    set_research_payload,
+                                )
 
+                                for cache_key in outreach_snippets_cache_keys(
+                                    mode=mode,
+                                    company_name=company,
+                                    country=str(country) if country else None,
+                                    company_domain=dom,
+                                ):
                                     set_research_payload(
                                         db,
                                         cache_key=cache_key,
                                         kind=KIND_OUTREACH_SNIPPETS,
                                         payload=own_lines,
                                     )
-                                except Exception:
-                                    pass
+                            except Exception:
+                                pass
                         return own_lines[:_MAX_SNIPPETS]
         except Exception:
             pass
 
     if not allow_brave:
+        return []
+
+    try:
+        from app.services.lead_sourcing.providers.web_search_backends import (
+            configured_backend,
+            search_web,
+        )
+    except Exception:
+        return []
+
+    if not configured_backend():
         return []
 
     queries: list[str] = []
@@ -290,19 +309,20 @@ def _collect_web_snippets(
         if len(snippets) >= _MAX_SNIPPETS:
             break
 
-    if db is not None and cache_key and snippets and mode != "b2c":
+    if db is not None and cache_keys and snippets and mode != "b2c":
         try:
             from app.services.nexus_research_cache import (
                 KIND_OUTREACH_SNIPPETS,
                 set_research_payload,
             )
 
-            set_research_payload(
-                db,
-                cache_key=cache_key,
-                kind=KIND_OUTREACH_SNIPPETS,
-                payload=snippets,
-            )
+            for cache_key in cache_keys:
+                set_research_payload(
+                    db,
+                    cache_key=cache_key,
+                    kind=KIND_OUTREACH_SNIPPETS,
+                    payload=snippets,
+                )
         except Exception:
             pass
     return snippets

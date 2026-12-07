@@ -1,7 +1,7 @@
 /** Etapas del pipeline comercial para vista manager. */
 
 export const PIPELINE_STAGES = [
-  { key: 'interesado', label: 'Interesados', tone: 'hot' },
+  { key: 'interesado', label: 'Interesados', tone: 'green' },
   { key: 'reunion_agendada', label: 'Reunión agendada', tone: 'hot' },
   { key: 'reunion_pendiente', label: 'Reunión pendiente', tone: 'warm' },
   { key: 'respondio', label: 'Respondieron', tone: 'warm' },

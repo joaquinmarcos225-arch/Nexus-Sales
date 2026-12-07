@@ -44,9 +44,12 @@ def icp_ai_digest(campaign: Campaign) -> str:
 
 
 def campaign_dict_for_outreach(campaign: Campaign) -> dict[str, str]:
+    from app.services.outreach_language import normalize_outreach_language
+
     ch = coerce_allowed_channels(getattr(campaign, "allowed_channels", None))
     brand = company_brand_name(campaign)
     mode = normalize_outreach_mode(getattr(campaign, "outreach_mode", None))
+    target_language = campaign.target_language or ""
     return {
         "name": campaign.name or "",
         "tone": campaign.tone or "",
@@ -54,7 +57,8 @@ def campaign_dict_for_outreach(campaign: Campaign) -> dict[str, str]:
         "target_company_size": campaign.target_company_size or "",
         "target_industry": campaign.target_industry or "",
         "target_country": campaign.target_country or "",
-        "target_language": campaign.target_language or "",
+        "target_language": target_language,
+        "outreach_language": normalize_outreach_language(target_language),
         "target_role": campaign.target_role or "",
         "target_area": getattr(campaign, "target_area", None) or "",
         "target_interests": getattr(campaign, "target_interests", None) or "",

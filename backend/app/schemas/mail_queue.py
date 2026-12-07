@@ -16,8 +16,12 @@ class MailQueueItemRead(BaseModel):
     subject: str = ""
     body: str = ""
     sent_at: datetime
-    gmail_message_id: str
+    gmail_message_id: str | None = None
     gmail_web_link: str | None = None
+    kind: str = Field(
+        default="sent",
+        description="sent = Nexus escribió primero · reply = Nexus respondió · inbound = el prospecto escribió",
+    )
 
 
 class MailPendingItemRead(BaseModel):
@@ -39,6 +43,35 @@ class MailQueueDayBucket(BaseModel):
     items: list[MailPendingItemRead] = Field(default_factory=list)
 
 
+class MailboxDomainIssue(BaseModel):
+    key: str
+    title: str
+    fix: str
+
+
+class MailboxDomainRead(BaseModel):
+    domain: str | None = None
+    ok: bool = True
+    personal: bool = False
+    issues: list[MailboxDomainIssue] = Field(default_factory=list)
+
+
+class MailboxStatusRead(BaseModel):
+    """Cuidado de la casilla Gmail del SDR (cupo de hoy y por qué)."""
+
+    cap_today: int = 0
+    base_limit: int = 0
+    sent_24h: int = 0
+    ramping: bool = False
+    ramp_day: int | None = None
+    brake_level: int = 0
+    brake_reason: str | None = None
+    bounces_24h: int = 0
+    gap_minutes: float = 0
+    domain: MailboxDomainRead | None = None
+    gmail_disconnected: bool = False
+
+
 class MailQueueRead(BaseModel):
     campaign_id: int
     items: list[MailQueueItemRead] = Field(default_factory=list)
@@ -47,3 +80,4 @@ class MailQueueRead(BaseModel):
     remaining_today: int = 0
     pending_total: int = 0
     days: list[MailQueueDayBucket] = Field(default_factory=list)
+    mailbox: MailboxStatusRead | None = None

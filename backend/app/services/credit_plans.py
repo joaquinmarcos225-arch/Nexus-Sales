@@ -44,12 +44,12 @@ class ContactPlanDef:
 
 
 # Custom: 1 crédito Nexus = 1 secuencia mail+WA+LI.
-# COGS ~$0.30 (Prospeo ~11 créditos × $0.0245 + Brave/OpenAI). Venta $0.50.
+# COGS amortizado ~$0.15 (peak WA enrich completo ~$0.28).
 CUSTOM_PRICE_PER_CREDIT_USD = 0.50
-CUSTOM_COGS_PER_CREDIT_USD = 0.30
+CUSTOM_COGS_PER_CREDIT_USD = 0.15
 
-# Precio de lista fijo; cupo = price / $0.50.
-# Starter $300→600 · Growth $500→1.000 · Scaler $700→1.400 · Elite $900→1.800
+# Starter $300→600 · Growth $500→1.000 · Scaler $700→2.000 · Elite $900→3.000
+# ($/crédito: 0.50 · 0.50 · 0.35 · 0.30). Custom = a medida.
 
 
 def _tools_budget(credits: int) -> tuple[float, float, float]:
@@ -63,8 +63,8 @@ def _tools_budget(credits: int) -> tuple[float, float, float]:
 
 _STARTER_TOOLS = _tools_budget(600)
 _GROWTH_TOOLS = _tools_budget(1_000)
-_SCALER_TOOLS = _tools_budget(1_400)
-_ELITE_TOOLS = _tools_budget(1_800)
+_SCALER_TOOLS = _tools_budget(2_000)
+_ELITE_TOOLS = _tools_budget(3_000)
 
 
 CONTACT_PLANS: dict[str, ContactPlanDef] = {
@@ -91,7 +91,7 @@ CONTACT_PLANS: dict[str, ContactPlanDef] = {
     "scaler": ContactPlanDef(
         key="scaler",
         label="Scaler",
-        monthly_contact_credits=1_400,
+        monthly_contact_credits=2_000,
         description="Operación comercial multicanal a escala.",
         price_usd=700.0,
         openai_usd=_SCALER_TOOLS[0],
@@ -101,7 +101,7 @@ CONTACT_PLANS: dict[str, ContactPlanDef] = {
     "elite": ContactPlanDef(
         key="elite",
         label="Elite",
-        monthly_contact_credits=1_800,
+        monthly_contact_credits=3_000,
         description="Alto volumen y varios managers/equipos.",
         price_usd=900.0,
         openai_usd=_ELITE_TOOLS[0],
@@ -112,7 +112,10 @@ CONTACT_PLANS: dict[str, ContactPlanDef] = {
         key="custom",
         label="Customized",
         monthly_contact_credits=0,
-        description="Cupo a medida · USD 0,50 por prospección (mail+WA+LI).",
+        description=(
+            "Cupo a medida para empresas más chicas o más grandes. "
+            "Hasta 600 créditos: USD 0,50/secuencia. Por encima de Elite: cotización."
+        ),
         price_usd=0.0,
         openai_usd=0.0,
         prospeo_usd=0.0,
@@ -144,10 +147,10 @@ def list_contact_plans() -> list[ContactPlanDef]:
 
 
 def custom_tool_costs_for_credits(credits: int) -> dict[str, float]:
-    """Reparte COGS custom ~$0.30/crédito (triple canal) en openai/prospeo/brave."""
+    """Reparte COGS custom ~$0.15/crédito en openai/prospeo/brave."""
     n = max(0, int(credits))
     total = round(n * CUSTOM_COGS_PER_CREDIT_USD, 2)
-    # ~OpenAI 2% / Prospeo 90% / Brave 8% (móvil = 10 créditos Prospeo)
+    # ~OpenAI 2% / Prospeo 90% / Brave 8%
     openai = round(total * 0.02, 2)
     prospeo = round(total * 0.90, 2)
     brave = round(total - openai - prospeo, 2)

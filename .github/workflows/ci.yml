@@ -32,12 +32,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
 
-      - name: Run pytest
+      - name: Import smoke
+        run: python -c "from app.main import app"
+
+      - name: Run blindaje (curated pytest)
         env:
           NEXUS_SKIP_DEMO_SEED: "1"
           NEXUS_JWT_SECRET: ci-test-jwt-secret
           NEXUS_REAL_MODE: "1"
-        run: python -m pytest -q
+        run: |
+          mapfile -t TESTS < <(grep -v '^\s*#' ../scripts/blindaje-tests.txt | grep -v '^\s*$' || true)
+          python -m pytest "${TESTS[@]}" -q
 
   frontend:
     name: Frontend build

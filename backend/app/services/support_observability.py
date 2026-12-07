@@ -28,7 +28,7 @@ from app.services.daily_send_limits import DEFAULT_LIMITS, snapshot as daily_lim
 from app.services.operations_service import _JOB_LABELS
 from app.services.support import list_ops_threads
 
-_COGS_PER_SEQUENCE_USD = 0.20  # efectivo post lazy-mobile (peor caso lista ~0.30)
+_COGS_PER_SEQUENCE_USD = 0.15  # amortizado post L1–L8 + L7/L13/L14 (peak WA enrich ~0.28)
 _COGS_SHARES = {"openai": 0.02, "prospeo": 0.90, "brave": 0.08}
 
 

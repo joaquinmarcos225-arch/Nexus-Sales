@@ -166,3 +166,69 @@ def test_book_with_creation_method_sync(mock_create, _busy, _hours):
     assert result.get("meeting_id") is not None
     assert result.get("creation_method") == CREATION_SYNC
     mock_create.assert_called_once()
+
+
+def test_unselected_calendars_count_for_freebusy():
+    from app.services.google_calendar_availability import _calendar_id_for_freebusy
+
+    assert _calendar_id_for_freebusy({"id": "trabajo@costguard.com.ar", "selected": False}) == (
+        "trabajo@costguard.com.ar"
+    )
+    assert _calendar_id_for_freebusy({"id": "personal@gmail.com", "hidden": True}) == "personal@gmail.com"
+    assert _calendar_id_for_freebusy({"id": "en.argentine#holiday@group.v.calendar.google.com"}) is None
+
+
+def test_parse_busy_ranges_merges_all_calendars():
+    from app.services.google_calendar_availability import _parse_busy_ranges
+
+    payload = {
+        "calendars": {
+            "primary": {
+                "busy": [
+                    {"start": "2026-11-02T14:00:00Z", "end": "2026-11-02T15:00:00Z"},
+                ]
+            },
+            "trabajo@costguard.com.ar": {
+                "busy": [
+                    {"start": "2026-11-02T18:00:00Z", "end": "2026-11-02T19:00:00Z"},
+                ]
+            },
+        }
+    }
+    busy = _parse_busy_ranges(payload)
+    assert len(busy) == 2
+    starts = {b[0].hour for b in busy}
+    assert 14 in starts and 18 in starts
+
+
+def test_event_busy_range_treats_visible_events_as_busy():
+    from app.services.google_calendar_availability import event_busy_range, slot_is_free
+
+    timed = {
+        "status": "confirmed",
+        "transparency": "transparent",
+        "start": {"dateTime": "2026-11-02T16:00:00-03:00"},
+        "end": {"dateTime": "2026-11-02T17:00:00-03:00"},
+    }
+    block = event_busy_range(timed)
+    assert block is not None
+    slot = datetime(2026, 11, 2, 19, 0, tzinfo=UTC)  # 16:00 ART
+    assert slot_is_free([block], start=slot, end=slot.replace(minute=30)) is False
+
+    assert event_busy_range({"status": "cancelled", "start": timed["start"], "end": timed["end"]}) is None
+    assert event_busy_range(
+        {
+            "eventType": "workingLocation",
+            "start": {"date": "2026-11-02"},
+            "end": {"date": "2026-11-03"},
+        }
+    ) is None
+
+    all_day = event_busy_range(
+        {
+            "start": {"date": "2026-11-02", "timeZone": "America/Argentina/Buenos_Aires"},
+            "end": {"date": "2026-11-03", "timeZone": "America/Argentina/Buenos_Aires"},
+        }
+    )
+    assert all_day is not None
+    assert slot_is_free([all_day], start=slot, end=slot.replace(minute=30)) is False

@@ -67,7 +67,6 @@ def deliver_scheduled_followup_via_gmail(
     if getattr(campaign, "automation_paused", False):
         return "skipped"
 
-    mode = (getattr(campaign, "outreach_email_mode", None) or OutreachEmailMode.draft_only.value).strip()
     to_addr = (prospect.email or "").strip()
     if not to_addr or "@" not in to_addr:
         return "skipped"
@@ -108,15 +107,51 @@ def deliver_scheduled_followup_via_gmail(
         is_final_goodbye=True,
     )
     company = (prospect.company_name or "").strip() or "tu equipo"
-    subject = f"Cierro por acá — {company}"
+    return deliver_email_via_gmail(
+        db,
+        campaign=campaign,
+        prospect=prospect,
+        subject=f"Cierro por acá — {company}",
+        body=body,
+        draft_label="follow-up programado",
+    )
+
+
+def deliver_email_via_gmail(
+    db: Session,
+    *,
+    campaign: Campaign,
+    prospect: Prospect,
+    subject: str,
+    body: str,
+    draft_label: str,
+) -> str:
+    """Borrador Gmail o envío automático según campaña. Devuelve 'draft', 'sent' o 'skipped'."""
+    if getattr(campaign, "automation_paused", False):
+        return "skipped"
+    from app.services.operational_safety import company_has_global_stop, confirmed_gmail_id
+
+    if company_has_global_stop(db, getattr(campaign, "company_id", None)):
+        return "skipped"
+    mode = (getattr(campaign, "outreach_email_mode", None) or OutreachEmailMode.draft_only.value).strip()
+    to_addr = (prospect.email or "").strip()
+    if not to_addr or "@" not in to_addr or deliverable_email_skip_reason(to_addr):
+        return "skipped"
 
     uid = int(campaign.seller_id)
     cid = int(campaign.company_id)
     thread_id = (prospect.gmail_thread_id or "").strip() or None
 
+    from app.services import daily_send_limits as dsl
+
+    if dsl.email_address_bounced(db, to_addr):
+        return "skipped"
+
     auto_send = mode == OutreachEmailMode.auto_send.value and _truthy_env("NEXUS_AUTO_SEND_ENABLED")
     hourly_cap = int(os.getenv("NEXUS_AUTO_SEND_HOURLY_CAP", "8"))
 
+    if auto_send and not dsl.can_send(db, uid, dsl.KIND_EMAIL):
+        return "skipped"
     if auto_send and count_campaign_real_email_outbounds_last_hour(db, campaign.id) >= hourly_cap:
         return "skipped"
 
@@ -135,8 +170,10 @@ def deliver_scheduled_followup_via_gmail(
             body=body,
             thread_id=thread_id,
         )
-        gid = (out.get("gmail_message_id") or "").strip() or None
+        gid = confirmed_gmail_id(out.get("gmail_message_id") or out.get("message_id"))
         tid = (out.get("thread_id") or "").strip() or None
+        if not gid:
+            raise RuntimeError("Gmail no devolvió ID de mensaje. No se marca como enviado.")
         if tid:
             prospect.gmail_thread_id = tid
         hist_text = f"[Gmail · envío automático Nexus]\nAsunto: {subject}\n\n{body}"
@@ -173,11 +210,12 @@ def deliver_scheduled_followup_via_gmail(
         to_addr=to_addr,
         subject=subject,
         body=body,
+        thread_id=thread_id,
     )
     tid = (out.get("thread_id") or "").strip()
-    if tid:
+    if tid and not thread_id:
         prospect.gmail_thread_id = tid
-    hist_text = f"[Borrador Gmail · follow-up programado]\nAsunto: {subject}\n\n{body}"
+    hist_text = f"[Borrador Gmail · {draft_label}]\nAsunto: {subject}\n\n{body}"
     db.add(
         make_message(
             prospect_id=prospect.id,

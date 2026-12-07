@@ -67,15 +67,15 @@ def _bundle(db):
 def test_brand_name_uses_company_not_campaign_or_product():
     db = _session()
     company, campaign, user = _bundle(db)
-    assert company_brand_name(campaign) == "CostGuard Demo Client"
+    assert company_brand_name(campaign) == "CostGuard"
 
     sdr_dict = campaign_dict_for_sdr(db, campaign)
-    assert sdr_dict["brand_name"] == "CostGuard Demo Client"
+    assert sdr_dict["brand_name"] == "CostGuard"
     assert sdr_dict["brand_name"] != campaign.name
     assert sdr_dict["brand_name"] != "Plataforma Nexus"
 
     outreach_dict = campaign_dict_for_outreach(campaign)
-    assert outreach_dict["brand_name"] == "CostGuard Demo Client"
+    assert outreach_dict["brand_name"] == "CostGuard"
     assert outreach_dict["sender_name"] == "Joaquin"
 
 

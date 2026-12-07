@@ -12,6 +12,11 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.enums import ProspectStatus
 from app.models.outreach_task import OutreachTask
+from app.services.outreach_task_kinds import (
+    CURATED_PRIORITY_POOL,
+    CURATED_PRIORITY_TASK_KINDS,
+    CURATED_REST_POOL,
+)
 
 if TYPE_CHECKING:
     from app.models.prospect import Prospect
@@ -74,6 +79,18 @@ def _task_score_and_copy(
         headline = f"Responder con foco a {pr_name}" + (f" · {company}" if company else "")
         return score, headline, reason, suggested, action_label
 
+    if kind == "silent_reactivation_review":
+        score = 42
+        reason = (
+            "Pasaron más de 30 días desde el último envío y la secuencia quedó sin respuesta."
+        )
+        suggested = (
+            "Revisá la conversación y decidí si recontactás manualmente, archivás o movés el caso."
+        )
+        action_label = "Prospecto enfriado"
+        headline = f"Enfriado · {pr_name}" + (f" ({company})" if company else "")
+        return score, headline, reason, suggested, action_label
+
     if kind == "deferred_sequence_resume":
         due_utc = _ensure_utc(t.due_at)
         due_txt = ""
@@ -127,6 +144,44 @@ def _task_score_and_copy(
     return score, headline, reason, suggested, action_label
 
 
+def _pending_tasks_for_curation(
+    db: Session,
+    *,
+    company_id: int,
+    campaign_id: int | None,
+) -> list[OutreachTask]:
+    """Prioridad: kinds críticos completos + resto por due_at (sin sesgar score)."""
+    base = (
+        select(OutreachTask)
+        .where(
+            OutreachTask.company_id == company_id,
+            OutreachTask.status == "pending",
+        )
+        .options(selectinload(OutreachTask.campaign), selectinload(OutreachTask.prospect))
+    )
+    if campaign_id is not None:
+        base = base.where(OutreachTask.campaign_id == campaign_id)
+
+    priority = db.scalars(
+        base.where(
+            OutreachTask.task_kind.in_(tuple(sorted(CURATED_PRIORITY_TASK_KINDS)))
+        ).limit(CURATED_PRIORITY_POOL)
+    ).unique().all()
+
+    rest = db.scalars(
+        base.where(
+            ~OutreachTask.task_kind.in_(tuple(sorted(CURATED_PRIORITY_TASK_KINDS)))
+        )
+        .order_by(OutreachTask.due_at.asc())
+        .limit(CURATED_REST_POOL)
+    ).unique().all()
+
+    by_id: dict[int, OutreachTask] = {}
+    for t in (*priority, *rest):
+        by_id[t.id] = t
+    return list(by_id.values())
+
+
 def load_curated_tasks(
     db: Session,
     *,
@@ -143,19 +198,11 @@ def load_curated_tasks(
     now = datetime.now(UTC)
     filter_campaign_id: int | None = campaign_id
 
-    q = (
-        select(OutreachTask)
-        .where(
-            OutreachTask.company_id == company_id,
-            OutreachTask.status == "pending",
-        )
-        .options(selectinload(OutreachTask.campaign), selectinload(OutreachTask.prospect))
+    tasks = _pending_tasks_for_curation(
+        db,
+        company_id=company_id,
+        campaign_id=filter_campaign_id,
     )
-    if filter_campaign_id is not None:
-        q = q.where(OutreachTask.campaign_id == filter_campaign_id)
-    q = q.order_by(OutreachTask.due_at.asc()).limit(200)
-
-    tasks = db.scalars(q).unique().all()
     scored: list[tuple[int, OutreachTask, str, str, str, str]] = []
     for t in tasks:
         pr = t.prospect

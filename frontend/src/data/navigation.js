@@ -78,7 +78,7 @@ export function canAccessOperations(user) {
   return normalizeRole(user.role) === ROLES.manager
 }
 
-/** Flujo diario: Consola + Responder + Explorar + Campañas. */
+/** Flujo diario: Consola + Campañas + Explorar (Base de prospectos se abre desde Explorar). */
 const BASE_NAV = [
   {
     type: 'link',
@@ -88,16 +88,8 @@ const BASE_NAV = [
     activePrefix: '/dashboard',
     activeExclude: ['/dashboard/responder', '/dashboard/pipeline'],
   },
-  {
-    type: 'link',
-    to: '/dashboard/responder',
-    label: 'Responder',
-    icon: 'responder',
-    activePrefix: '/dashboard/responder',
-    badge: 'responder',
-  },
-  { type: 'link', to: '/explorar', label: 'Explorar', icon: 'explorar', activePrefix: '/explorar' },
   { type: 'link', to: '/campanas', label: 'Campañas', icon: 'campanas' },
+  { type: 'link', to: '/explorar', label: 'Explorar', icon: 'explorar', activePrefix: '/explorar' },
 ]
 
 const TEAM_NAV = { type: 'link', to: '/equipo', label: 'Equipo', icon: 'equipo' }
@@ -117,7 +109,6 @@ export function sidebarNavForRole(userOrRole) {
   const user = typeof userOrRole === 'object' && userOrRole !== null ? userOrRole : null
   const role = normalizeRole(user?.role)
   const items = [...BASE_NAV]
-  // Pipeline / Base de prospectos vive dentro de Explorar.
   items.push(TEAM_NAV)
   if (role === ROLES.gerente || role === ROLES.owner || role === ROLES.manager || role === ROLES.sdr) {
     items.push(CREDITS_NAV)

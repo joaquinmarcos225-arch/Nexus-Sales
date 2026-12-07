@@ -27,8 +27,9 @@ def _session():
 
 def test_economics_ssot():
     eco = sequence_economics_dict()
-    assert eco["cogs_per_sequence_usd"] == 0.30
-    assert eco["prospeo_credits_per_sequence"] == 11
+    assert eco["cogs_per_sequence_usd"] == 0.15
+    assert eco["prospeo_credits_per_sequence"] == 6
+    assert eco["brave_queries_per_sequence"] == 1
 
 
 def test_bottleneck_is_minimum_provider(monkeypatch):
@@ -66,8 +67,8 @@ def test_net_headroom_subtracts_client_liability(monkeypatch):
 
     report = build_capacity_report(db, refresh=False)
     assert report["client_liability"]["total_credits_committed"] == 200
-    assert report["gross_capacity_sequences"] == 100
-    assert report["net_headroom_sequences"] == 100 - 200
+    assert report["gross_capacity_sequences"] == 1100 // PROSPEO_CREDITS_PER_SEQUENCE
+    assert report["net_headroom_sequences"] == report["gross_capacity_sequences"] - 200
 
 
 def test_reverse_plan_uses_tool_split():
@@ -77,7 +78,7 @@ def test_reverse_plan_uses_tool_split():
         {"key": "brave", "sequences_available": 500},
     ]
     plan = build_reverse_plan(proposed_grant=600, providers=providers, net_headroom=400)
-    assert plan["topup_usd"]["total"] == round(600 * 0.30, 2)
+    assert plan["topup_usd"]["total"] == round(600 * 0.15, 2)
     assert plan["feasible_with_current_balances"] is False
     assert plan["shortfall_sequences"] == 200
 

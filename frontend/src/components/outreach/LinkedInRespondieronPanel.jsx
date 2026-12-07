@@ -41,8 +41,8 @@ export function LinkedInRespondieronPanel({
           </span>
         </div>
         <p className="mt-0.5 text-[11px] leading-snug text-nx-muted">
-          Pegá el mensaje → Responder + pausa. Sale sola tras la reunión, si la secuencia sigue
-          sin respuesta, o con Handoff (vos te encargás).
+          Pegá el mensaje del prospecto: Nexus registra el inbound y pausa la secuencia. Sale sola
+          tras la reunión, si la secuencia sigue sin respuesta, o con Handoff (vos te encargás).
         </p>
       </div>
 

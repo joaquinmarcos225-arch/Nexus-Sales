@@ -14,7 +14,7 @@ from uuid import uuid4
 from app.models.campaign import Campaign
 from app.schemas.lead_sourcing import LeadCandidateRead
 from app.services.lead_sourcing.b2c_person_search import resolve_canonical_locations
-from app.services.lead_sourcing.icp_import_gate import MIN_ROLE_MATCH_FOR_IMPORT
+from app.services.lead_sourcing.icp_import_gate import is_noisy_prospect, role_tier_passes
 from app.services.lead_sourcing.linkedin_identity import is_personal_linkedin_url, linkedin_slug_key
 from app.services.lead_sourcing.prospeo_contact_validation import is_forbidden_email
 from app.services.lead_sourcing.prospeo_lead_fit import score_prospeo_contact_fit
@@ -23,9 +23,12 @@ from app.services.lead_sourcing.prospeo_phone import (
     contact_details_filter,
     decide_enrich_mobile,
     merge_contact_channels,
+    person_email_verified,
     person_has_usable_mobile,
+    person_indicates_mobile_available,
     person_mobile_verified,
     person_phone_preview_is_landline,
+    search_mobile_sort_key,
 )
 from app.services.lead_sourcing.providers.prospeo_mvp import (
     _person_display,
@@ -34,9 +37,12 @@ from app.services.lead_sourcing.providers.prospeo_mvp import (
     extract_email_phone,
 )
 from app.services.lead_sourcing.role_alignment import (
-    best_icp_role_match,
+    ROLE_TIER_ORDER,
+    classify_role_tier,
     person_role_from_hit,
+    prospeo_equivalent_title_includes,
     prospeo_role_title_includes,
+    select_by_role_tiers,
 )
 from app.services.lead_sourcing.timeouts_config import PROSPEO_SEARCH_THROTTLE_SEC
 
@@ -47,90 +53,65 @@ def build_role_first_filter_variants(
     campaign: Campaign,
     *,
     require_mobile: bool = False,
+    titles: list[str] | None = None,
 ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any]]:
     locations = resolve_canonical_locations(campaign.target_country, max_locations=6)
-    titles = prospeo_role_title_includes(campaign.target_role)
+    titles = (
+        list(titles)
+        if titles is not None
+        else prospeo_role_title_includes(campaign.target_role)
+    )
     from app.services.lead_sourcing.icp_industry_search import industry_search_terms
 
-    industry_terms = industry_search_terms(getattr(campaign, "target_industry", None))[:3]
-    # Prospeo company.industry labels (aprox. EN) + keywords ES del ICP.
-    industry_keywords = list(industry_terms)
     ind_raw = (getattr(campaign, "target_industry", None) or "").strip()
-    if ind_raw and ind_raw not in industry_keywords:
-        industry_keywords.insert(0, ind_raw)
-    # Mapeo corto a industrias Prospeo comunes.
-    _PROSPEO_INDUSTRY_ALIASES: dict[str, list[str]] = {
-        "inmobiliaria": ["Real Estate", "Real Estate Agents and Brokers", "Building Construction"],
-        "real estate": ["Real Estate", "Real Estate Agents and Brokers"],
-        "saas": ["Software Development", "IT Services and IT Consulting"],
-        "fintech": ["Financial Services", "Banking"],
-        "salud": ["Hospitals and Health Care", "Medical Practices"],
-        "retail": ["Retail", "Retail Apparel and Fashion"],
-    }
-    key = ind_raw.lower()
-    for alias, mapped in _PROSPEO_INDUSTRY_ALIASES.items():
-        if alias in key:
-            for m in mapped:
-                if m not in industry_keywords:
-                    industry_keywords.append(m)
-            break
+    # Prospeo company_industry espera labels de taxonomía exactos.
+    # No partir por coma a ciegas: "Technology, Information and Internet" es UN label.
+    from app.services.lead_sourcing.industry_aliases import parse_prospeo_industry_labels
+
+    industry_keywords: list[str] = parse_prospeo_industry_labels(ind_raw, limit=6)
+    # Nunca mandar keywords Brave crudas a company_industry (INVALID_FILTERS → 0 leads).
+    if ind_raw and not industry_keywords:
+        from app.services.explorar_filter_catalog import sanitize_industry_values
+
+        industry_keywords = sanitize_industry_values(
+            list(industry_search_terms(ind_raw)[:6]),
+            limit=6,
+        )
 
     meta = {
         "locations_resolved": locations,
         "titles_resolved": titles,
         "industry_keywords": industry_keywords,
         "target_role": (campaign.target_role or "").strip(),
-        "require_mobile": require_mobile,
+        # prefer_free_mobile se aplica en sort/fill; search nunca filtra mobile VERIFIED
+        # (enrich móvil es lazy al toque WA).
+        "require_mobile": False,
+        "prefer_free_mobile": bool(require_mobile),
     }
     variants: list[tuple[str, dict[str, Any]]] = []
     contact_email = contact_details_filter(require_mobile=False, require_email=True)
-    contact_mobile = contact_details_filter(require_mobile=True, require_email=False)
-    contact_both = contact_details_filter(require_mobile=True, require_email=True)
 
     def _loc() -> dict[str, Any]:
         if locations:
-            return {"person_location_search": {"include": locations[:5]}}
+            return {"person_location_search": {"include": locations[:6]}}
         return {}
 
     def _industry() -> dict[str, Any]:
         if not industry_keywords:
             return {}
-        return {
-            "company": {
-                "industry": {"include": industry_keywords[:6]},
-            }
-        }
+        # Prospeo ignora en silencio company.industry; el filtro válido es de primer nivel.
+        return {"company_industry": {"include": industry_keywords[:6]}}
 
     if titles and locations:
-        if require_mobile:
-            variants.append(
-                (
-                    "loc+titles+mobile",
-                    {
-                        **_loc(),
-                        "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
-                        **contact_mobile,
-                    },
-                )
-            )
-            variants.append(
-                (
-                    "loc+titles+mobile+email",
-                    {
-                        **_loc(),
-                        "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
-                        **contact_both,
-                    },
-                )
-            )
         if industry_keywords:
+            # Con industria ICP: no caer a loc+titles sin industria (traía eventos/pharma/metal).
             variants.append(
                 (
                     "loc+titles+industry+email",
                     {
                         **_loc(),
                         **_industry(),
-                        "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
+                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
                         **contact_email,
                     },
                 )
@@ -141,45 +122,36 @@ def build_role_first_filter_variants(
                     {
                         **_loc(),
                         **_industry(),
-                        "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
+                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
                     },
                 )
             )
-        variants.append(
-            (
-                "loc+titles+email",
-                {
-                    **_loc(),
-                    "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
-                    **contact_email,
-                },
-            )
-        )
-        variants.append(
-            (
-                "loc+titles",
-                {
-                    **_loc(),
-                    "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
-                },
-            )
-        )
-    elif titles:
-        if require_mobile:
+        else:
             variants.append(
                 (
-                    "titles+mobile",
+                    "loc+titles+email",
                     {
-                        "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
-                        **contact_mobile,
+                        **_loc(),
+                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
+                        **contact_email,
                     },
                 )
             )
+            variants.append(
+                (
+                    "loc+titles",
+                    {
+                        **_loc(),
+                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
+                    },
+                )
+            )
+    elif titles:
         variants.append(
             (
                 "titles+email",
                 {
-                    "person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"},
+                    "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
                     **contact_email,
                 },
             )
@@ -187,7 +159,7 @@ def build_role_first_filter_variants(
         variants.append(
             (
                 "titles",
-                {"person_job_title": {"include": titles[:6], "match_mode": "CONTAINS"}},
+                {"person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"}},
             )
         )
 
@@ -201,11 +173,48 @@ def build_role_first_filter_variants(
     return unique[:10], meta
 
 
-def _org_blob(person: dict[str, Any]) -> dict[str, Any]:
+FREE_MOBILE_TIEBREAK_POINTS = 4
+
+
+def order_by_fit_with_free_mobile_tiebreak(
+    candidates: list[tuple[Any, bool]],
+) -> list[tuple[Any, bool]]:
+    """Ordena por fit ICP; el celular gratis del search solo desempata (< 5 puntos de diferencia)."""
+
+    def _key(item: tuple[Any, bool]) -> tuple[int, int]:
+        lead, free_mobile = item
+        score = int(getattr(lead, "compatibility_score", 0) or 0)
+        bonus = FREE_MOBILE_TIEBREAK_POINTS if free_mobile else 0
+        return (-(score + bonus), -score)
+
+    return sorted(candidates, key=_key)
+
+
+def _org_blob(person: dict[str, Any], *, include_search: bool = True) -> dict[str, Any]:
     org = person.get("company") if isinstance(person.get("company"), dict) else {}
     if not org:
         org = person.get("organization") if isinstance(person.get("organization"), dict) else {}
-    return org if isinstance(org, dict) else {}
+    if not org:
+        job = person.get("current_job") if isinstance(person.get("current_job"), dict) else {}
+        job_co = job.get("company") if isinstance(job.get("company"), dict) else {}
+        if job_co:
+            org = job_co
+        elif job.get("company_name"):
+            org = {"name": job.get("company_name")}
+    org = dict(org) if isinstance(org, dict) else {}
+    if include_search:
+        search = (
+            person.get("_search_company")
+            if isinstance(person.get("_search_company"), dict)
+            else {}
+        )
+        if search:
+            for key, value in search.items():
+                if value in (None, "", [], {}):
+                    continue
+                if org.get(key) in (None, "", [], {}):
+                    org[key] = value
+    return org
 
 
 def _email_usable(email: str | None) -> bool:
@@ -217,22 +226,41 @@ def _maybe_enrich_if_needed(
     person: dict[str, Any],
     *,
     require_mobile: bool = False,
+    defer_email: bool = False,
+    db: Any | None = None,
 ) -> dict[str, Any]:
     """Enrich cuando falta email usable, empresa, o móvil completo (WhatsApp).
 
+    COGS: hidrata cache propia antes de pagar enrich_person_by_id.
+    Si defer_email (primer toque ≠ email), no paga enrich solo por mail faltante.
     Si search ya trajo móvil usable, no pedimos enrich_mobile otra vez (solo email/empresa).
-    Si el preview clasifica como fijo → no pagar enrich_mobile.
-    Tras enrich sin móvil WA → marcar para no reintentar.
     """
+    if db is not None:
+        try:
+            from app.services.nexus_contact_cache import hydrate_person_dict_from_cache
+
+            person = hydrate_person_dict_from_cache(db, person)
+        except Exception:  # noqa: BLE001
+            pass
+
     email, _ = extract_email_phone(person)
     org = _org_blob(person)
     company = str(org.get("name") or person.get("company_name") or "").strip()
-    need_email = not _email_usable(email)
+    need_email = (not _email_usable(email)) and not defer_email
     need_company = not company
+    # Con LI/ancla y email diferido, no pagar enrich solo por empresa vacía.
+    if defer_email and not need_email:
+        li = str(
+            person.get("linkedin_url")
+            or person.get("linkedin")
+            or person.get("profile_url")
+            or ""
+        ).strip()
+        if li:
+            need_company = False
     want_mobile = bool(require_mobile) and not person_has_usable_mobile(person)
     need_mobile = decide_enrich_mobile(person, want_mobile=want_mobile)
     if want_mobile and not need_mobile and person_phone_preview_is_landline(person):
-        # Fijo detectado: no gastar; seguir sin WA.
         marked = dict(person)
         marked["_nexus_skip_mobile_enrich"] = True
         if not need_email and not need_company:
@@ -244,7 +272,6 @@ def _maybe_enrich_if_needed(
     if not pid:
         return person
     try:
-        # require_mobile de API = ¿falta el móvil ahora?, no el flag de campaña.
         enriched = enrich_person_by_id(pid, require_mobile=need_mobile)
         return apply_enrich_mobile_result(
             person,
@@ -269,8 +296,8 @@ def person_dict_to_role_lead(
     if not name or name == "?":
         return None
     role = person_role_from_hit(person)
-    role_score, _ = best_icp_role_match(campaign.target_role, role)
-    if role_score < MIN_ROLE_MATCH_FOR_IMPORT:
+    role_tier = classify_role_tier(campaign.target_role, role)
+    if campaign.target_role and role_tier is None:
         return None
 
     linkedin_pre = (
@@ -302,7 +329,7 @@ def person_dict_to_role_lead(
         return None
 
     org = _org_blob(person)
-    company_name = str(org.get("name") or person.get("company_name") or "").strip()
+    raw_company = str(org.get("name") or person.get("company_name") or "").strip()
     domain = (
         str(org.get("domain") or org.get("website") or person.get("company_domain") or "")
         .strip()
@@ -310,18 +337,45 @@ def person_dict_to_role_lead(
         .removeprefix("www.")
         or None
     )
-    from app.services.outreach_display_names import resolve_prospect_company_name
+    from app.services.outreach_display_names import (
+        is_placeholder_company_name,
+        resolve_prospect_company_name,
+    )
 
     company_name = resolve_prospect_company_name(
-        company_name=company_name,
+        company_name=raw_company,
         email=email,
         domain=domain,
-    ) or company_name
-    # Nunca stampiar el label ICP como país del prospecto (rompe región).
-    country = person.get("country") or (org.get("country") if org else None)
-    industry = org.get("industry") if org else None
+    )
+    if not company_name:
+        company_name = "" if is_placeholder_company_name(raw_company) else raw_company
+    # País de persona ≠ país de empresa. Nunca stampiar el label ICP.
+    from app.services.lead_sourcing.location_check import (
+        assess_person_geo_from_hit,
+        person_city,
+        person_country,
+    )
+
+    geo = assess_person_geo_from_hit(
+        person,
+        campaign_region=campaign.target_country,
+        org=org if isinstance(org, dict) else None,
+        phone=phone or whatsapp,
+    )
+    if geo.status == "contradictory":
+        return None
+    country = geo.resolved_country
+    city = person_city(person)
+    # Scoring: industria de org del hit, no de _search_company (taxonomía distinta al ICP).
+    industry_for_score = _org_blob(person, include_search=False).get("industry")
+    industry = (
+        org.get("industry")
+        or industry_for_score
+        or person.get("industry")
+    )
     company_size = (
         org.get("company_size")
+        or org.get("employee_range")
         or org.get("size")
         or person.get("company_size")
         or None
@@ -337,40 +391,66 @@ def person_dict_to_role_lead(
     except (TypeError, ValueError):
         employee_count = None
 
-    # Región y tamaño: hard filter solo con evidencia.
+    # Región: hard filter solo con evidencia. Tamaño/industria: clasificador central.
     # Hits de search-person a menudo no traen country/size aunque el filtro
     # person_location_search ya restringió la geo → no descartar por "desconocido".
     from app.services.campaign_icp import is_icp_token_empty
-    from app.services.lead_sourcing.icp_import_gate import (
-        MIN_GEO_HARD,
-        MIN_SIZE_HARD,
-        geo_hard_score,
-        parse_employee_bounds,
-        size_hard_score,
-    )
+    from app.services.lead_sourcing.firmographics import assess_company_firmographics
 
     if campaign.target_country and not is_icp_token_empty(campaign.target_country):
-        country_str = str(country).strip() if country else ""
-        if country_str:
-            geo_score, _ = geo_hard_score(country_str, campaign.target_country)
-            if geo_score < MIN_GEO_HARD:
-                return None
-        # sin country en el hit: confiar en el filtro de ubicación de Prospeo
+        from app.services.lead_sourcing.location_check import country_allowed
 
-    if campaign.target_company_size and not is_icp_token_empty(campaign.target_company_size):
-        known_size = parse_employee_bounds(
-            company_size=str(company_size) if company_size else None,
-            employee_count=employee_count,
-        )
-        if known_size is not None:
-            size_score, _ = size_hard_score(
-                campaign_size=campaign.target_company_size,
-                company_size=str(company_size) if company_size else None,
-                employee_count=employee_count,
-            )
-            if size_score < MIN_SIZE_HARD:
-                return None
-        # tamaño desconocido: no hard-reject (sigue al score blando / import gate)
+        explicit_country = person_country(person)
+        if explicit_country and not country_allowed(
+            explicit_country,
+            resolve_canonical_locations(campaign.target_country, max_locations=6),
+        ):
+            return None
+        # INCOMPLETE/REVIEW: no se presentan como confirmados; no se descartan acá.
+
+    size_text = str(company_size) if company_size else None
+    industry_origin = "prospeo" if industry else None
+    size_origin = "prospeo" if (size_text or employee_count is not None) else None
+    firm = assess_company_firmographics(
+        campaign_industry=getattr(campaign, "target_industry", None),
+        campaign_company_size=getattr(campaign, "target_company_size", None),
+        industry=str(industry) if industry else None,
+        industry_origin=industry_origin,
+        company_size=size_text,
+        employee_count=employee_count,
+        size_origin=size_origin,
+    )
+    if firm.contradicts_icp:
+        return None
+
+    from app.services.lead_sourcing.icp_import_gate import (
+        ICP_TIER_NEAR,
+        ICP_TIER_REJECT,
+        assess_icp_identity,
+    )
+
+    id_tier, _, id_reason = assess_icp_identity(
+        campaign_industry=getattr(campaign, "target_industry", None),
+        campaign_country=getattr(campaign, "target_country", None),
+        campaign_company_size=getattr(campaign, "target_company_size", None),
+        prospect_industry=str(industry) if industry else None,
+        prospect_country=str(country) if country else None,
+        company_size=size_text,
+        employee_count=employee_count,
+        industry_origin=industry_origin,
+        size_origin=size_origin,
+    )
+    if id_tier == ICP_TIER_REJECT:
+        # Role-first sin país en el hit: conservar lead (dims vacías), no import final.
+        region_only_unknown = "ubicación desconocida (ICP región configurada)"
+        if (
+            id_reason == region_only_unknown
+            and is_personal_linkedin_url(linkedin)
+            and not (str(country or "").strip())
+        ):
+            id_tier = ICP_TIER_NEAR
+        else:
+            return None
 
     compat, breakdown = score_prospeo_contact_fit(
         email=email,
@@ -382,21 +462,39 @@ def person_dict_to_role_lead(
         icp_target_industry=campaign.target_industry,
         icp_target_country=campaign.target_country,
         icp_target_company_size=campaign.target_company_size,
-        prospect_industry=str(industry) if industry else None,
+        prospect_industry=str(industry or industry_for_score or person.get("industry") or "") or None,
         prospect_country=str(country) if country else None,
+        company_size=size_text,
+        employee_count=employee_count,
+        industry_origin=industry_origin,
+        size_origin=size_origin,
         linkedin_url=linkedin,
     )
-    pid = str(person.get("person_id") or person.get("id") or uuid4().hex[:12])
+    raw_pid = str(person.get("person_id") or person.get("id") or "").strip()
+    pid = raw_pid or uuid4().hex[:12]
+    from app.services.intent_signals import raw_from_company
+    from app.services.lead_sourcing.role_alignment import normalized_role_for_persist
+
+    role_text = str(role)[:255] if role else None
     return LeadCandidateRead(
+        company_signals=raw_from_company(org),
         external_id=f"role-prospeo-{campaign.id}-{pid}-{idx}",
         provider="prospeo",
         first_name=(person.get("first_name") or "").strip() or None,
         last_name=(person.get("last_name") or "").strip() or None,
         name=name[:255],
         company_name=company_name[:255],
-        role=str(role)[:255] if role else None,
+        role=role_text,
+        role_normalized=normalized_role_for_persist(
+            role_text, icp_target_role=campaign.target_role
+        ),
         industry=str(industry)[:128] if industry else None,
+        industry_origin=industry_origin,
         country=str(country)[:128] if country else None,
+        city=str(city)[:128] if city else None,
+        company_country=str(geo.company_country)[:128] if geo.company_country else None,
+        geo_status=geo.status,
+        geo_reason=geo.reason,
         email=email,
         phone=phone,
         landline_phone=landline,
@@ -407,12 +505,17 @@ def person_dict_to_role_lead(
         company_website=f"https://{domain}" if domain else None,
         company_size=str(company_size)[:64] if company_size else None,
         employee_count=employee_count,
+        size_origin=size_origin,
+        source_person_id=raw_pid or None,
+        role_match_tier=role_tier,
         compatibility_score=compat,
         fit_tier="good" if compat >= fit_threshold else "low_fit",
         score_breakdown=f"Rol-first · {breakdown}",
         has_email=bool(email),
-        has_phone=bool(phone),
+        has_phone=bool(phone) or person_indicates_mobile_available(person),
         has_linkedin=is_personal_linkedin_url(linkedin),
+        email_verified=bool(email) and person_email_verified(person),
+        mobile_verified=person_mobile_verified(person),
         enriched_by_prospeo=True,
         enrichment_source="prospeo_role_first",
         enrichment_confidence=compat,
@@ -430,17 +533,25 @@ def search_role_first_people(
     exclude_linkedin: set[str] | None = None,
     exclude_phones: set[str] | None = None,
     require_mobile: bool = False,
+    db: Any | None = None,
+    titles: list[str] | None = None,
+    skip_tier_fill: bool = False,
 ) -> tuple[list[LeadCandidateRead], dict[str, Any]]:
     """
     Busca por rol ICP + región.
-    Search over-fetch (hasta ~2.5× limit); enrich-person si falta email/empresa o móvil (WA).
+    Search over-fetch (hasta ~2.5× limit); enrich-person si falta email/empresa
+    (email diferido si el primer toque no es mail). Móvil WA: lazy en channel enrich.
     exclude_* = contactos ya en la empresa (otras campañas) → se saltan para traer gente nueva.
+    require_mobile: solo prioriza hits con móvil gratis del search (no filtra VERIFIED).
     """
+    from app.services.campaign_sequence_channels import first_touch_channel
     from app.services.prospect_ingestion import phone_identity_keys
 
     variants, build_meta = build_role_first_filter_variants(
-        campaign, require_mobile=require_mobile
+        campaign, require_mobile=require_mobile, titles=titles
     )
+    first_ch = first_touch_channel(campaign)
+    defer_email = bool(first_ch) and first_ch not in ("email", "mail")
     excl_em = {(e or "").strip().lower() for e in (exclude_emails or set()) if e}
     excl_li = set()
     for u in exclude_linkedin or set():
@@ -455,12 +566,15 @@ def search_role_first_people(
         "role_rejected": 0,
         "company_dupes_skipped": 0,
         "enriched": 0,
+        "cache_hydrated": 0,
+        "email_deferred": 0,
         "errors": [],
         "attempts": [],
         "exclude_emails": len(excl_em),
         "exclude_linkedin": len(excl_li),
         "exclude_phones": len(excl_phones),
         "require_mobile": require_mobile,
+        "defer_email": defer_email,
         "mobile_rejected": 0,
         "mobile_deferred": 0,
         **build_meta,
@@ -475,8 +589,13 @@ def search_role_first_people(
     people_raw: list[dict[str, Any]] = []
     # Si hay muchos ya usados en la empresa, over-fetch más y más páginas.
     exclude_pressure = len(excl_em) + len(excl_li)
-    search_cap = max(limit * 2, min(120, limit * 3 + exclude_pressure))
-    pages = (1, 2, 3, 4) if exclude_pressure >= 5 else (1, 2)
+    from app.services.lead_sourcing.sourcing_efficiency import (
+        search_cap_for_need,
+        search_pages_for_need,
+    )
+
+    search_cap = search_cap_for_need(limit=limit, exclude_pressure=exclude_pressure)
+    pages = search_pages_for_need(exclude_pressure=exclude_pressure)
 
     for label, filters in variants:
         if len(people_raw) >= search_cap:
@@ -513,8 +632,7 @@ def search_role_first_people(
                 if not dedupe or dedupe in seen:
                     continue
                 role = person_role_from_hit(person)
-                score, _ = best_icp_role_match(campaign.target_role, role)
-                if score < MIN_ROLE_MATCH_FOR_IMPORT:
+                if not role_tier_passes(campaign.target_role, role):
                     diag["role_rejected"] += 1
                     continue
                 email_early, phone_early = extract_email_phone(person)
@@ -540,37 +658,88 @@ def search_role_first_people(
     # Enrich selectivo de email/empresa. Móvil WA: lazy en channel enrich al activar
     # (no gastar 10 créditos Prospeo acá; si search ya trajo número, se usa gratis).
     enrich_budget = max(0, int(max_enrich))
-    if require_mobile:
-        people_raw.sort(
-            key=lambda p: (
-                0 if person_mobile_verified(p) else 1,
-                0 if person_has_usable_mobile(p) else 1,
-            )
-        )
+    _tier_rank = {tier: idx for idx, tier in enumerate(ROLE_TIER_ORDER)}
+
+    def _people_raw_key(person: dict[str, Any]) -> tuple:
+        tier = classify_role_tier(campaign.target_role, person_role_from_hit(person))
+        rank = _tier_rank.get(tier or "", 99)
+        if require_mobile:
+            return (rank, *search_mobile_sort_key(person))
+        return (rank,)
+
+    people_raw.sort(key=_people_raw_key)
+    # L13: no pagar enrich si el hit no pasaría el piso de import (rol/ruido/ancla).
     enriched_raw: list[dict[str, Any]] = []
     for person in people_raw:
+        if db is not None:
+            try:
+                from app.services.nexus_contact_cache import hydrate_person_dict_from_cache
+
+                before = person
+                person = hydrate_person_dict_from_cache(db, person)
+                if person is not before and person.get("_nexus_from_cache"):
+                    diag["cache_hydrated"] = int(diag.get("cache_hydrated") or 0) + 1
+            except Exception:  # noqa: BLE001
+                pass
         email, _ = extract_email_phone(person)
         org = _org_blob(person)
         company = str(org.get("name") or person.get("company_name") or "").strip()
         need_email = not _email_usable(email)
+        if defer_email and need_email:
+            diag["email_deferred"] = int(diag.get("email_deferred") or 0) + 1
+            need_email = False
         need_company = not company
-        if (need_email or need_company) and enrich_budget > 0:
-            person = _maybe_enrich_if_needed(person, require_mobile=False)
+        if defer_email:
+            linkedin_pre_early = str(
+                person.get("linkedin_url")
+                or person.get("linkedin")
+                or person.get("profile_url")
+                or ""
+            ).strip()
+            if linkedin_pre_early:
+                need_company = False
+        role = person_role_from_hit(person)
+        linkedin_pre = str(
+            person.get("linkedin_url")
+            or person.get("linkedin")
+            or person.get("profile_url")
+            or ""
+        ).strip()
+        enrich_ok = (
+            role_tier_passes(campaign.target_role, role)
+            and not is_noisy_prospect(role=role, linkedin_url=linkedin_pre or None)
+            and bool(linkedin_pre or company or _email_usable(email))
+        )
+        if (need_email or need_company) and enrich_budget > 0 and enrich_ok:
+            person = _maybe_enrich_if_needed(
+                person,
+                require_mobile=False,
+                defer_email=defer_email,
+                db=None,  # ya hidratamos arriba
+            )
             enrich_budget -= 1
             diag["enriched"] += 1
             if PROSPEO_SEARCH_THROTTLE_SEC > 0:
                 time.sleep(PROSPEO_SEARCH_THROTTLE_SEC)
+        elif enrich_budget > 0 and not enrich_ok and (
+            need_email or need_company or linkedin_pre
+        ):
+            diag["enrich_skipped_icp"] = int(diag.get("enrich_skipped_icp") or 0) + 1
         if require_mobile and not person_has_usable_mobile(person):
             diag["mobile_deferred"] = int(diag.get("mobile_deferred") or 0) + 1
         enriched_raw.append(person)
 
     leads: list[LeadCandidateRead] = []
+    candidates: list[tuple[LeadCandidateRead, bool]] = []
     for idx, person in enumerate(enriched_raw):
-        if len(leads) >= limit:
-            break
         lead = person_dict_to_role_lead(person, campaign=campaign, idx=idx)
-        if lead is None:
-            continue
+        if lead is not None:
+            candidates.append((lead, person_has_usable_mobile(person)))
+    if require_mobile:
+        diag["search_mobile_free"] = sum(1 for _, free in candidates if free)
+        candidates = order_by_fit_with_free_mobile_tiebreak(candidates)
+    eligible: list[LeadCandidateRead] = []
+    for lead, _free in candidates:
         em_key = (lead.email or "").strip().lower()
         li_key = linkedin_slug_key(lead.linkedin_url) or ""
         phone_keys = phone_identity_keys(
@@ -583,7 +752,190 @@ def search_role_first_people(
         ):
             diag["company_dupes_skipped"] += 1
             continue
-        leads.append(lead)
-
+        eligible.append(lead)
+    if skip_tier_fill:
+        leads = eligible
+    else:
+        leads = select_by_role_tiers(
+            eligible,
+            icp_role=campaign.target_role,
+            get_role=lambda item: getattr(item, "role", None),
+            limit=limit,
+        )
     diag["kept"] = len(leads)
+    diag["role_tiers"] = {
+        tier: sum(1 for lead in leads if getattr(lead, "role_match_tier", None) == tier)
+        for tier in ROLE_TIER_ORDER
+    }
     return leads, diag
+
+
+def _lead_identity_key(lead: LeadCandidateRead) -> str:
+    pid = (getattr(lead, "source_person_id", None) or "").strip()
+    if pid:
+        return f"pid:{pid}"
+    slug = linkedin_slug_key(getattr(lead, "linkedin_url", None)) or ""
+    if slug:
+        return f"li:{slug}"
+    email = (getattr(lead, "email", None) or "").strip().lower()
+    if email:
+        return f"em:{email}"
+    return f"ext:{getattr(lead, 'external_id', '')}"
+
+
+def collect_role_first_people_progressive(
+    campaign: Campaign,
+    *,
+    limit: int = 40,
+    max_enrich: int = 10,
+    exclude_emails: set[str] | None = None,
+    exclude_linkedin: set[str] | None = None,
+    exclude_phones: set[str] | None = None,
+    require_mobile: bool = False,
+    db: Any | None = None,
+) -> tuple[list[LeadCandidateRead], dict[str, Any]]:
+    """Exactos (cache + búsqueda), después equivalentes, después similares. Para si llena el cupo."""
+    limit = max(0, int(limit))
+    diag: dict[str, Any] = {
+        "mode": "role_first_progressive",
+        "provider_queries": 0,
+        "stopped_at": None,
+        "nexus_cache": {},
+        "attempts": [],
+    }
+    if limit <= 0:
+        return [], diag
+
+    buckets: dict[str, list[Any]] = {tier: [] for tier in ROLE_TIER_ORDER}
+    if db is not None:
+        try:
+            from app.services.nexus_contact_cache import bucket_cached_leads_for_campaign
+
+            buckets, cache_diag = bucket_cached_leads_for_campaign(
+                db,
+                campaign,
+                limit=limit,
+                exclude_emails=exclude_emails,
+                exclude_linkedin=exclude_linkedin,
+                exclude_phones=exclude_phones,
+            )
+            diag["nexus_cache"] = cache_diag
+        except Exception as exc:  # noqa: BLE001
+            diag["nexus_cache"] = {"error": str(exc)[:200]}
+            buckets = {tier: [] for tier in ROLE_TIER_ORDER}
+
+    selected: list[LeadCandidateRead] = []
+    seen: set[str] = set()
+    search_leads: list[LeadCandidateRead] = []
+
+    def _take(leads: list[Any], *, tier: str) -> bool:
+        for lead in leads:
+            if getattr(lead, "role_match_tier", None) not in (tier, None):
+                if classify_role_tier(campaign.target_role, getattr(lead, "role", None)) != tier:
+                    continue
+            key = _lead_identity_key(lead)
+            if not key or key in seen:
+                continue
+            if getattr(lead, "role_match_tier", None) is None:
+                try:
+                    lead.role_match_tier = tier  # type: ignore[misc]
+                except Exception:  # noqa: BLE001
+                    pass
+            seen.add(key)
+            selected.append(lead)
+            if len(selected) >= limit:
+                return True
+        return False
+
+    # Cache solo como semilla chica: si llena el cupo, Prospeo nunca corre y
+    # campañas nuevas (p.ej. España) se quedan con basura de otra región.
+    cache_seed = max(0, min(3, limit // 5))
+    if cache_seed:
+        _take((buckets.get("exact") or [])[:cache_seed], tier="exact")
+
+    remain = limit - len(selected)
+    exact_titles = prospeo_role_title_includes(campaign.target_role)
+    if remain > 0 and exact_titles:
+        exact_found, exact_diag = search_role_first_people(
+            campaign,
+            limit=remain,
+            max_enrich=max_enrich,
+            exclude_emails=exclude_emails,
+            exclude_linkedin=exclude_linkedin,
+            exclude_phones=exclude_phones,
+            require_mobile=require_mobile,
+            db=db,
+            titles=exact_titles,
+            skip_tier_fill=True,
+        )
+        diag["provider_queries"] += 1
+        diag["attempts"].extend(exact_diag.get("attempts") or [])
+        diag["exact_search"] = {
+            "raw_hits": exact_diag.get("raw_hits"),
+            "filters_tried": exact_diag.get("filters_tried"),
+            "enriched": exact_diag.get("enriched"),
+        }
+        search_leads.extend(exact_found)
+        _take(
+            [lead for lead in exact_found if getattr(lead, "role_match_tier", None) == "exact"],
+            tier="exact",
+        )
+        if len(selected) >= limit:
+            diag["stopped_at"] = "exact_search"
+            diag["kept"] = len(selected)
+            return selected, diag
+
+    if cache_seed:
+        _take((buckets.get("equivalent") or [])[:cache_seed], tier="equivalent")
+
+    _take(
+        [lead for lead in search_leads if getattr(lead, "role_match_tier", None) == "equivalent"],
+        tier="equivalent",
+    )
+
+    remain = limit - len(selected)
+    equiv_titles = prospeo_equivalent_title_includes(campaign.target_role)
+    if remain > 0 and equiv_titles:
+        equiv_found, equiv_diag = search_role_first_people(
+            campaign,
+            limit=remain,
+            max_enrich=max_enrich,
+            exclude_emails=exclude_emails,
+            exclude_linkedin=exclude_linkedin,
+            exclude_phones=exclude_phones,
+            require_mobile=require_mobile,
+            db=db,
+            titles=equiv_titles,
+            skip_tier_fill=True,
+        )
+        diag["provider_queries"] += 1
+        diag["attempts"].extend(equiv_diag.get("attempts") or [])
+        diag["equivalent_search"] = {
+            "raw_hits": equiv_diag.get("raw_hits"),
+            "filters_tried": equiv_diag.get("filters_tried"),
+            "enriched": equiv_diag.get("enriched"),
+        }
+        search_leads.extend(equiv_found)
+        _take(
+            [lead for lead in equiv_found if getattr(lead, "role_match_tier", None) == "equivalent"],
+            tier="equivalent",
+        )
+        if len(selected) >= limit:
+            diag["stopped_at"] = "equivalent_search"
+            diag["kept"] = len(selected)
+            return selected, diag
+
+    if cache_seed:
+        _take((buckets.get("similar") or [])[:cache_seed], tier="similar")
+
+    _take(
+        [lead for lead in search_leads if getattr(lead, "role_match_tier", None) == "similar"],
+        tier="similar",
+    )
+    diag["stopped_at"] = "similar_leftover" if selected else "exhausted"
+    diag["kept"] = len(selected)
+    diag["role_tiers"] = {
+        tier: sum(1 for lead in selected if getattr(lead, "role_match_tier", None) == tier)
+        for tier in ROLE_TIER_ORDER
+    }
+    return selected, diag

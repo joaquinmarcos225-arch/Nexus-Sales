@@ -1,5 +1,7 @@
 """Validación de copy SDR: personalización, sin culpa en follow-ups."""
 
+import re
+
 from app.services.lead_sourcing.sdr_playbook_outreach import (
     _GUILT_FOLLOWUP_BANNED,
     _PAIN_ASSUMPTION_BANNED,
@@ -99,7 +101,24 @@ def test_li_and_wa_first_touch_prefer_paragraphs():
     )
     assert "\n\n" in li.body
     assert "\n\n" in wa.body
-    assert len(wa.body) < len(li.body) or len(wa.body.split()) <= len(li.body.split())
+    # WA cold bank fusiona hook + valor en un párrafo; LI separa valor (más párrafos).
+    # El índice de plantilla/CTA es por canal (seed distinto), no comparar longitud total.
+    li_paras = [p for p in li.body.split("\n\n") if p.strip()]
+    wa_paras = [p for p in wa.body.split("\n\n") if p.strip()]
+    assert len(wa_paras) <= len(li_paras)
+    assert "CEO de Acme SA." in wa.body
+    assert "Nosotros desde Nexus Sales" in wa.body
+    # Valor en el mismo párrafo que el hook (plantilla _nexus_wa_cold).
+    assert re.search(
+        r"CEO de Acme SA\.\s+Nosotros desde Nexus Sales",
+        wa.body,
+        re.I,
+    )
+    assert re.search(
+        r"CEO de Acme SA\.\n\nNosotros desde Nexus Sales",
+        li.body,
+        re.I,
+    )
 
 
 def test_validate_day13_rejects_guilt_accepts_bridge():

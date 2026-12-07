@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,8 +13,8 @@ from app.models.credit_wallet import CreditWallet
 from app.models.enums import UserRole
 from app.models.product import Product
 from app.models.user import User
-from app.services.credit_ledger import current_plan_cycle_key, record_credit_ledger
-from app.services.credit_plans import credits_for_plan, normalize_plan_key, plan_definition
+from app.services.credit_ledger import record_credit_ledger
+from app.services.credit_plans import normalize_plan_key, plan_definition
 
 
 class OnboardingError(Exception):
@@ -29,6 +28,21 @@ def workspace_signup_allowed() -> bool:
         "yes",
         "on",
     )
+
+
+def add_empty_wallet(db: Session, company: Company) -> CreditWallet:
+    """Empresa nueva arranca sin créditos: se activan cuando Nexus registra el pago del plan."""
+    wallet = CreditWallet(company_id=company.id, total_balance=0, plan_cycle_key=None, plan_last_credited_at=None)
+    db.add(wallet)
+    plan_def = plan_definition(company.plan)
+    record_credit_ledger(
+        db,
+        company_id=company.id,
+        kind="plan_seed",
+        amount=0,
+        note=f"Alta {plan_def.label}: sin créditos hasta que Nexus registre el pago del plan",
+    )
+    return wallet
 
 
 def register_workspace(
@@ -46,7 +60,29 @@ def register_workspace(
         raise OnboardingError(
             "El registro de empresas está deshabilitado. Contactá a soporte Nexus."
         )
+    return create_workspace(
+        db,
+        company_name=company_name,
+        employee_count=employee_count,
+        plan=plan,
+        first_name=first_name,
+        last_name=last_name,
+        email=email,
+        password=password,
+    )
 
+
+def create_workspace(
+    db: Session,
+    *,
+    company_name: str,
+    employee_count: int,
+    plan: str,
+    first_name: str,
+    last_name: str,
+    email: str,
+    password: str,
+) -> tuple[Company, User]:
     name = company_name.strip()
     if not name:
         raise OnboardingError("Nombre de empresa requerido")
@@ -61,23 +97,7 @@ def register_workspace(
     db.add(company)
     db.flush()
 
-    initial_credits = credits_for_plan(plan_key)
-    cycle = current_plan_cycle_key()
-    wallet = CreditWallet(
-        company_id=company.id,
-        total_balance=initial_credits,
-        plan_cycle_key=cycle,
-        plan_last_credited_at=datetime.now(UTC),
-    )
-    db.add(wallet)
-    plan_def = plan_definition(plan_key)
-    record_credit_ledger(
-        db,
-        company_id=company.id,
-        kind="plan_seed",
-        amount=initial_credits,
-        note=f"Alta {plan_def.label}: +{initial_credits} créditos al pool ({cycle})",
-    )
+    add_empty_wallet(db, company)
 
     product = Product(
         company_id=company.id,

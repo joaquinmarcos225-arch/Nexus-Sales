@@ -163,8 +163,9 @@ export const EFFECTIVE_STATUS = {
     pillClass: 'bg-zinc-100 text-zinc-700 ring-zinc-300/80',
   },
   dry_run: {
-    label: 'Modo prueba (simulado)',
-    pillClass: 'bg-zinc-100 text-zinc-900 ring-zinc-300/80',
+    // No decir «prueba» a testers/clientes: se ve como pendiente de conectar.
+    label: 'No conectado',
+    pillClass: 'bg-zinc-100 text-zinc-700 ring-zinc-300/80',
   },
   functional: {
     label: 'Conectado y funcional',

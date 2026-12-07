@@ -25,6 +25,7 @@ dist/
 Thumbs.db
 
 backend/.env
+backend/.env.meow
 frontend/.env
 
 # Copia local solo para build Docker/Railway (fuente: /browser-extension)
@@ -34,3 +35,17 @@ backend/browser-extension/
 _registro_dnda/
 SUBIR_ESTE_ARCHIVO.zip
 Nexus_Sales_SOFTWARE.zip
+
+# Local DB sidecars / stray DBs
+backend/data/*.db-shm
+backend/data/*.db-wal
+backend/nexus.db
+backend/_tmp_*
+backend/_diag_*
+backend/_ro_*
+backend/_railway_*
+backend/_vercel_*
+frontend/_vercel_*
+_recovery/
+nexus-base/
+services/nexus-whatsapp/data/

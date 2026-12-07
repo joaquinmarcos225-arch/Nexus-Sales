@@ -27,6 +27,8 @@ class Campaign(Base):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), nullable=False)
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # None = campaña normal; "postergados" = contenedor de reactivación por vendedor.
+    kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
     autopilot_status: Mapped[str] = mapped_column(String(16), nullable=False, default="off")
     autopilot_last_cycle_at: Mapped[datetime | None] = mapped_column(
@@ -47,17 +49,19 @@ class Campaign(Base):
     target_interests: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     prospect_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Total acumulado de prospectos encontrados/importados (no baja al eliminar).
+    prospects_found_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     calendar_link: Mapped[str] = mapped_column(String(2048), nullable=False)
     timezone: Mapped[str] = mapped_column(String(128), nullable=False)
     available_hours: Mapped[str] = mapped_column(Text, nullable=False)
     tone: Mapped[str] = mapped_column(String(255), nullable=False)
 
-    # Canales permitidos. MVP: LinkedIn + email (WhatsApp opcional cuando Meta esté listo).
+    # Canales permitidos. Default = LinkedIn + email + WhatsApp (Meow nativo).
     allowed_channels: Mapped[list[str]] = mapped_column(
         JSON,
         nullable=False,
-        default=lambda: ["linkedin", "email"],
+        default=lambda: ["linkedin", "email", "whatsapp"],
     )
 
     estimated_meetings_min: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -86,14 +90,14 @@ class Campaign(Base):
     max_auto_followups: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Si False, no se programan follow-ups automáticos tras la secuencia de 7 toques.
     post_sequence_followup_enabled: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=True
+        Boolean, nullable=False, default=False
     )
 
     # Modo real Gmail: draft_only o auto_send (requiere NEXUS_AUTO_SEND_ENABLED=1).
     outreach_email_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="auto_send")
     # Respuesta automática a inbound: borrador vs envío (delay en minutos).
     inbound_reply_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="auto_send")
-    inbound_reply_delay_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    inbound_reply_delay_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # Pausa instantánea de automatización (scheduler / follow-ups / ticks).
     automation_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # manual | semi_auto | full_auto — control operativo unificado

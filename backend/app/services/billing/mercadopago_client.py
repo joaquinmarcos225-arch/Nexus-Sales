@@ -134,22 +134,16 @@ def _fetch_payment(payment_id: str) -> dict[str, Any]:
 
 
 def _company_from_external_ref(db: Session, ref: str) -> tuple[Company | None, str | None]:
-    # nexus-company-{id}-plan-{plan}
-    ref = (ref or "").strip()
-    if not ref.startswith("nexus-company-"):
+    # nexus-company-{id}-plan-{plan} | nexus-company-{id}-pack-{key}
+    from app.services.billing.credit_pack_checkout import parse_nexus_external_ref
+
+    company_id, ref_type, ref_value = parse_nexus_external_ref(ref)
+    if company_id is None:
         return None, None
-    parts = ref.split("-")
-    # nexus, company, {id}, plan, {plan}
-    try:
-        idx = parts.index("company")
-        company_id = int(parts[idx + 1])
-        plan = None
-        if "plan" in parts:
-            plan = parts[parts.index("plan") + 1]
-        company = db.get(Company, company_id)
-        return company, plan
-    except (ValueError, IndexError):
-        return None, None
+    company = db.get(Company, company_id)
+    if ref_type == "plan":
+        return company, ref_value
+    return company, None
 
 
 def handle_webhook(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
@@ -207,15 +201,22 @@ def handle_webhook(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "action": "preapproval_ignored", "status": status}
 
     if topic in ("payment", "subscription_authorized_payment") and resource_id:
+        from app.services.billing.credit_pack_checkout import (
+            fulfill_credit_pack_purchase,
+            parse_nexus_external_ref,
+        )
+
         pay = _fetch_payment(resource_id)
         status = str(pay.get("status") or "").lower()
-        company, plan = _company_from_external_ref(
-            db, str(pay.get("external_reference") or "")
-        )
+        ext_ref = str(pay.get("external_reference") or "")
+        company_id, ref_type, ref_value = parse_nexus_external_ref(ext_ref)
+        company, plan = _company_from_external_ref(db, ext_ref)
         meta = pay.get("metadata") or {}
         if isinstance(meta, dict) and company is None and meta.get("company_id"):
             company = db.get(Company, int(meta["company_id"]))
+            company_id = company.id if company else company_id
             plan = plan or meta.get("plan")
+        pack_key = ref_value if ref_type == "pack" else (meta.get("pack_key") if isinstance(meta, dict) else None)
         pre_id = str(
             (pay.get("metadata") or {}).get("preapproval_id")
             or pay.get("point_of_interaction", {})
@@ -228,6 +229,15 @@ def handle_webhook(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
         if company is None:
             return {"ok": False, "reason": "company_not_found"}
         if status == "approved":
+            if pack_key:
+                result = fulfill_credit_pack_purchase(
+                    db,
+                    company.id,
+                    str(pack_key),
+                    provider=billing.PROVIDER_MP,
+                    payment_ref=resource_id,
+                )
+                return {**result, "action": result.get("action", "pack_credited")}
             if not billing.has_paid_subscription(company):
                 billing.activate_paid_plan(
                     db,

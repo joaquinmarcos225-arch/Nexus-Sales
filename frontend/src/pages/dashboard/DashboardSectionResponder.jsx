@@ -118,6 +118,12 @@ export default function DashboardSectionResponder() {
                     <p className="mt-1 text-[11px] text-nx-muted">
                       {item.campaign_name} · inbound {fmtDate(item.last_inbound_at)}
                     </p>
+                    {item.conversation_summary ? (
+                      <p className="mt-2 text-xs leading-relaxed text-nx-ink/90">
+                        <span className="font-semibold text-nx-muted">Resumen · </span>
+                        {item.conversation_summary}
+                      </p>
+                    ) : null}
                   </div>
                   <Link
                     to={item.focus_url || `/campanas/${item.campaign_id}`}

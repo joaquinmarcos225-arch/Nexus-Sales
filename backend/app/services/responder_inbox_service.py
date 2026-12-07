@@ -41,7 +41,7 @@ def _has_pending_email_auto_reply(db: Session, prospect_id: int) -> bool:
         select(OutreachTask.id)
         .where(
             OutreachTask.prospect_id == prospect_id,
-            OutreachTask.kind == TASK_KIND_INBOUND_AUTO_REPLY,
+            OutreachTask.task_kind == TASK_KIND_INBOUND_AUTO_REPLY,
             OutreachTask.status == "pending",
         )
         .limit(1)
@@ -97,6 +97,9 @@ def build_responder_inbox(
             if isinstance(prospect.last_inbound_at, datetime)
             else prospect.last_inbound_at,
             "sequence_paused": bool(getattr(prospect, "sequence_paused", False)),
+            "conversation_summary": (getattr(prospect, "conversation_summary", None) or "").strip() or None,
+            "interest_level": getattr(prospect, "interest_level", None) or "low",
+            "objection_type": getattr(prospect, "objection_type", None),
         }
 
         action, is_reply = _task_action(db, prospect)

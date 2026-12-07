@@ -24,6 +24,11 @@ LEDGER_KIND_LABELS = {
     "subscription_renewal": "Renovación de suscripción",
     "plan_upgrade": "Upgrade de plan",
     "payment_failed": "Pago fallido",
+    "pack_purchase": "Compra de paquete de créditos",
+    "followup_reserve": "Follow-up manual (pipeline)",
+    "offboard_return": "Devolución por desvinculación",
+    "explorar_search": "Búsquedas en Explorar",
+    "explorar_reveal": "Contacto revelado en Explorar",
 }
 
 

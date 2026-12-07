@@ -103,6 +103,13 @@ export function NavIcon({ name, className = 'size-5' }) {
           />
         </svg>
       )
+    case 'explorar':
+      return (
+        <svg {...common}>
+          <circle cx="10.5" cy="10.5" r="6.25" />
+          <path strokeLinecap="round" strokeLinejoin="round" d="M15.25 15.25L20.25 20.25" />
+        </svg>
+      )
     case 'pipeline':
       return (
         <svg {...common}>

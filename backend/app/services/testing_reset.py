@@ -101,6 +101,8 @@ def reset_company_testing_data(db: Session, *, company_id: int) -> dict[str, Any
         prospect.commercial_state = COMMERCIAL_PROSPECCION
         prospect.commercial_state_is_testing = False
         prospect.conversation_state = CONV_NONE
+        prospect.conversation_summary = None
+        prospect.conversation_summary_updated_at = None
 
         prospect.sequence_started_at = None
         prospect.sequence_playbook_draft = None

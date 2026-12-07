@@ -13,6 +13,7 @@ import {
   hasRealLinkedInUrl,
   linkedInOpenUrl,
 } from '../../utils/linkedinAssist.js'
+import { linkedInClipboardText } from '../../utils/linkedinDraftBubbles.js'
 import { LinkedInAssistQueue } from '../outreach/LinkedInAssistQueue.jsx'
 
 export function CampaignLinkedInAssistedSection({ campaignId, freeze, onChanged }) {
@@ -62,8 +63,8 @@ export function CampaignLinkedInAssistedSection({ campaignId, freeze, onChanged 
     setError(null)
     try {
       const res = await beginLinkedInAssistedSession(task.prospect_id)
-      const text = (res?.message || task.message || '').trim()
-      const clipboardOk = await copyTextToClipboard(text)
+      const text = linkedInClipboardText((res?.message || task.message || '').trim())
+      const clipboardOk = text ? await copyTextToClipboard(text) : false
       const url = linkedInOpenUrl(task.linkedin_url)
       if (url) {
         window.open(url, '_blank', 'noopener,noreferrer')

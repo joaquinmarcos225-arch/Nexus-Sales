@@ -31,7 +31,14 @@ _INTL_MOBILE = (
     re.compile(r"^57\d{10}$"),  # CO
     re.compile(r"^51\d{9}$"),  # PE
     re.compile(r"^598\d{8,9}$"),  # UY
+    re.compile(r"^591\d{8}$"),  # BO
+    re.compile(r"^506\d{8}$"),  # CR
+    re.compile(r"^507\d{8}$"),  # PA
     re.compile(r"^34\d{9}$"),  # ES
+    re.compile(r"^33[67]\d{8}$"),  # FR móvil
+    re.compile(r"^44\d{10}$"),  # UK
+    re.compile(r"^49\d{10,11}$"),  # DE
+    re.compile(r"^972\d{9,10}$"),  # IL
 )
 
 
@@ -79,11 +86,32 @@ def is_whatsapp_mobile_digits(digits: str) -> bool:
     for pat in _INTL_MOBILE:
         if pat.match(digits):
             return True
+    if not digits.startswith("54") and _is_world_mobile(digits):
+        return True
     # Internacional genérico: 12–15 dígitos, no empieza en 0
     if 12 <= len(digits) <= 15 and not digits.startswith("0"):
         if not digits.startswith("54"):
             return True
     return False
+
+
+def _is_world_mobile(digits: str) -> bool:
+    """Celular válido de cualquier país según el plan de numeración (libphonenumber)."""
+    try:
+        import phonenumbers
+        from phonenumbers import PhoneNumberType
+    except ImportError:
+        return False
+    try:
+        num = phonenumbers.parse("+" + digits, None)
+    except phonenumbers.NumberParseException:
+        return False
+    if not phonenumbers.is_valid_number(num):
+        return False
+    return phonenumbers.number_type(num) in (
+        PhoneNumberType.MOBILE,
+        PhoneNumberType.FIXED_LINE_OR_MOBILE,
+    )
 
 
 def normalize_local_ar_to_e164(digits: str) -> str:
@@ -116,6 +144,32 @@ def sanitize_whatsapp_mobile(raw: str | None) -> str | None:
     if not is_whatsapp_mobile_digits(digits):
         return None
     return cleaned
+
+
+def coerce_manual_ar_mobile(raw: str | None) -> str | None:
+    """
+    Número que el vendedor cargó a mano como WhatsApp, escrito sin el 9 / con 0 y 15:
+    «+54 3476 362762», «3476 362762», «03476 15362762», «+54 11 6155-8852» → +549…
+    """
+    if is_usable_whatsapp_mobile(raw):
+        return sanitize_whatsapp_mobile(raw)
+    digits = digits_only(raw)
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if digits.startswith("54") and not digits.startswith("549"):
+        digits = digits[2:]
+    elif digits.startswith("0"):
+        digits = digits[1:]
+    elif digits.startswith("549"):
+        digits = digits[3:]
+    for area_len in (2, 3, 4):
+        if len(digits) == 12 and digits[area_len : area_len + 2] == "15":
+            digits = digits[:area_len] + digits[area_len + 2 :]
+            break
+    if len(digits) != 10 or digits.startswith(("0", "15")):
+        return None
+    candidate = "+549" + digits
+    return candidate if is_usable_whatsapp_mobile(candidate) else None
 
 
 def is_usable_whatsapp_mobile(raw: str | None) -> bool:

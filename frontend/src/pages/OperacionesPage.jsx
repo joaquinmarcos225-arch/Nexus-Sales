@@ -43,6 +43,21 @@ function Panel({ title, hint, children, className = '' }) {
   )
 }
 
+const AUTOMATION_STATE_STYLES = {
+  automatic: 'bg-emerald-50 text-emerald-800 ring-emerald-200',
+  human_required: 'bg-amber-50 text-amber-900 ring-amber-200',
+  blocked: 'bg-red-50 text-red-800 ring-red-200',
+  information_only: 'bg-sky-50 text-sky-800 ring-sky-200',
+  unavailable: 'bg-zinc-50 text-zinc-700 ring-zinc-200',
+}
+
+const LIMIT_LABELS = {
+  email: 'Email',
+  linkedin_invite: 'Invitaciones LinkedIn',
+  linkedin_dm: 'Mensajes LinkedIn',
+  whatsapp: 'WhatsApp',
+}
+
 function fmtTime(iso) {
   if (!iso) return '—'
   try {
@@ -211,6 +226,16 @@ export default function OperacionesPage() {
           </div>
         ) : null}
 
+        {overview && sched?.email_auto_send_live && overview.real_mode && !overview.global_automation_stop ? (
+          <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+            <p className="font-semibold">Envío automático de email activo</p>
+            <p className="mt-1">
+              Si una secuencia arranca, Gmail puede salir solo. La parada de emergencia corta esos envíos.
+              LinkedIn sigue siendo click humano.
+            </p>
+          </div>
+        ) : null}
+
         {overview ? (
           <>
             <section className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
@@ -232,6 +257,11 @@ export default function OperacionesPage() {
               </Panel>
             </div>
 
+            <AutomationVisibilityPanel
+              visibility={overview.automation_visibility}
+              campaigns={overview.campaigns || []}
+            />
+
             <Panel title="Control por campaña" hint="Modo manual, semi-auto o full-auto" className="mb-6">
               <CampaignModeTable
                 campaigns={overview.campaigns || []}
@@ -247,6 +277,155 @@ export default function OperacionesPage() {
         ) : null}
       </div>
     </>
+  )
+}
+
+function AutomationStatePill({ state, labels }) {
+  const label = labels?.[state] || state || 'Información no disponible'
+  const cls = AUTOMATION_STATE_STYLES[state] || AUTOMATION_STATE_STYLES.unavailable
+  return (
+    <span className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ${cls}`}>
+      {label}
+    </span>
+  )
+}
+
+function AutomationVisibilityPanel({ visibility, campaigns }) {
+  const states = visibility?.states || {}
+  const modes = visibility?.modes || []
+  return (
+    <Panel
+      title="Qué puede hacer Nexus"
+      hint="Reglas efectivas de automatización. Full-auto habilita acciones, pero no garantiza un envío."
+      className="mb-6"
+    >
+      <div className="mt-3 grid gap-3 md:grid-cols-3">
+        {modes.map((mode) => (
+          <div key={mode.mode} className="rounded-lg border border-nx-border bg-nx-card-muted p-3">
+            <p className="text-xs font-semibold text-nx-ink">{mode.label}</p>
+            <p className="mt-1 text-[11px] leading-5 text-nx-muted">{mode.summary}</p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <AutomationStatePill state={mode.outbound_email} labels={states} />
+              <span className="self-center text-[10px] text-nx-subtle">email outbound</span>
+              <AutomationStatePill state={mode.inbound_reply} labels={states} />
+              <span className="self-center text-[10px] text-nx-subtle">inbound</span>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-4 space-y-4">
+        {campaigns.map((campaign) => (
+          <CampaignAutomationRules
+            key={campaign.id}
+            campaign={campaign}
+            labels={states}
+          />
+        ))}
+      </div>
+    </Panel>
+  )
+}
+
+function CampaignAutomationRules({ campaign, labels }) {
+  const rules = campaign.automation_visibility
+  if (!rules) {
+    return (
+      <div className="rounded-lg border border-nx-border p-3">
+        <p className="text-xs font-semibold text-nx-ink">{campaign.name}</p>
+        <div className="mt-2">
+          <AutomationStatePill state="unavailable" labels={labels} />
+        </div>
+      </div>
+    )
+  }
+  const activeBlockers = (rules.blockers || []).filter((item) => item.blocked)
+  return (
+    <div className="rounded-lg border border-nx-border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <Link to={`/campanas/${campaign.id}`} className="text-xs font-semibold text-nx-ink hover:text-nx-brand">
+            {campaign.name}
+          </Link>
+          <p className="mt-0.5 text-[10px] text-nx-subtle">
+            Modo {MODE_LABELS[rules.mode] || rules.mode}
+          </p>
+        </div>
+        {activeBlockers.length ? (
+          <span className="text-[10px] font-medium text-red-700">
+            {activeBlockers.length} bloqueo(s) activo(s)
+          </span>
+        ) : null}
+      </div>
+
+      <div className="mt-3 grid gap-2 lg:grid-cols-2">
+        {(rules.actions || []).map((action) => (
+          <div key={action.id} className="rounded-md bg-nx-card-muted p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-semibold text-nx-ink">{action.label}</p>
+              <AutomationStatePill state={action.state} labels={labels} />
+            </div>
+            <p className="mt-1 text-[10px] leading-4 text-nx-muted">{action.detail}</p>
+          </div>
+        ))}
+      </div>
+
+      {activeBlockers.length ? (
+        <div className="mt-3 rounded-md border border-red-100 bg-red-50/70 p-2.5">
+          <p className="text-[10px] font-semibold text-red-800">Condiciones que bloquean el autoenvío</p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[10px] text-red-700">
+            {activeBlockers.map((item) => <li key={item.id}>{item.label}: {item.detail}</li>)}
+          </ul>
+        </div>
+      ) : null}
+
+      <AutomationLimits limits={rules.limits} available={rules.limits_available} labels={labels} />
+
+      {(rules.unavailable_checks || []).length ? (
+        <p className="mt-2 text-[10px] text-nx-subtle">
+          No disponible por anticipado: {rules.unavailable_checks.join(' ')}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+function AutomationLimits({ limits, available, labels }) {
+  if (!available || !limits) {
+    return (
+      <div className="mt-3 flex items-center gap-2">
+        <AutomationStatePill state="unavailable" labels={labels} />
+        <span className="text-[10px] text-nx-muted">Consumo y límites por canal.</span>
+      </div>
+    )
+  }
+  return (
+    <div className="mt-3">
+      <p className="text-[10px] font-semibold uppercase tracking-wide text-nx-muted">
+        Límites y consumo actual del SDR
+      </p>
+      <div className="mt-1.5 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+        {Object.entries(limits).map(([kind, row]) => {
+          const effective = row.effective_limit ?? row.limit
+          return (
+            <div key={kind} className="rounded-md border border-nx-border px-2.5 py-2 text-[10px]">
+              <p className="font-semibold text-nx-ink">{LIMIT_LABELS[kind] || kind}</p>
+              <p className="mt-0.5 text-nx-muted">
+                {row.used ?? 0} usados · {row.remaining ?? 0} disponibles · límite {effective ?? '—'}
+              </p>
+              {row.week_limit != null ? (
+                <p className="mt-0.5 text-nx-subtle">7 días: {row.week_used ?? 0}/{row.week_limit}</p>
+              ) : null}
+              {row.month_unanswered_limit != null ? (
+                <p className="mt-0.5 text-nx-subtle">
+                  Mes sin respuesta: {row.month_unanswered_used ?? 0}/{row.month_unanswered_limit}
+                </p>
+              ) : null}
+            </div>
+          )
+        })}
+      </div>
+    </div>
   )
 }
 
@@ -286,6 +465,11 @@ function StatusPills({ overview, sched, integ }) {
               ? 'WhatsApp Web asistido'
               : 'WhatsApp (extensión)'
         }
+      />
+      <StatusPill
+        ok={Boolean(sched?.email_auto_send_live)}
+        warn={!sched?.email_auto_send_live}
+        label={sched?.email_auto_send_live ? 'Auto-envío email ON' : 'Auto-envío email OFF'}
       />
       <StatusPill
         ok={!overview.global_automation_stop}

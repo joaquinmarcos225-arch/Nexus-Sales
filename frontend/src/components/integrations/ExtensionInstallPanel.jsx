@@ -1,6 +1,32 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { openExtensionStore, resolveExtensionStoreUrl } from '../../utils/extensionStore.js'
+import { describeExtensionStatus, fetchExtensionStatus } from '../../utils/whatsappAssistExtension.js'
 import { WhatsAppMark } from './integrationUi.jsx'
+
+const STATUS_COLORS = {
+  ok: '#065F46',
+  warn: '#92400E',
+  muted: '#667781',
+}
+
+function useExtensionStatus(enabled) {
+  const [status, setStatus] = useState(undefined)
+  useEffect(() => {
+    if (!enabled) return undefined
+    let alive = true
+    const load = async () => {
+      const next = await fetchExtensionStatus()
+      if (alive) setStatus(next)
+    }
+    void load()
+    const id = setInterval(load, 10000)
+    return () => {
+      alive = false
+      clearInterval(id)
+    }
+  }, [enabled])
+  return status
+}
 
 const WA = {
   dark: '#128C7E',
@@ -11,6 +37,8 @@ const WA = {
 
 export function ExtensionInstallPanel({ detected }) {
   const storeUrl = useMemo(() => resolveExtensionStoreUrl(), [])
+  const status = useExtensionStatus(detected)
+  const statusInfo = detected && status !== undefined ? describeExtensionStatus(status) : null
 
   return (
     <section
@@ -53,6 +81,13 @@ export function ExtensionInstallPanel({ detected }) {
           {detected ? 'Detectada' : 'No detectada'}
         </span>
       </div>
+
+      {statusInfo ? (
+        <p className="mt-4 text-sm font-medium" style={{ color: STATUS_COLORS[statusInfo.tone] }}>
+          {statusInfo.text}
+          {status?.version ? <span className="ml-2 text-xs font-normal opacity-70">v{status.version}</span> : null}
+        </p>
+      ) : null}
 
       {storeUrl && !detected ? (
         <div className="mt-4">

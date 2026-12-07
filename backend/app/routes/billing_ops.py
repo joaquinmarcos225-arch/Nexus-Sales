@@ -24,7 +24,7 @@ from app.services.billing_ops import (
 )
 from app.services.credit_ledger import current_plan_cycle_key
 from app.services.credit_plans import list_contact_plans, plan_economics_dict
-from app.services.credits import CreditError, assert_gerente_actor
+from app.services.credits import CreditError
 
 router = APIRouter(tags=["billing-ops"])
 
@@ -56,12 +56,15 @@ def _err(exc: CreditError) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
 
 
+def _require_ops(user: User) -> None:
+    from app.services.support import is_nexus_support_ops
+
+    if not is_nexus_support_ops(user):
+        raise HTTPException(status_code=403, detail="Los cobros los maneja el equipo de Nexus.")
+
+
 def _ops_company(company_id: int, db: Session, user: User) -> Company:
-    """Ops CostGuard: director/owner puede operar cualquier empresa del tablero."""
-    try:
-        assert_gerente_actor(user)
-    except CreditError as e:
-        raise HTTPException(status_code=403, detail=str(e)) from e
+    _require_ops(user)
     company = db.get(Company, company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
@@ -81,10 +84,7 @@ def ops_board(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict:
-    try:
-        assert_gerente_actor(user)
-    except CreditError as e:
-        raise HTTPException(status_code=403, detail=str(e)) from e
+    _require_ops(user)
     companies = list(db.scalars(select(Company).order_by(Company.id.asc())).all())
     data = board_for_companies(db, companies, cycle_key=cycle_key)
     db.commit()

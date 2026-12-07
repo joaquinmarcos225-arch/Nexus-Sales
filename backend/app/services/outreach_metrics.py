@@ -102,21 +102,42 @@ def distinct_prospects_with_real_gmail_outbound_campaign(db: Session, campaign_i
     return int(n or 0)
 
 
+def _sent_outbound_evidence():
+    """Prueba de que el mensaje salió. Un borrador o una fila suelta no alcanza."""
+    return or_(
+        OutreachMessage.gmail_message_id.isnot(None),
+        OutreachMessage.whatsapp_message_id.isnot(None),
+        OutreachMessage.linkedin_message_id.isnot(None),
+        OutreachMessage.message.startswith("[LinkedIn · enviado"),
+        OutreachMessage.message.startswith("[WhatsApp · enviado"),
+        OutreachMessage.message.startswith("[Llamada · registrada"),
+        OutreachMessage.message.startswith("[Gmail · primer contacto automático Nexus]"),
+        OutreachMessage.message.startswith("[WhatsApp · secuencia"),
+    )
+
+
 def distinct_prospects_contacted_campaign(db: Session, campaign_id: int) -> int:
     """
-    Contactados = outbound real (cualquier canal).
-    No cuenta solo «secuencia iniciada»: LinkedIn/WhatsApp pueden estar
-    en cola/verificando sin haber enviado aún (evita progreso falso al 100%).
+    Contactados = envío real de la secuencia, en esta campaña.
+    No cuenta: alta de prospecto, secuencia sin arrancar, borrador/cola,
+    ni outbound viejo de otra tanda o de un prospecto que ya no está acá.
     """
-    from_mail = distinct_prospects_with_real_gmail_outbound_campaign(db, campaign_id)
-    from_any = db.scalar(
-        select(func.count(func.distinct(OutreachMessage.prospect_id))).where(
+    n = db.scalar(
+        select(func.count(func.distinct(OutreachMessage.prospect_id)))
+        .select_from(OutreachMessage)
+        .join(Prospect, Prospect.id == OutreachMessage.prospect_id)
+        .where(
             OutreachMessage.campaign_id == campaign_id,
+            Prospect.campaign_id == campaign_id,
             OutreachMessage.direction == "outbound",
+            OutreachMessage.sender_type.in_(("user", "ai", "system")),
+            Prospect.sequence_started_at.isnot(None),
+            OutreachMessage.created_at >= Prospect.sequence_started_at,
             exclude_testing_messages(),
+            _sent_outbound_evidence(),
         )
     )
-    return max(int(from_mail or 0), int(from_any or 0))
+    return int(n or 0)
 
 
 def distinct_prospects_with_real_gmail_inbound_campaign(db: Session, campaign_id: int) -> int:

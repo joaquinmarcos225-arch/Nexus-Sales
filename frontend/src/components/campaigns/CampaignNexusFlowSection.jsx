@@ -4,11 +4,11 @@
 
 const STEPS = [
   { id: 'icp', label: 'OpenAI analiza ICP', desc: 'Define encaje y tono según producto y mercado.' },
-  { id: 'sourcing', label: 'Lead Sourcing Engine', desc: 'ICP → Web Search → Prospeo → import.' },
+  { id: 'sourcing', label: 'Lead Sourcing Engine', desc: 'ICP → búsqueda → contactos → import.' },
   { id: 'verify', label: 'Verificador valida datos', desc: 'Deduplicación, email/LinkedIn/teléfono.' },
   { id: 'draft', label: 'OpenAI redacta mensajes', desc: 'Primer touch y seguimientos según canal.' },
   { id: 'email', label: 'Email automático', desc: 'Orquestación preparada (Gmail no conectado).' },
-  { id: 'wa', label: 'WhatsApp Web asistido', desc: 'Nexus prepara el mensaje; el SDR envía desde WhatsApp Web con la extensión.' },
+  { id: 'wa', label: 'WhatsApp', desc: 'Nexus envía por el número vinculado con QR en Integraciones (sin extensión).' },
   { id: 'li', label: 'LinkedIn asistido por SDR', desc: 'Nexus prepara; el humano envía desde LinkedIn.' },
   { id: 'reply', label: 'OpenAI gestiona respuestas', desc: 'Clasificación, objeciones y siguiente mejor acción.' },
   { id: 'human', label: 'SDR cierra reunión/venta', desc: 'Agenda, llamada y cierre comercial humano.' },

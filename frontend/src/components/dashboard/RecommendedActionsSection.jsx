@@ -15,6 +15,9 @@ export function RecommendedActionsSection({
   campaignId = null,
   title = 'Acciones recomendadas por Nexus',
   reloadKey = 0,
+  taskKind = null,
+  limit = null,
+  showConversationLink = false,
 }) {
   const [tasks, setTasks] = useState([])
   const [loading, setLoading] = useState(true)
@@ -32,6 +35,8 @@ export function RecommendedActionsSection({
     void fetchCompanyOutreachTasks(companyId, {
       status: 'pending',
       campaignId: campaignId ?? undefined,
+      taskKind: taskKind ?? undefined,
+      limit: limit ?? undefined,
     })
       .then((list) => {
         if (!cancelled) {
@@ -52,7 +57,7 @@ export function RecommendedActionsSection({
     return () => {
       cancelled = true
     }
-  }, [companyId, campaignId, reloadKey])
+  }, [companyId, campaignId, reloadKey, taskKind, limit])
 
   const grouped = useMemo(() => {
     const m = new Map()
@@ -128,12 +133,22 @@ export function RecommendedActionsSection({
                         </p>
                       ) : null}
                     </div>
-                    <Link
-                      to={`/campanas/${task.campaign_id}`}
-                      className="shrink-0 text-xs font-semibold text-zinc-700 hover:text-zinc-900"
-                    >
-                      Abrir campaña
-                    </Link>
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      {showConversationLink && task.prospect_id ? (
+                        <Link
+                          to={`/campanas/${task.campaign_id}?prospect=${task.prospect_id}&focus=outreach`}
+                          className="text-xs font-semibold text-zinc-700 hover:text-zinc-900"
+                        >
+                          Ver conversación
+                        </Link>
+                      ) : null}
+                      <Link
+                        to={`/campanas/${task.campaign_id}${task.prospect_id ? `?prospect=${task.prospect_id}` : ''}`}
+                        className="text-xs font-semibold text-zinc-700 hover:text-zinc-900"
+                      >
+                        Abrir campaña
+                      </Link>
+                    </div>
                   </li>
                 ))}
               </ul>

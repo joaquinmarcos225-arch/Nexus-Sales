@@ -1,4 +1,4 @@
-"""Flujo 'Conectar' LinkedIn + cola por acción (connect | message | reply)."""
+"""Flujo LinkedIn en cola (LI-SAFE: sin probe de grado; Contactar humano en UI)."""
 
 from unittest.mock import MagicMock
 
@@ -32,9 +32,9 @@ def test_connect_pending_is_queue_eligible_as_connect_action():
     p = _prospect(linkedin_connection_status="invite_pending")
     assert las.is_queue_eligible(p) is True
     task = las.build_task_read(_db_no_inbound(), p)
-    assert task.action == "connect"
+    # LI-SAFE: acción única «message»; Contactar es paso humano en UI (connection_status invite_pending).
+    assert task.action == "message"
     assert task.connection_status == "invite_pending"
-    # La tarea de conexión no expone borrador de mensaje.
     assert task.message == ""
 
 
@@ -52,16 +52,16 @@ def test_invite_sent_with_draft_is_message_in_queue():
     assert task.action == "message"
 
 
-def test_none_with_draft_is_verify_not_message():
-    """Sin check de grado: nunca Enviar mensaje (bug campañas grandes)."""
+def test_none_with_draft_is_message_not_blind_send():
+    """LI-SAFE: borrador en bandeja con acción message (Contactar manual antes de enviar)."""
     p = _prospect(
-        linkedin_connection_status="none",
+        linkedin_connection_status="invite_pending",
         linkedin_assisted_draft="Hola Franco, te escribo por Nexus.",
         linkedin_assist_status="suggested",
     )
     assert las.is_queue_eligible(p) is True
     task = las.build_task_read(_db_no_inbound(), p)
-    assert task.action == "verify_connect"
+    assert task.action == "message"
 
 
 def test_heal_none_with_draft_requeues_check():
@@ -87,36 +87,36 @@ def test_connected_with_draft_is_message_action():
     assert task.message == "Gracias por conectar, Ada."
 
 
-def test_queue_touch_none_status_starts_checking():
+def test_queue_touch_none_status_queues_message_li_safe():
     p = _prospect(linkedin_connection_status="none")
     campaign = MagicMock()
     action = las.queue_linkedin_sequence_touch(
         _db_no_inbound(), p, campaign, "DM post-aceptación", log_event=False
     )
-    assert action == "checking"
-    assert p.linkedin_connection_status == "checking"
+    assert action == "message"
+    assert las.read_connection_status(p) == "none"
     assert (p.linkedin_assisted_draft or "").strip() == "DM post-aceptación"
 
 
-def test_not_connected_without_checking_does_not_enqueue_connect(monkeypatch):
-    """Sin pasar por checking, not_connected no inventa Contactar."""
+def test_not_connected_without_checking_li_safe_keeps_none(monkeypatch):
+    """LI-SAFE: sin extensión de grado, not_connected no encola checking automático."""
     p = _prospect(linkedin_connection_status="none")
     campaign = MagicMock()
     monkeypatch.setattr(las, "_load_campaign", lambda db, prospect: campaign)
     monkeypatch.setattr(las, "_count_company_checking", lambda db, company_id: 0)
     status, _draft = las.apply_connection_status(_db_no_inbound(), p, "not_connected")
-    assert status == "checking"
-    assert p.linkedin_connection_status == "checking"
+    assert status == "none"
+    assert p.linkedin_connection_status == "none"
 
 
-def test_check_failed_is_verify_not_connect():
+def test_check_failed_is_message_not_connect():
     p = _prospect(linkedin_connection_status="check_failed")
     assert las.is_queue_eligible(p) is True
     task = las.build_task_read(_db_no_inbound(), p)
-    assert task.action == "verify_connect"
+    assert task.action == "message"
 
 
-def test_queue_touch_invite_pending_is_connect():
+def test_queue_touch_invite_pending_is_message_li_safe():
     from datetime import UTC, datetime
 
     p = _prospect(
@@ -128,7 +128,7 @@ def test_queue_touch_invite_pending_is_connect():
     action = las.queue_linkedin_sequence_touch(
         _db_no_inbound(), p, campaign, "Hola", log_event=False
     )
-    assert action == "connect"
+    assert action == "message"
 
 
 def test_mark_connect_sent_schedules_quality_draft(monkeypatch):
@@ -167,8 +167,8 @@ def test_invite_sent_not_connected_report_stays_invite_sent(monkeypatch):
     assert p.linkedin_connection_status == "invite_sent"
 
 
-def test_not_connected_from_check_failed_becomes_invite_pending(monkeypatch):
-    """Tras timeout 120s (check_failed), un reporte real de la extensión debe valer."""
+def test_not_connected_from_check_failed_li_safe_clears_probe(monkeypatch):
+    """LI-SAFE: check_failed + reporte extensión → limpia probe (none), no invite_pending automático."""
     p = _prospect(linkedin_connection_status="check_failed", linkedin_assisted_draft=None)
     campaign = MagicMock()
     campaign.product_id = None
@@ -177,24 +177,13 @@ def test_not_connected_from_check_failed_becomes_invite_pending(monkeypatch):
     monkeypatch.setattr(las, "_sync_pending_linkedin_touch_body", lambda *_a, **_k: None)
     monkeypatch.setattr(las, "_log_activity", lambda *_a, **_k: None)
     monkeypatch.setattr(las, "schedule_linkedin_quality_draft", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        las,
-        "mark_connect_suggested",
-        lambda db, pr, c, log_event=False, pending_draft=None: setattr(
-            pr, "linkedin_connection_status", "invite_pending"
-        ),
-    )
-    monkeypatch.setattr(
-        las, "_queue_ready_linkedin_draft", lambda *_a, **_k: "Hola draft"
-    )
-    monkeypatch.setattr(las, "promote_next_linkedin_connection_check", lambda *_a, **_k: None)
 
     status, _ = las.apply_connection_status(_db_no_inbound(), p, "not_connected")
-    assert status == "invite_pending"
-    assert p.linkedin_connection_status == "invite_pending"
+    assert status == "none"
+    assert p.linkedin_connection_status == "none"
 
 
-def test_not_connected_from_check_queued_becomes_invite_pending(monkeypatch):
+def test_not_connected_from_check_queued_li_safe_clears_probe(monkeypatch):
     p = _prospect(linkedin_connection_status="check_queued", linkedin_assisted_draft=None)
     campaign = MagicMock()
     campaign.product_id = None
@@ -203,18 +192,10 @@ def test_not_connected_from_check_queued_becomes_invite_pending(monkeypatch):
     monkeypatch.setattr(las, "_sync_pending_linkedin_touch_body", lambda *_a, **_k: None)
     monkeypatch.setattr(las, "_log_activity", lambda *_a, **_k: None)
     monkeypatch.setattr(las, "schedule_linkedin_quality_draft", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        las,
-        "mark_connect_suggested",
-        lambda db, pr, c, log_event=False, pending_draft=None: setattr(
-            pr, "linkedin_connection_status", "invite_pending"
-        ),
-    )
-    monkeypatch.setattr(las, "_queue_ready_linkedin_draft", lambda *_a, **_k: None)
-    monkeypatch.setattr(las, "promote_next_linkedin_connection_check", lambda *_a, **_k: None)
 
     status, _ = las.apply_connection_status(_db_no_inbound(), p, "not_connected")
-    assert status == "invite_pending"
+    assert status == "none"
+    assert p.linkedin_connection_status == "none"
 
 
 def test_connected_from_checking_schedules_quality_draft(monkeypatch):
@@ -284,29 +265,27 @@ def test_connected_without_draft_is_message_eligible():
     assert task.action == "message"
 
 
-def test_checking_with_draft_visible_as_verify_action():
+def test_checking_with_draft_visible_as_message_li_safe():
     p = _prospect(
         linkedin_connection_status="checking",
         linkedin_assisted_draft="Hola Ada, listo el primer toque.",
     )
-    # Con borrador: visible como Verificar (NO como Conectar).
     assert las.is_queue_eligible(p) is True
     task = las.build_task_read(_db_no_inbound(), p)
-    assert task.action == "verify_connect"
+    assert task.action == "message"
     assert task.connection_status == "checking"
     assert "Hola Ada" in (task.message or "")
 
 
-def test_checking_without_draft_still_eligible_for_verify():
-    """Verify-first: checking sin borrador cuenta para sondeo automático."""
+def test_checking_without_draft_still_eligible_li_safe():
     p = _prospect(linkedin_connection_status="checking", linkedin_assisted_draft=None)
     assert las.is_queue_eligible(p) is True
     task = las.build_task_read(_db_no_inbound(), p)
-    assert task.action == "verify_connect"
+    assert task.action == "message"
 
 
-def test_verify_connect_hidden_from_visible_queue_but_counted(monkeypatch):
-    """Revisión automática: no se muestra en la cola; sí cuenta en pending_verify."""
+def test_li_safe_queue_shows_messages_not_verify_connect(monkeypatch):
+    """LI-SAFE: checking legacy se limpia; la cola visible son mensajes (sin pending_verify)."""
     from app.services import linkedin_assisted_service as las
     import app.services.linkedin_sequence_policy as policy
     import app.services.daily_send_limits as dsl
@@ -326,7 +305,7 @@ def test_verify_connect_hidden_from_visible_queue_but_counted(monkeypatch):
             "¿Te queda bien una llamada corta esta semana para ver si aplica?"
         ),
     )
-    campaign = MagicMock(seller_id=8, company_id=1)
+    campaign = MagicMock(seller_id=8, company_id=1, product_id=None, product=None)
 
     class _Scalars:
         def all(self):
@@ -338,18 +317,18 @@ def test_verify_connect_hidden_from_visible_queue_but_counted(monkeypatch):
     db = MagicMock()
     db.get.return_value = campaign
     db.scalars.return_value = _Scalars()
-    db.scalar.return_value = 1  # ya hay 1 checking → no promover cola
+    db.scalar.return_value = None  # sin inbound pendiente
 
     monkeypatch.setattr(policy, "refresh_linkedin_sequence_state", lambda p: [])
     monkeypatch.setattr(dsl, "limit_for", lambda *_a, **_k: 50)
     monkeypatch.setattr(dsl, "remaining", lambda *_a, **_k: 50)
-    monkeypatch.setattr(las, "normalize_company_connection_checks", lambda *_a, **_k: False)
+    monkeypatch.setattr(las, "_queue_ready_linkedin_draft", lambda *_a, **_k: None)
 
     queue = las.build_campaign_queue(db, 5)
     actions = [t.action for t in queue.tasks]
     assert "verify_connect" not in actions
-    assert any(t.action in ("message", "reply") for t in queue.tasks)
-    assert queue.pending_verify >= 1
+    assert any(t.action == "message" for t in queue.tasks)
+    assert queue.pending_verify == 0
 
 
 def test_queue_touch_invite_sent_prepares_message():

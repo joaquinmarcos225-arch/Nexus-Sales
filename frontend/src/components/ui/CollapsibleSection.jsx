@@ -29,7 +29,9 @@ export function CollapsibleSection({
   }
 
   const toneAttr =
-    tone === 'linkedin' || tone === 'whatsapp' || tone === 'mail' ? tone : undefined
+    tone === 'linkedin' || tone === 'whatsapp' || tone === 'mail' || tone === 'call'
+      ? tone
+      : undefined
 
   return (
     <section

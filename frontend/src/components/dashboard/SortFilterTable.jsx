@@ -18,6 +18,8 @@ export function SortFilterTable({
   filterPlaceholder = 'Buscar…',
   compact = false,
   stickyLast = false,
+  bodyMaxHeight = null,
+  onRowClick,
 }) {
   const [q, setQ] = useState('')
   const [sort, setSort] = useState({ key: columns[0]?.key ?? '', dir: 'asc' })
@@ -97,7 +99,10 @@ export function SortFilterTable({
         onChange={(e) => setQ(e.target.value)}
       />
       <div className="overflow-hidden rounded-xl border border-nx-border bg-nx-card shadow-sm">
-        <div className="overflow-x-auto">
+        <div
+          className={bodyMaxHeight ? 'overflow-auto overscroll-contain' : 'overflow-x-auto'}
+          style={bodyMaxHeight ? { maxHeight: bodyMaxHeight } : undefined}
+        >
           <table
             className={[
               'w-full divide-y divide-nx-border',
@@ -105,16 +110,23 @@ export function SortFilterTable({
               compact ? 'min-w-0 table-fixed' : 'min-w-[720px]',
             ].join(' ')}
           >
-            <thead className={`bg-nx-card-muted text-left ${headSize} font-semibold uppercase tracking-wide text-nx-muted`}>
+            <thead
+              className={[
+                `bg-nx-card-muted text-left ${headSize} font-semibold uppercase tracking-wide text-nx-muted`,
+                bodyMaxHeight ? 'sticky top-0 z-20 shadow-[0_1px_0_0_rgba(0,0,0,0.06)]' : '',
+              ].join(' ')}
+            >
               <tr>
                 {columns.map((c, i) => (
                   <th
                     key={c.key}
                     className={[
                       pad,
-                      compact ? '' : 'whitespace-nowrap',
+                      'bg-nx-card-muted',
+                      compact ? 'overflow-hidden' : 'whitespace-nowrap',
                       c.thClassName ?? c.className ?? '',
                       headSticky(i),
+                      bodyMaxHeight && stickyLast && i === lastIdx ? 'z-30' : '',
                     ].join(' ')}
                   >
                     {c.label ? (
@@ -144,14 +156,25 @@ export function SortFilterTable({
                 sorted.map((row, idx) => (
                   <tr
                     key={row.id != null ? String(row.id) + String(idx) : idx}
-                    className="group hover:bg-nx-card-muted/80"
+                    onClick={
+                      onRowClick
+                        ? (e) => {
+                            if (e.target.closest('a, button, input, label, select, textarea')) return
+                            onRowClick(row)
+                          }
+                        : undefined
+                    }
+                    className={[
+                      'group hover:bg-nx-card-muted/80',
+                      onRowClick ? 'cursor-pointer' : '',
+                    ].join(' ')}
                   >
                     {columns.map((c, i) => (
                       <td
                         key={c.key}
                         className={[
                           pad,
-                          compact ? 'align-middle' : '',
+                          compact ? 'overflow-hidden align-middle' : '',
                           c.className ?? '',
                           cellSticky(i),
                           stickyLast && i === lastIdx ? 'group-hover:bg-nx-card-muted/80' : '',

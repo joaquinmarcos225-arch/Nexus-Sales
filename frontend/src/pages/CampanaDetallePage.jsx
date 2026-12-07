@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useCompany } from '../context/CompanyContext.jsx'
 import { AlertBanner } from '../components/AlertBanner.jsx'
@@ -24,9 +24,23 @@ import {
 } from '../utils/api.js'
 import { confirmDeleteCampaign } from '../utils/confirmDeleteCampaign.js'
 import { isIndividualContainerCampaign } from '../utils/individualCampaign.js'
+import { isPostergadosCampaign } from '../utils/postergadosCampaign.js'
+import { PostergadosProspectsSection } from '../components/campaigns/PostergadosProspectsSection.jsx'
 import { clearProspectExtensionWatch } from '../utils/clearProspectExtensionWatch.js'
 import { notifyLinkedInQueueChanged } from '../hooks/useLinkedInPending.js'
 import { notifyWhatsAppQueueChanged } from '../hooks/useWhatsAppPending.js'
+import { ProspectFitIndicator } from '../components/prospects/ProspectFitIndicator.jsx'
+import { ProspectMemoryPanel } from '../components/prospects/ProspectMemoryPanel.jsx'
+import { ProspectStoredChannels } from '../components/prospects/ProspectStoredChannels.jsx'
+import { handoffLiRespondieron } from '../utils/linkedinLiSafe.js'
+
+function fichaProspect(p, campaign) {
+  return {
+    ...p,
+    campaign_name: campaign?.name || p.campaign_name || '',
+    product_name: campaign?.product_name || p.product_name || '',
+  }
+}
 
 function displayProspectField(value) {
   const s = String(value || '').trim()
@@ -44,45 +58,6 @@ function displayProspectRole(role) {
   return displayProspectField(role)
 }
 
-function prospectLinkedInHref(prospect) {
-  const raw = String(prospect?.linkedin_url || '').trim()
-  if (!raw || raw === '?' || raw === '—' || raw === '-') return null
-  try {
-    const u = new URL(raw.startsWith('http') ? raw : `https://${raw}`)
-    if (!/linkedin\.com$/i.test(u.hostname) && !/\.linkedin\.com$/i.test(u.hostname)) {
-      return null
-    }
-    return u.toString()
-  } catch {
-    return null
-  }
-}
-
-function ProspectNameLink({ prospect }) {
-  const name = displayProspectField(prospect?.name) || 'Sin nombre'
-  const href = prospectLinkedInHref(prospect)
-  if (!href) {
-    return <p className="text-sm font-semibold text-nx-ink">{name}</p>
-  }
-  return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="text-sm font-semibold text-nx-ink underline-offset-2 hover:text-nx-brand hover:underline"
-      title="Abrir perfil de LinkedIn"
-    >
-      {name}
-    </a>
-  )
-}
-
-function prospectWhatsAppDisplay(prospect) {
-  const wa = displayProspectField(prospect?.whatsapp)
-  if (wa) return wa
-  return displayProspectField(prospect?.phone)
-}
-
 function ProspectFoundMetaLine({ prospect }) {
   const line = [displayProspectRole(prospect?.role), displayProspectCompany(prospect?.company_name)]
     .filter(Boolean)
@@ -92,41 +67,7 @@ function ProspectFoundMetaLine({ prospect }) {
 }
 
 function ProspectFoundContactLines({ prospect }) {
-  const email = displayProspectField(prospect?.email)
-  const wa = prospectWhatsAppDisplay(prospect)
-  const liHref = prospectLinkedInHref(prospect)
-  const liLabel = displayProspectField(prospect?.linkedin_url) || liHref || ''
-
-  if (!email && !wa && !liHref) return null
-
-  return (
-    <div className="mt-1 space-y-0.5 text-[10px] leading-snug text-nx-ink/70">
-      {email ? (
-        <p className="truncate max-w-[22rem]">
-          <span className="font-medium text-nx-ink/50">Mail:</span> {email}
-        </p>
-      ) : null}
-      {wa ? (
-        <p className="truncate max-w-[22rem]">
-          <span className="font-medium text-nx-ink/50">WhatsApp:</span> {wa}
-        </p>
-      ) : null}
-      {liHref ? (
-        <p className="truncate max-w-[22rem]">
-          <span className="font-medium text-nx-ink/50">LinkedIn:</span>{' '}
-          <a
-            href={liHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-nx-ink underline-offset-2 hover:text-nx-brand hover:underline"
-            title="Abrir perfil de LinkedIn"
-          >
-            {liLabel}
-          </a>
-        </p>
-      ) : null}
-    </div>
-  )
+  return <ProspectStoredChannels prospect={prospect} className="mt-1" />
 }
 
 function fmtLastEdit(iso) {
@@ -170,6 +111,7 @@ export default function CampanaDetallePage() {
   const [campaign, setCampaign] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const hasCampaignRef = useRef(false)
   const [deleting, setDeleting] = useState(false)
   const [prospectReloadKey, setProspectReloadKey] = useState(0)
   const [outreachProspects, setOutreachProspects] = useState([])
@@ -177,6 +119,7 @@ export default function CampanaDetallePage() {
   const [prospectsError, setProspectsError] = useState(null)
   const [seqBusyId, setSeqBusyId] = useState(null)
   const [foundProspectsQuery, setFoundProspectsQuery] = useState('')
+  const [openProspect, setOpenProspect] = useState(null)
   const [campaignStats, setCampaignStats] = useState(null)
   const [products, setProducts] = useState([])
 
@@ -226,16 +169,23 @@ export default function CampanaDetallePage() {
   }, [focusNotificaciones, focusOutreach, loading, campaign])
 
   const loadCampaign = useCallback(async () => {
-    setLoading(true)
+    // No blankear toda la página en refrescos (p. ej. tras iniciar secuencia / sumar prospecto).
+    // El mount inicial setea hasCampaignRef; si no, un refresh post-acción tapaba la UI ~20s.
+    const soft = hasCampaignRef.current
+    if (!soft) setLoading(true)
     setError(null)
     try {
       const data = await fetchCampaign(id)
+      hasCampaignRef.current = true
       setCampaign(data)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
-      setCampaign(null)
+      if (!soft) {
+        hasCampaignRef.current = false
+        setCampaign(null)
+      }
     } finally {
-      setLoading(false)
+      if (!soft) setLoading(false)
     }
   }, [id])
 
@@ -243,20 +193,25 @@ export default function CampanaDetallePage() {
     if (!Number.isFinite(id) || id < 1) {
       setError('ID de campaña inválido')
       setLoading(false)
+      hasCampaignRef.current = false
       return
     }
 
     let cancelled = false
+    hasCampaignRef.current = false
+    setLoading(true)
     ;(async () => {
       try {
         const data = await fetchCampaign(id)
         if (!cancelled) {
+          hasCampaignRef.current = true
           setCampaign(data)
         }
       } catch (e) {
         if (!cancelled) {
           setError(e instanceof Error ? e.message : String(e))
           setCampaign(null)
+          hasCampaignRef.current = false
         }
       } finally {
         if (!cancelled) {
@@ -384,10 +339,55 @@ export default function CampanaDetallePage() {
     void loadCampaign()
   }
 
+  async function handleFoundProspectHandoff(prospect) {
+    const id = Number(prospect?.id || 0)
+    if (!id || seqBusyId === id) return
+    if (
+      !window.confirm(
+        `¿Handoff para ${prospect?.name || 'este prospecto'}? La secuencia se pausa y vos te encargás del contacto.`,
+      )
+    ) {
+      return
+    }
+    setSeqBusyId(id)
+    setError(null)
+    try {
+      try {
+        await pauseProspectSequence(id)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        if (!/secuencia iniciada/i.test(msg)) throw e
+      }
+      clearProspectExtensionWatch(id)
+      handoffLiRespondieron(id, { kind: 'handoff' })
+      notifyLinkedInQueueChanged()
+      notifyWhatsAppQueueChanged()
+      setProspectReloadKey((v) => v + 1)
+      void loadCampaign()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSeqBusyId(null)
+    }
+  }
+
   const prospectsInCampaign = outreachProspects.length
   const prospectsWithEmail = outreachProspects.filter((p) => (p.email || '').trim()).length
 
+  /** Total histórico de encontrados (no baja al eliminar de la lista). */
+  const prospectsFoundTotal = useMemo(() => {
+    const fromCampaign = Number(campaign?.prospects_found_total)
+    const fromSourcing = Number(campaign?.sourcing_status?.imported)
+    const baseline = Math.max(
+      Number.isFinite(fromCampaign) ? fromCampaign : 0,
+      Number.isFinite(fromSourcing) ? fromSourcing : 0,
+    )
+    return Math.max(baseline, prospectsInCampaign)
+  }, [campaign?.prospects_found_total, campaign?.sourcing_status?.imported, prospectsInCampaign])
+
   const isIndividualContainer = isIndividualContainerCampaign(campaign)
+  const isPostergados = isPostergadosCampaign(campaign)
+  const isFixedContainer = isIndividualContainer || isPostergados
 
   /** Solo mostramos hasta la meta pedida (ej. 1 de 1), aunque atrás se hayan encontrado más. */
   const displayProspects = useMemo(() => {
@@ -424,7 +424,9 @@ export default function CampanaDetallePage() {
     if (!campaign || deleting) return
     const ok = confirmDeleteCampaign(campaign, {
       prospectsCount: prospectsLoading
-        ? Number(campaign.prospects_imported) || prospectsInCampaign
+        ? Number(campaign.prospects_found_total) ||
+          Number(campaign.sourcing_status?.imported) ||
+          prospectsInCampaign
         : prospectsInCampaign,
     })
     if (!ok) return
@@ -478,7 +480,7 @@ export default function CampanaDetallePage() {
         {campaign ? (
           <div className="flex flex-col items-end gap-2">
             <CampaignStatusBadge status={campaign.status} />
-            {isIndividualContainer ? (
+            {isFixedContainer ? (
               <p className="max-w-[14rem] text-right text-[11px] text-nx-subtle">
                 Contenedor fijo: no se puede eliminar.
               </p>
@@ -502,14 +504,20 @@ export default function CampanaDetallePage() {
       {!loading &&
       campaign &&
       !companyMismatch &&
-      !isIndividualContainer &&
+      !isFixedContainer &&
       Number(campaign.prospect_count) > 0 ? (
         <div className="space-y-3 rounded-xl border border-nx-border bg-nx-card px-4 py-3 shadow-sm">
           <ProspectQuotaBar
             data-tour="campaign-quota"
-            current={prospectsLoading ? campaign.prospects_imported ?? prospectsInCampaign : prospectsInCampaign}
+            current={
+              prospectsLoading
+                ? campaign.prospects_found_total ??
+                  campaign.sourcing_status?.imported ??
+                  prospectsFoundTotal
+                : prospectsFoundTotal
+            }
             target={campaign.prospect_count}
-            hint="Meta de búsqueda ICP (cuántos contactos querés encontrar). No es lo mismo que ‘ya contactados’."
+            hint="Meta de búsqueda ICP (cuántos contactos querés encontrar). No baja si eliminás alguno de la lista."
           />
           <CampaignSourcingStatus status={campaign.sourcing_status} compact />
         </div>
@@ -529,11 +537,13 @@ export default function CampanaDetallePage() {
           products={products}
           companyId={companyId}
           onDone={() => {
+            setError(null)
             setProspectReloadKey((v) => v + 1)
             void loadCampaign()
             notifyLinkedInQueueChanged({ inserted: true })
             notifyWhatsAppQueueChanged({ inserted: true })
           }}
+          onError={(msg) => setError(msg)}
         />
       ) : null}
 
@@ -542,9 +552,10 @@ export default function CampanaDetallePage() {
           <ChannelEnrichCountdown
             active
             label={enrichCountdown.label}
-            detail="Nexus consulta Prospeo. Puede tardar hasta 2 minutos; después arranca el plan."
+            detail="Nexus completa los canales faltantes. Puede tardar hasta 2 minutos; después arranca el plan."
             deadlineAt={enrichCountdown.deadlineAt}
             maxSeconds={enrichCountdown.maxSeconds}
+            onExpired={() => setProspectReloadKey((v) => v + 1)}
           />
         </div>
       ) : null}
@@ -560,27 +571,37 @@ export default function CampanaDetallePage() {
             focusNotificaciones={focusNotificaciones}
             freeze={companyMismatch}
             onChanged={handleOutreachChanged}
+            onOpenProspect={(p) => setOpenProspect(fichaProspect(p, campaign))}
           />
         </div>
       ) : null}
 
-      {!loading && campaign && !companyMismatch && !isIndividualContainer ? (
+      {!loading && campaign && !companyMismatch && isPostergados ? (
+        <PostergadosProspectsSection
+          companyId={companyId}
+          prospects={outreachProspects}
+          loading={prospectsLoading}
+          onOpenProspect={(p) => setOpenProspect(fichaProspect(p, campaign))}
+        />
+      ) : null}
+
+      {!loading && campaign && !companyMismatch && !isFixedContainer ? (
         <CollapsibleSection
           id="campaign-found-prospects"
           title="Prospectos encontrados"
           subtitle="Meta ICP: Nexus busca e importa hasta ese cupo. Podés eliminar contactos que no encajen."
           badge={
-            prospectsLoading && displayProspectsCount === 0
+            prospectsLoading && prospectsFoundTotal === 0
               ? '…'
-              : `${displayProspectsCount}${
+              : `${prospectsFoundTotal}${
                   Number(campaign.prospect_count) > 0 ? ` / ${campaign.prospect_count}` : ''
                 }`
           }
-          defaultOpen={displayProspectsCount > 0 || campaignRunning}
+          defaultOpen={prospectsInCampaign > 0 || campaignRunning}
         >
-          {prospectsLoading && displayProspectsCount === 0 ? (
+          {prospectsLoading && prospectsInCampaign === 0 && prospectsFoundTotal === 0 ? (
             <p className="text-sm text-nx-ink">Cargando prospectos…</p>
-          ) : displayProspectsCount === 0 ? (
+          ) : prospectsInCampaign === 0 && prospectsFoundTotal === 0 ? (
             <p className="text-sm text-nx-ink">
               {campaignRunning
                 ? 'Nexus está buscando e importando contactos. Los mensajes pueden aparecer antes; esta lista se completa en cuanto cada prospecto queda guardado.'
@@ -605,7 +626,11 @@ export default function CampanaDetallePage() {
                 />
                 {foundProspectsQuery.trim() ? (
                   <p className="text-[11px] text-nx-muted">
-                    {filteredFoundProspects.length} de {displayProspectsCount}
+                    {filteredFoundProspects.length} de {prospectsInCampaign} en campaña
+                  </p>
+                ) : prospectsInCampaign < prospectsFoundTotal ? (
+                  <p className="text-[11px] text-nx-muted">
+                    {prospectsInCampaign} en campaña · {prospectsFoundTotal} encontrados en total
                   </p>
                 ) : null}
               </div>
@@ -617,47 +642,70 @@ export default function CampanaDetallePage() {
                   <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                     {filteredFoundProspects.map((p) => {
                       const busy = seqBusyId === p.id
+                      const handoffActive = Boolean(p.sequence_paused)
                       return (
                         <li
                           key={p.id}
                           className="flex flex-col justify-between gap-2 rounded-xl border border-nx-border/80 bg-white p-3 shadow-sm shadow-nx-ink/5"
                         >
-                          <div className="min-w-0">
-                            <ProspectNameLink prospect={p} />
-                            <ProspectFoundMetaLine prospect={p} />
-                            <ProspectActivityBadge prospect={p} className="mt-1" />
-                            <ProspectFoundContactLines prospect={p} />
-                          </div>
                           <button
                             type="button"
-                            disabled={busy}
-                            className="self-start rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100 disabled:opacity-40"
-                            onClick={async () => {
-                              if (
-                                !window.confirm(
-                                  `¿Eliminar a ${p.name || 'este prospecto'} de la campaña?`,
-                                )
-                              ) {
-                                return
-                              }
-                              setSeqBusyId(p.id)
-                              setError(null)
-                              try {
-                                await deleteProspect(p.id)
-                                clearProspectExtensionWatch(p.id)
-                                notifyLinkedInQueueChanged()
-                                notifyWhatsAppQueueChanged()
-                                setProspectReloadKey((v) => v + 1)
-                                void loadCampaign()
-                              } catch (e) {
-                                setError(e instanceof Error ? e.message : String(e))
-                              } finally {
-                                setSeqBusyId(null)
-                              }
-                            }}
+                            className="min-w-0 text-left"
+                            onClick={() => setOpenProspect(fichaProspect(p, campaign))}
                           >
-                            {busy ? '…' : 'Eliminar'}
+                            <p className="text-sm font-semibold text-nx-ink underline-offset-2 hover:text-nx-brand hover:underline">
+                              {displayProspectField(p.name) || 'Sin nombre'}
+                            </p>
+                            <ProspectFoundMetaLine prospect={p} />
+                            <ProspectFitIndicator score={p.compatibility_score} />
+                            <ProspectActivityBadge prospect={p} className="mt-1" />
                           </button>
+                          <ProspectFoundContactLines prospect={p} />
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy || handoffActive}
+                              className="rounded-md border border-nx-brand/45 bg-white px-2.5 py-1 text-[11px] font-semibold text-nx-brand hover:bg-nx-brand/5 disabled:opacity-40"
+                              title={
+                                handoffActive
+                                  ? 'Secuencia pausada — ya estás en handoff'
+                                  : 'Pausá la secuencia y te encargás vos del contacto'
+                              }
+                              onClick={() => void handleFoundProspectHandoff(p)}
+                            >
+                              {busy ? '…' : handoffActive ? 'En handoff' : 'Handoff'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100 disabled:opacity-40"
+                              onClick={async () => {
+                                if (
+                                  !window.confirm(
+                                    `¿Eliminar a ${p.name || 'este prospecto'} de la campaña?`,
+                                  )
+                                ) {
+                                  return
+                                }
+                                setSeqBusyId(p.id)
+                                setError(null)
+                                try {
+                                  await deleteProspect(p.id)
+                                  clearProspectExtensionWatch(p.id)
+                                  notifyLinkedInQueueChanged()
+                                  notifyWhatsAppQueueChanged()
+                                  setProspectReloadKey((v) => v + 1)
+                                  void loadCampaign()
+                                } catch (e) {
+                                  setError(e instanceof Error ? e.message : String(e))
+                                } finally {
+                                  setSeqBusyId(null)
+                                }
+                              }}
+                            >
+                              {busy ? '…' : 'Eliminar'}
+                            </button>
+                          </div>
                         </li>
                       )
                     })}
@@ -672,7 +720,7 @@ export default function CampanaDetallePage() {
       {!loading && campaign && !companyMismatch && isIndividualContainer ? (
         <CollapsibleSection
           title="Prospectos insertados"
-          subtitle="Pausá, reanudá o eliminá cada prospecto sin afectar a los demás"
+          subtitle="Pausá o reanudá cada prospecto. Si hay reunión agendada, Nexus ya no toca ese chat."
           badge={prospectsLoading ? '…' : outreachProspects.length}
           defaultOpen={false}
         >
@@ -685,21 +733,40 @@ export default function CampanaDetallePage() {
               {outreachProspects.map((p) => {
                 const paused = Boolean(p.sequence_paused)
                 const busy = seqBusyId === p.id
+                const meetingBooked =
+                  String(p.status || '').toLowerCase() === 'meeting_booked' ||
+                  String(p.pipeline_stage || '').toLowerCase() === 'reunion_agendada' ||
+                  String(p.activity_code || '') === 'meeting'
                 return (
                   <li
                     key={p.id}
                     className="flex flex-wrap items-center justify-between gap-2 py-2.5"
                   >
-                    <div className="min-w-0">
-                      <ProspectNameLink prospect={p} />
+                    <button
+                      type="button"
+                      className="min-w-0 text-left"
+                      onClick={() =>
+                        setOpenProspect(fichaProspect(p, campaign))
+                      }
+                    >
+                      <p className="text-sm font-semibold text-nx-ink underline-offset-2 hover:text-nx-brand hover:underline">
+                        {displayProspectField(p.name) || 'Sin nombre'}
+                      </p>
                       <p className="mt-0.5 text-xs text-nx-ink/80">
                         {[p.role, p.company_name].filter(Boolean).join(' · ') || '—'}
-                        {p.email ? ` · ${p.email}` : ''}
                       </p>
+                      <ProspectStoredChannels prospect={p} className="mt-1" />
                       <ProspectActivityBadge prospect={p} className="mt-1" />
-                    </div>
+                    </button>
                     <div className="flex shrink-0 items-center gap-2">
-                      {paused ? (
+                      {meetingBooked ? (
+                        <span
+                          className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-900"
+                          title="Nexus ya no toca este chat"
+                        >
+                          Reunión agendada
+                        </span>
+                      ) : paused ? (
                         <button
                           type="button"
                           disabled={busy}
@@ -743,34 +810,36 @@ export default function CampanaDetallePage() {
                           {busy ? '…' : 'Pausar'}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        disabled={busy}
-                        className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100 disabled:opacity-40"
-                        onClick={async () => {
-                          if (
-                            !window.confirm(
-                              `¿Eliminar a ${p.name || 'este prospecto'} de la campaña?`,
-                            )
-                          ) {
-                            return
-                          }
-                          setSeqBusyId(p.id)
-                          setError(null)
-                          try {
-                            await deleteProspect(p.id)
-                            clearProspectExtensionWatch(p.id)
-                            setProspectReloadKey((v) => v + 1)
-                            void loadCampaign()
-                          } catch (e) {
-                            setError(e instanceof Error ? e.message : String(e))
-                          } finally {
-                            setSeqBusyId(null)
-                          }
-                        }}
-                      >
-                        {busy ? '…' : 'Eliminar'}
-                      </button>
+                      {!meetingBooked ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100 disabled:opacity-40"
+                          onClick={async () => {
+                            if (
+                              !window.confirm(
+                                `¿Eliminar a ${p.name || 'este prospecto'} de la campaña?`,
+                              )
+                            ) {
+                              return
+                            }
+                            setSeqBusyId(p.id)
+                            setError(null)
+                            try {
+                              await deleteProspect(p.id)
+                              clearProspectExtensionWatch(p.id)
+                              setProspectReloadKey((v) => v + 1)
+                              void loadCampaign()
+                            } catch (e) {
+                              setError(e instanceof Error ? e.message : String(e))
+                            } finally {
+                              setSeqBusyId(null)
+                            }
+                          }}
+                        >
+                          {busy ? '…' : 'Eliminar'}
+                        </button>
+                      ) : null}
                     </div>
                   </li>
                 )
@@ -870,16 +939,6 @@ export default function CampanaDetallePage() {
                     : '—'
                 }
               />
-              <Row
-                label="Follow-up post-secuencia"
-                value={
-                  campaign.post_sequence_followup_enabled === false
-                    ? 'Desactivado'
-                    : campaign.followup_delay_days == null
-                      ? 'Sí — 30 días (default)'
-                      : `Sí — ${campaign.followup_delay_days} días`
-                }
-              />
             </div>
 
             <div className="rounded-lg border border-nx-border/90 bg-nx-card-muted/40 p-3">
@@ -893,15 +952,19 @@ export default function CampanaDetallePage() {
                   <Row label="Quién buscamos" value={campaign.target_role} />
                   <Row label="Señales / keywords" value={campaign.target_interests} />
                   <Row label="Región" value={campaign.target_country} />
-                  <Row label="Idioma (mensajes)" value={campaign.target_language} />
-                  <Row label="Situación / momento" value={campaign.target_area} />
+                  <Row
+                    label="Situación / momento (no filtra búsqueda)"
+                    value={campaign.target_area}
+                  />
                 </>
               ) : (
                 <>
-                  <Row label="Tamaño empresa" value={campaign.target_company_size} />
+                  <Row
+                    label="Tamaño (si hay headcount)"
+                    value={campaign.target_company_size}
+                  />
                   <Row label="Industria" value={campaign.target_industry} />
                   <Row label="Región" value={campaign.target_country} />
-                  <Row label="Idioma" value={campaign.target_language} />
                   <Row label="Rol" value={campaign.target_role} />
                 </>
               )}
@@ -919,6 +982,11 @@ export default function CampanaDetallePage() {
           </div>
         </CollapsibleSection>
       ) : null}
+      <ProspectMemoryPanel
+        prospect={openProspect}
+        open={Boolean(openProspect)}
+        onClose={() => setOpenProspect(null)}
+      />
     </div>
   )
 }

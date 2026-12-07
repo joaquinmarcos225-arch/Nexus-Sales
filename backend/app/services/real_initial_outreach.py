@@ -37,6 +37,8 @@ _SKIP_GROUPS = frozenset(
     }
 )
 
+OUTSIDE_SEND_WINDOW = "outside_send_window"
+
 
 def prospect_has_any_outbound(db: Session, prospect_id: int) -> bool:
     n = db.scalar(
@@ -87,6 +89,9 @@ def _eligible_prospects(db: Session, campaign_id: int) -> list[Prospect]:
         if prospect_has_any_outbound(db, p.id):
             continue
         out.append(p)
+    from app.services.intent_signals import level_rank
+
+    out.sort(key=level_rank)
     return out
 
 
@@ -110,9 +115,22 @@ def deliver_initial_outreach_via_gmail(
 ) -> str:
     """
     Primer email: genera contenido, borrador o envío según campaña.
-    Devuelve: 'draft', 'sent', o 'skipped'.
+    Devuelve: 'draft', 'sent', 'skipped' u OUTSIDE_SEND_WINDOW (envío automático fuera
+    del horario local del prospecto; se reintenta en otro tick).
     """
     if getattr(campaign, "automation_paused", False):
+        return "skipped"
+    from app.services import outreach_metrics as om
+    from app.services.operational_safety import (
+        assert_live_email_send_allowed,
+        auto_send_operations_allowed,
+        company_has_global_stop,
+        confirmed_gmail_id,
+    )
+
+    if not om.is_real_mode():
+        return "skipped"
+    if company_has_global_stop(db, getattr(campaign, "company_id", None)):
         return "skipped"
     if prospect_has_any_outbound(db, prospect.id):
         return "skipped"
@@ -149,6 +167,20 @@ def deliver_initial_outreach_via_gmail(
     if not gmail_candidates:
         return "skipped"
 
+    auto_send = mode == OutreachEmailMode.auto_send.value and auto_send_operations_allowed()
+    if auto_send:
+        from app.services.prospect_timezone import prospect_timezone
+        from app.services.send_window import is_within_send_window
+
+        if not is_within_send_window(timezone=prospect_timezone(prospect, campaign)):
+            return OUTSIDE_SEND_WINDOW
+        # Antes de generar (OpenAI): si ninguna casilla puede mandar ahora, no gastar.
+        if not any(dsl.email_auto_send_ready(db, uid) for uid in gmail_candidates):
+            return "skipped"
+
+    if dsl.email_address_bounced(db, to_addr):
+        return "skipped"
+
     step = effective_playbook_step(campaign, 1)
     subject, body = generate_playbook_touch_for_prospect(
         db,
@@ -171,7 +203,6 @@ def deliver_initial_outreach_via_gmail(
     now = datetime.now(UTC)
     _anchor_sequence_state(db, prospect, now=now)
 
-    auto_send = mode == OutreachEmailMode.auto_send.value and _truthy_env("NEXUS_AUTO_SEND_ENABLED")
     # Día 1 de campaña: sin tope horario artificial — el límite diario protege la cuenta.
     hourly_cap = int(os.getenv("NEXUS_AUTO_SEND_HOURLY_CAP", "500"))
 
@@ -190,12 +221,16 @@ def deliver_initial_outreach_via_gmail(
     if sender_id is None or row is None:
         return "skipped"
 
-    if not dsl.can_send(db, sender_id, dsl.KIND_EMAIL):
+    if auto_send:
+        if not dsl.email_auto_send_ready(db, sender_id):
+            return "skipped"
+    elif not dsl.can_send(db, sender_id, dsl.KIND_EMAIL):
         return "skipped"
 
     uid = sender_id
 
     if auto_send:
+        assert_live_email_send_allowed(db, company_id=cid)
         from_addr = (row.external_email or "").strip()
         if not from_addr:
             return "skipped"
@@ -209,8 +244,10 @@ def deliver_initial_outreach_via_gmail(
             body=body,
             thread_id=None,
         )
-        gid = (out.get("gmail_message_id") or "").strip() or None
+        gid = confirmed_gmail_id(out.get("gmail_message_id") or out.get("message_id"))
         tid = (out.get("thread_id") or "").strip() or None
+        if not gid:
+            raise RuntimeError("Gmail no devolvió ID de mensaje. No se marca como enviado.")
         if tid:
             prospect.gmail_thread_id = tid
         hist_text = f"[Gmail · primer contacto automático Nexus]\nAsunto: {subject}\n\n{body}"
@@ -316,6 +353,10 @@ def process_campaign_initial_outreach(
     """
     if getattr(campaign, "automation_paused", False):
         return {"drafts": 0, "sent": 0, "skipped": 0, "errors": 0}
+    from app.services.operational_safety import company_has_global_stop
+
+    if company_has_global_stop(db, getattr(campaign, "company_id", None)):
+        return {"drafts": 0, "sent": 0, "skipped": 0, "errors": 0}
 
     batch = max_batch
     if batch is None:
@@ -323,10 +364,12 @@ def process_campaign_initial_outreach(
         batch = int(os.getenv("NEXUS_INITIAL_OUTREACH_BATCH_SIZE", "500"))
     batch = max(1, min(batch, 500))
 
-    drafts = sent = skipped = errors = 0
+    drafts = sent = skipped = errors = waiting_window = 0
     error_messages: list[str] = []
     prospects = _eligible_prospects(db, campaign.id)[:batch]
     hit_daily_cap = False
+    mode = (getattr(campaign, "outreach_email_mode", None) or OutreachEmailMode.draft_only.value).strip()
+    auto_send = mode == OutreachEmailMode.auto_send.value and auto_send_operations_allowed()
 
     for prospect in prospects:
         if hit_daily_cap:
@@ -340,6 +383,8 @@ def process_campaign_initial_outreach(
                 drafts += 1
             elif outcome == "sent":
                 sent += 1
+            elif outcome == OUTSIDE_SEND_WINDOW:
+                waiting_window += 1
             else:
                 skipped += 1
                 # Si el seller ya no puede mandar más hoy, no quemar el resto del batch.
@@ -349,6 +394,9 @@ def process_campaign_initial_outreach(
                 owner_id = int(prospect.owner_user_id or 0)
                 uid = owner_id or seller_id
                 if uid and not dsl.can_send(db, uid, dsl.KIND_EMAIL):
+                    hit_daily_cap = True
+                elif uid and auto_send and dsl.email_pacing_wait_seconds(db, uid) > 0:
+                    # Ritmo de la casilla: el próximo sale en otro tick.
                     hit_daily_cap = True
         except Exception as exc:
             errors += 1
@@ -363,8 +411,8 @@ def process_campaign_initial_outreach(
             f"Nexus: {touched} primeros contactos por Gmail "
             f"({drafts} borradores, {sent} enviados).",
             kind="sequence",
+            channel="email",
         )
-
     if not prospects and touched == 0 and errors == 0:
         eligible_n = len(_eligible_prospects(db, campaign.id))
         if eligible_n == 0:
@@ -376,6 +424,7 @@ def process_campaign_initial_outreach(
         "drafts": drafts,
         "sent": sent,
         "skipped": skipped,
+        "waiting_send_window": waiting_window,
         "errors": errors,
         "error_messages": error_messages[:24],
         "day1_sent": touched,

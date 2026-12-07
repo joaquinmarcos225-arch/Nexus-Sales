@@ -42,8 +42,9 @@ def test_register_workspace_creates_company_wallet_user(monkeypatch):
     assert user.email == "ana@acme.test"
 
     wallet = db.scalars(select(CreditWallet).where(CreditWallet.company_id == company.id)).one()
-    assert int(wallet.total_balance) == 1_000
-    assert wallet.plan_cycle_key
+    assert int(wallet.total_balance) == 0
+    assert wallet.plan_last_credited_at is None
+    assert wallet.plan_cycle_key is None
 
     product = db.scalars(select(Product).where(Product.company_id == company.id)).first()
     assert product is not None

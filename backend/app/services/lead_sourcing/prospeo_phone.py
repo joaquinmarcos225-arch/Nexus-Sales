@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -119,6 +120,16 @@ def person_has_usable_mobile(person: dict[str, Any]) -> bool:
     return bool(ch.get("whatsapp_number"))
 
 
+def person_email_verified(person: dict[str, Any]) -> bool:
+    if not isinstance(person, dict):
+        return False
+    email_obj = person.get("email")
+    if not isinstance(email_obj, dict):
+        return False
+    status = email_obj.get("status") or email_obj.get("verification") or ""
+    return str(status).strip().upper() == "VERIFIED"
+
+
 def person_mobile_verified(person: dict[str, Any]) -> bool:
     if not isinstance(person, dict):
         return False
@@ -126,6 +137,50 @@ def person_mobile_verified(person: dict[str, Any]) -> bool:
     if not isinstance(mobile_obj, dict):
         return False
     return str(mobile_obj.get("status") or "").strip().upper() == "VERIFIED"
+
+
+def person_indicates_mobile_available(person: dict[str, Any]) -> bool:
+    """
+    True si Prospeo indica que hay celular (aunque aún no lo revelamos / enrich diferido).
+
+    Sirve para persistir ``has_phone`` / ``phone_source=prospeo_available`` sin guardar el número.
+    """
+    if not isinstance(person, dict):
+        return False
+    if person_has_usable_mobile(person):
+        return True
+    if person_mobile_verified(person):
+        return True
+    for key in ("has_mobile", "mobile_available", "has_phone"):
+        val = person.get(key)
+        if val in (True, 1, "1", "true", "True", "yes", "YES"):
+            return True
+    mobile_obj = person.get("mobile")
+    if isinstance(mobile_obj, dict):
+        status = str(mobile_obj.get("status") or "").strip().upper()
+        if status in {"VERIFIED", "AVAILABLE", "FOUND", "PRESENT"}:
+            return True
+        for k in ("mobile", "mobile_international", "number", "phone"):
+            raw = mobile_obj.get(k)
+            if isinstance(raw, str) and raw.strip():
+                return True
+    # Previews enmascarados / crudos en top-level
+    for raw in _raw_phone_candidates(person):
+        if preview_looks_like_mobile(raw) or is_masked_phone(raw):
+            return True
+    return False
+
+
+def search_mobile_sort_key(person: dict[str, Any]) -> tuple[int, int]:
+    """
+    D: priorizar número completo gratis del search sobre VERIFIED enmascarado.
+
+    usable primero → menos enrich_mobile pagados después.
+    """
+    return (
+        0 if person_has_usable_mobile(person) else 1,
+        0 if person_mobile_verified(person) else 1,
+    )
 
 
 def _raw_phone_candidates(person: dict[str, Any]) -> list[str]:
@@ -242,11 +297,87 @@ def should_skip_enrich_mobile(person: dict[str, Any]) -> bool:
     return False
 
 
-def decide_enrich_mobile(person: dict[str, Any], *, want_mobile: bool) -> bool:
-    """True solo si queremos móvil y no hay razón para skip."""
+def decide_enrich_mobile(
+    person: dict[str, Any],
+    *,
+    want_mobile: bool,
+    has_usable_email: bool | None = None,
+    wa_only_sequence: bool = False,
+) -> bool:
+    """
+    True solo si queremos móvil y no hay razón para skip.
+
+    L3: sin email usable no pagar móvil (salvo secuencia solo-WA).
+    L9: should_skip_enrich_mobile cubre móvil ya usable / fijo / ya intentado.
+    """
     if not want_mobile:
         return False
-    return not should_skip_enrich_mobile(person)
+    if should_skip_enrich_mobile(person):
+        return False
+    if wa_only_sequence:
+        return True
+    if has_usable_email is False:
+        return False
+    if has_usable_email is None:
+        email = (merge_contact_channels(person).get("email") or "").strip()
+        if not email or "@" not in email:
+            return False
+    return True
+
+
+def mobile_enrich_min_score() -> int:
+    """Piso ICP para pagar enrich móvil (C). Override: NEXUS_MOBILE_ENRICH_MIN_SCORE."""
+    raw = (os.getenv("NEXUS_MOBILE_ENRICH_MIN_SCORE") or "70").strip()
+    try:
+        return max(0, min(100, int(raw)))
+    except ValueError:
+        return 70
+
+
+def prospect_worth_mobile_enrich(prospect: Any, campaign: Any | None = None) -> bool:
+    """
+    C: pagar Prospeo móvil solo si el lead “vale”.
+
+    - Campaña solo-WA → siempre (sin móvil no hay secuencia).
+    - Score ICP ≥ umbral (default 70; env NEXUS_MOBILE_ENRICH_MIN_SCORE).
+    - O engagement: inbound, interés medium/high, o interest_probability alta.
+    """
+    try:
+        from app.services.campaign_sequence_channels import campaign_is_whatsapp_only
+
+        if campaign is not None and campaign_is_whatsapp_only(campaign):
+            return True
+    except Exception:
+        pass
+
+    score = int(getattr(prospect, "compatibility_score", 0) or 0)
+    if score >= mobile_enrich_min_score():
+        return True
+
+    if getattr(prospect, "last_inbound_at", None):
+        return True
+
+    interest = str(getattr(prospect, "interest_level", "") or "").strip().lower()
+    if interest in ("medium", "high"):
+        return True
+
+    try:
+        ip = int(getattr(prospect, "interest_probability", 0) or 0)
+    except (TypeError, ValueError):
+        ip = 0
+    if ip >= 55:
+        return True
+
+    return False
+
+
+def prospect_has_usable_whatsapp_mobile(prospect: Any) -> bool:
+    """L9: True si el prospecto ya tiene celular WA válido (no gastar enrich)."""
+    wa = sanitize_whatsapp_mobile(getattr(prospect, "whatsapp", None))
+    if wa:
+        return True
+    phone = sanitize_whatsapp_mobile(getattr(prospect, "phone", None))
+    return bool(phone)
 
 
 def mark_mobile_enrich_done(person: dict[str, Any], *, got_whatsapp: bool) -> dict[str, Any]:

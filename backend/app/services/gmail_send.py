@@ -59,22 +59,30 @@ def _normalize_msg_id(value: str | None) -> str | None:
     return f"<{v}>"
 
 
-def _last_thread_message_headers(
+_REPLY_PREFIX_RE = re.compile(r"^\s*((re|rv|fw|fwd|reenviado)\s*:\s*)+", re.IGNORECASE)
+
+
+def thread_reply_subject(original_subject: str | None, fallback: str) -> str:
+    """Gmail solo agrupa la respuesta en el hilo si el asunto coincide: «Re: {asunto original}»."""
+    base = _REPLY_PREFIX_RE.sub("", (original_subject or "").strip()).strip()
+    if not base:
+        return fallback
+    return f"Re: {base}"
+
+
+def thread_reply_context(
     client: httpx.Client, access: str, thread_id: str
-) -> tuple[str | None, str | None]:
-    """
-    Devuelve (Message-Id del último mensaje del hilo, References acumuladas sugeridas)
-    para construir In-Reply-To / References en el envío.
-    """
+) -> tuple[str | None, str | None, str | None]:
+    """(Message-Id del último mensaje, References acumuladas, asunto del primer mensaje) del hilo."""
     data = fetch_thread_full(client, access, thread_id)
     if data is None:
-        return None, None
+        return None, None, None
     messages = list(data.get("messages") or [])
     if not messages:
-        return None, None
+        return None, None, None
     messages.sort(key=lambda m: int(m.get("internalDate") or 0))
-    last = messages[-1]
-    hdrs = _headers_from_message(last)
+    first_subject = _headers_from_message(messages[0]).get("subject")
+    hdrs = _headers_from_message(messages[-1])
     mid_raw = hdrs.get("message-id")
     mid = _normalize_msg_id(mid_raw)
     refs_raw = (hdrs.get("references") or "").strip()
@@ -83,6 +91,13 @@ def _last_thread_message_headers(
         if mid not in refs_parts:
             refs_parts.append(mid)
     references = " ".join(refs_parts) if refs_parts else None
+    return mid, references, first_subject
+
+
+def _last_thread_message_headers(
+    client: httpx.Client, access: str, thread_id: str
+) -> tuple[str | None, str | None]:
+    mid, references, _subject = thread_reply_context(client, access, thread_id)
     return mid, references
 
 
@@ -142,7 +157,11 @@ def send_email_for_user(
     references: str | None = None
     if thread_id and thread_id.strip():
         with httpx.Client(timeout=60.0) as client:
-            in_reply_to, references = _last_thread_message_headers(client, access, thread_id.strip())
+            in_reply_to, references, original_subject = thread_reply_context(
+                client, access, thread_id.strip()
+            )
+        if in_reply_to:
+            subject = thread_reply_subject(original_subject, subject)
 
     raw = _rfc822_raw(
         from_addr=from_addr.strip(),

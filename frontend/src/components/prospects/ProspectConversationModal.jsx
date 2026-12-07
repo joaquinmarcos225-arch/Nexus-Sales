@@ -123,6 +123,17 @@ export function ProspectConversationModal({ prospect, open, onClose, includeTest
               ) : null}
             </div>
 
+            {workspace.conversation_summary ? (
+              <div className="rounded-lg border border-nx-border bg-nx-bg/50 p-3">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-nx-muted">
+                  Resumen del hilo
+                </p>
+                <p className="mt-1 text-sm leading-relaxed text-nx-ink">
+                  {workspace.conversation_summary}
+                </p>
+              </div>
+            ) : null}
+
             {meetings.length ? (
               <div className="rounded-lg border border-red-200 bg-red-50/60 p-3 text-sm">
                 <p className="text-xs font-semibold uppercase tracking-wide text-red-900">

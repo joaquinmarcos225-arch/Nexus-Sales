@@ -1,0 +1,26 @@
+Nombre
+Nexus Sales
+
+Descripción
+Plataforma B2B de ventas outbound que automatiza tareas operativas, orquesta secuencias multicanal con IA y centraliza prospectos, campañas y reportes para equipos de ventas.
+
+Propuesta de valor
+Automatiza entre 60% y 90% de tareas manuales de prospección outbound integrando email, LinkedIn y WhatsApp en un flujo único con IA, permitiendo que el SDR solo intervenga cuando el prospecto muestra interés real.
+
+Público objetivo
+Equipos de ventas B2B, especialmente SDRs y managers que buscan optimizar procesos de prospección outbound y mejorar la gestión de canales y reportes.
+
+Casos de uso
+Automatización de prospección outbound; coordinación de campañas multicanal; seguimiento y gestión centralizada de leads inbound; generación automática de borradores alineados al playbook.
+
+Problemas que resuelve / pain points
+SDRs dedicados a tareas operativas en lugar de vender; canales de comunicación dispersos; oportunidades inbound que se pierden por falta de seguimiento centralizado.
+
+Beneficios principales
+Reducción del 60-90% en carga manual; secuencias multicanal coordinadas; gestión centralizada de prospectos y campañas; mayor visibilidad y control para managers.
+
+Objeciones comunes
+Preocupación por la integración con sistemas existentes; dudas sobre la efectividad de la IA en la personalización; resistencia al cambio en procesos de ventas; costo de implementación.
+
+Tono recomendado
+Profesional, claro y orientado a resultados, destacando eficiencia y simplificación de procesos.

@@ -18,13 +18,13 @@ from app.services.credit_plans import custom_tool_costs_for_credits
 from app.services.lead_sourcing.cogs_runtime_metrics import snapshot as cogs_snapshot
 from app.services.lead_sourcing.prospeo_api_health import fetch_prospeo_account_health
 
-COGS_PER_SEQUENCE_USD = 0.30
-PROSPEO_CREDITS_PER_SEQUENCE = 11
+COGS_PER_SEQUENCE_USD = 0.15
+PROSPEO_CREDITS_PER_SEQUENCE = 6
 PROSPEO_USD_PER_CREDIT = 0.0245
-BRAVE_QUERIES_PER_SEQUENCE = 6
+BRAVE_QUERIES_PER_SEQUENCE = 1
 BRAVE_USD_PER_QUERY = 0.005
 BRAVE_USD_PER_SEQUENCE = round(BRAVE_QUERIES_PER_SEQUENCE * BRAVE_USD_PER_QUERY, 4)
-OPENAI_USD_PER_SEQUENCE = round(COGS_PER_SEQUENCE_USD * 0.02, 4)
+OPENAI_USD_PER_SEQUENCE = round(COGS_PER_SEQUENCE_USD * 0.015, 4)
 
 
 def sequence_economics_dict() -> dict[str, Any]:
@@ -35,7 +35,7 @@ def sequence_economics_dict() -> dict[str, Any]:
         "brave_queries_per_sequence": BRAVE_QUERIES_PER_SEQUENCE,
         "brave_usd_per_sequence": BRAVE_USD_PER_SEQUENCE,
         "openai_usd_per_sequence": OPENAI_USD_PER_SEQUENCE,
-        "tool_share_pct": {"prospeo": 90, "brave": 8, "openai": 2},
+        "tool_share_pct": {"prospeo": 92, "brave": 5, "openai": 3},
     }
 
 

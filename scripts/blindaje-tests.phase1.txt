@@ -1,0 +1,9 @@
+# Paso 1 CI (solo tests que ya existen en origin/main sin el WIP).
+# Tras el paquete completo, blindaje-tests.txt es el manifiesto canónico.
+
+tests/test_billing.py
+tests/test_credit_ledger.py
+tests/test_billing_ops.py
+tests/test_daily_send_limits.py
+tests/test_campaign_delete_preserves_prospects.py
+tests/test_prospecting_lead.py

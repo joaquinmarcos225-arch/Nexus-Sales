@@ -64,7 +64,7 @@ def test_skip_when_plan_channels_already_present():
 
 
 def test_plan_email_wa_li_fills_missing_mail_and_whatsapp():
-    """Usuario pone LinkedIn + plan mail/WA/LI → Nexus busca mail y WhatsApp."""
+    """Usuario pone LinkedIn + plan mail/WA/LI → Nexus busca mail; móvil lazy (L1)."""
     li = "https://www.linkedin.com/in/ana-perez"
     p = _prospect(linkedin_url=li, email=None, phone=None)
     plan = {
@@ -102,8 +102,47 @@ def test_plan_email_wa_li_fills_missing_mail_and_whatsapp():
         out = enrich_missing_channels(None, p, sequence_plan=plan)
 
     assert out["filled"].get("email") == "ana@acme.com"
-    assert out["filled"].get("phone") == "+5491112345678"
+    # L1: WA no es primer toque → no se pide phone en kickoff.
+    assert "phone" not in out["filled"]
     assert "linkedin" not in out["filled"]
+
+
+def test_force_mobile_fills_whatsapp_at_enrich():
+    """Con force_mobile (toque WA) sí se completa el celular."""
+    li = "https://www.linkedin.com/in/ana-perez"
+    p = _prospect(linkedin_url=li, email="ana@acme.com", phone=None)
+    plan = {
+        "steps": [
+            {"day": 1, "channel": "linkedin"},
+            {"day": 10, "channel": "whatsapp"},
+        ]
+    }
+    person = {
+        "full_name": "Ana Pérez",
+        "linkedin_url": li,
+        "company_name": "Acme Latam",
+        "email": {"email": "ana@acme.com", "revealed": True},
+        "mobile": {"mobile": "+5491112345678", "revealed": True},
+    }
+    with (
+        patch(
+            "app.services.lead_sourcing.providers.prospeo_mvp.enrich_person_record",
+            return_value=person,
+        ),
+        patch(
+            "app.services.lead_sourcing.providers.prospeo_mvp.confidence_from_person",
+            return_value=92,
+        ),
+        patch(
+            "app.services.manual_prospect_channel_enrichment._search_brave_linkedin_url",
+            return_value=None,
+        ),
+    ):
+        out = enrich_missing_channels(
+            None, p, sequence_plan=plan, force_mobile=True
+        )
+
+    assert out["filled"].get("phone") == "+5491112345678"
 
 
 def test_linkedin_anchor_fills_email_and_phone_despite_low_confidence():
@@ -141,10 +180,9 @@ def test_linkedin_anchor_fills_email_and_phone_despite_low_confidence():
         out = enrich_missing_channels(None, p, sequence_plan=plan)
 
     assert out["filled"].get("email") == "ana@acme.com"
-    assert out["filled"].get("phone") == "+5491112345678"
+    assert "phone" not in out["filled"]  # L1: WA no es primer toque
     assert "linkedin" not in out["filled"]  # ya estaba
     assert p.email == "ana@acme.com"
-    assert p.phone == "+5491112345678"
     assert out["missing_after"] == []
 
 
@@ -168,7 +206,9 @@ def test_does_not_overwrite_user_email():
             return_value=92,
         ),
     ):
-        out = enrich_missing_channels(None, p, sequence_plan=plan)
+        out = enrich_missing_channels(
+            None, p, sequence_plan=plan, force_mobile=True
+        )
 
     assert p.email == "user@given.com"
     assert "email" not in out["filled"]
@@ -313,7 +353,9 @@ def test_enrich_from_email_only_fills_whatsapp_and_linkedin():
             return_value=None,
         ),
     ):
-        out = enrich_missing_channels(None, p, sequence_plan=plan)
+        out = enrich_missing_channels(
+            None, p, sequence_plan=plan, force_mobile=True
+        )
 
     assert enrich_mock.call_args.kwargs.get("email") == "ana@acme.com"
     assert out["filled"].get("phone") == "+5491111111111"
@@ -518,22 +560,24 @@ def test_masked_phone_stripped_and_re_enriched():
     assert p.phone == "+5493426123456"
 
 
-def test_resolve_person_retries_without_require_mobile_when_empty():
+def test_resolve_person_single_enrich_no_double_paid_fallback():
+    """D: un solo enrich pago; sin segundo enrich_mobile si el primero vacía."""
     from app.services.manual_prospect_channel_enrichment import _resolve_person_with_full_mobile
 
-    person = {"person_id": "p1", "full_name": "Ana Pérez"}
+    person = {
+        "person_id": "p1",
+        "full_name": "Ana Pérez",
+        "email": {"email": "ana@acme.com", "revealed": True},
+    }
     with patch(
         "app.services.lead_sourcing.providers.prospeo_mvp.enrich_person_by_id",
-        side_effect=[{}, {"person_id": "p1", "email": {"email": "ana@acme.com", "revealed": True}}],
+        return_value={},
     ) as enrich_id:
-        out = _resolve_person_with_full_mobile(person, need_phone=True, need_email=True)
+        out = _resolve_person_with_full_mobile(person, need_phone=True, need_email=False)
 
-    assert enrich_id.call_count == 2
-    assert enrich_id.call_args_list[0].kwargs.get("require_mobile") is True
-    assert enrich_id.call_args_list[1].kwargs.get("require_mobile") is False
-    assert out.get("email", {}).get("email") == "ana@acme.com" or (
-        isinstance(out.get("email"), str) and "ana@" in out["email"]
-    )
+    assert enrich_id.call_count == 1
+    assert enrich_id.call_args.kwargs.get("require_mobile") is True
+    assert out is person
 
 
 def test_ensure_company_website_sets_prospect_website():

@@ -88,6 +88,10 @@ def _apply_sqlite_light_migrations(bind) -> None:
                         notes TEXT,
                         due_at TEXT NOT NULL,
                         status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                        dedup_key VARCHAR(128),
+                        attempt_count INTEGER NOT NULL DEFAULT 0,
+                        last_error TEXT,
+                        next_attempt_at TEXT,
                         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                         updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
                         FOREIGN KEY (company_id) REFERENCES companies (id),
@@ -437,13 +441,21 @@ def _apply_sqlite_light_migrations(bind) -> None:
             ("outreach_email_mode", "TEXT NOT NULL DEFAULT 'draft_only'"),
             ("automation_paused", "INTEGER NOT NULL DEFAULT 0"),
             ("inbound_reply_mode", "TEXT NOT NULL DEFAULT 'draft_only'"),
-            ("inbound_reply_delay_minutes", "INTEGER NOT NULL DEFAULT 2"),
+            ("inbound_reply_delay_minutes", "INTEGER NOT NULL DEFAULT 0"),
         ]
         if "campaigns" in names:
             for col_name, col_def in campaign_automation_cols:
                 if col_name not in _cols("campaigns"):
                     conn.execute(text(f"ALTER TABLE campaigns ADD COLUMN {col_name} {col_def}"))
                     cols.pop("campaigns", None)
+            # 2 era el default viejo de espera humana. Ya no es opción: queda al toque.
+            if "inbound_reply_delay_minutes" in _cols("campaigns"):
+                conn.execute(
+                    text(
+                        "UPDATE campaigns SET inbound_reply_delay_minutes = 0 "
+                        "WHERE inbound_reply_delay_minutes = 2"
+                    )
+                )
 
         if "inbound_auto_reply_receipts" not in names:
             conn.execute(
@@ -516,6 +528,28 @@ def _apply_sqlite_light_migrations(bind) -> None:
         if "prospects" in names and "ai_paused" not in _cols("prospects"):
             conn.execute(text("ALTER TABLE prospects ADD COLUMN ai_paused INTEGER NOT NULL DEFAULT 0"))
 
+        if "prospects" in names:
+            for col_name in ("email_source", "phone_source"):
+                if col_name not in _cols("prospects"):
+                    conn.execute(text(f"ALTER TABLE prospects ADD COLUMN {col_name} VARCHAR(32)"))
+                    cols.pop("prospects", None)
+            if "meeting_scheduling_state" not in _cols("prospects"):
+                conn.execute(text("ALTER TABLE prospects ADD COLUMN meeting_scheduling_state TEXT"))
+                cols.pop("prospects", None)
+            if "referral_info" not in _cols("prospects"):
+                conn.execute(text("ALTER TABLE prospects ADD COLUMN referral_info TEXT"))
+                cols.pop("prospects", None)
+            if "intent_signals" not in _cols("prospects"):
+                conn.execute(text("ALTER TABLE prospects ADD COLUMN intent_signals TEXT"))
+                cols.pop("prospects", None)
+            if "origin_campaign_id" not in _cols("prospects"):
+                conn.execute(text("ALTER TABLE prospects ADD COLUMN origin_campaign_id INTEGER"))
+                cols.pop("prospects", None)
+
+        if "campaigns" in names and "kind" not in _cols("campaigns"):
+            conn.execute(text("ALTER TABLE campaigns ADD COLUMN kind VARCHAR(32)"))
+            cols.pop("campaigns", None)
+
         user_auth_cols = [
             ("first_name", "VARCHAR(128) NOT NULL DEFAULT ''"),
             ("last_name", "VARCHAR(128) NOT NULL DEFAULT ''"),
@@ -523,6 +557,7 @@ def _apply_sqlite_light_migrations(bind) -> None:
             ("is_active", "INTEGER NOT NULL DEFAULT 1"),
             ("updated_at", "TEXT"),
             ("avatar_key", "VARCHAR(255)"),
+            ("timezone", "VARCHAR(128) NOT NULL DEFAULT 'America/Argentina/Buenos_Aires'"),
         ]
         if "users" in names:
             for col_name, col_def in user_auth_cols:
@@ -545,6 +580,8 @@ def _apply_sqlite_light_migrations(bind) -> None:
                 ("pending_plan", "VARCHAR(64)"),
                 ("billing_period_end", "TEXT"),
                 ("last_payment_at", "TEXT"),
+                ("creator_display_baseline", "TEXT"),
+                ("whatsapp_commercial", "TEXT"),
             ):
                 if col_name not in _cols("companies"):
                     conn.execute(text(f"ALTER TABLE companies ADD COLUMN {col_name} {col_def}"))
@@ -646,6 +683,8 @@ def _apply_sqlite_light_migrations(bind) -> None:
             ("commercial_state", "VARCHAR(32) NOT NULL DEFAULT 'prospeccion'"),
             ("commercial_state_is_testing", "INTEGER NOT NULL DEFAULT 0"),
             ("conversation_state", "VARCHAR(32) NOT NULL DEFAULT 'sin_conversacion'"),
+            ("conversation_summary", "TEXT"),
+            ("conversation_summary_updated_at", "TEXT"),
         ]
         if "prospects" in names:
             for col_name, col_def in prospect_seq_cols:
@@ -757,10 +796,20 @@ def _apply_sqlite_light_migrations(bind) -> None:
             )
             cols.pop("products", None)
 
+        if "products" in names:
+            prod_cols = _cols("products")
+            if "potential_filters" not in prod_cols:
+                conn.execute(text("ALTER TABLE products ADD COLUMN potential_filters TEXT"))
+                cols.pop("products", None)
+            if "potential_filters_hash" not in prod_cols:
+                conn.execute(text("ALTER TABLE products ADD COLUMN potential_filters_hash VARCHAR(64)"))
+                cols.pop("products", None)
+
         if "campaigns" in names:
             for col_name, col_def in (
                 ("outreach_mode", "VARCHAR(16) NOT NULL DEFAULT 'b2b'"),
                 ("target_interests", "VARCHAR(512)"),
+                ("prospects_found_total", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in _cols("campaigns"):
                     conn.execute(text(f"ALTER TABLE campaigns ADD COLUMN {col_name} {col_def}"))
@@ -803,6 +852,148 @@ def _apply_sqlite_light_migrations(bind) -> None:
                     text("ALTER TABLE nexus_contact_deliveries ADD COLUMN outcome VARCHAR(64)")
                 )
                 cols.pop("nexus_contact_deliveries", None)
+
+        if "mailbox_health" in names:
+            for col_name in ("gmail_down_since", "gmail_alert_at"):
+                if col_name not in _cols("mailbox_health"):
+                    conn.execute(text(f"ALTER TABLE mailbox_health ADD COLUMN {col_name} DATETIME"))
+                    cols.pop("mailbox_health", None)
+
+        if "users" in names and "deleted_at" not in _cols("users"):
+            conn.execute(text("ALTER TABLE users ADD COLUMN deleted_at DATETIME"))
+            cols.pop("users", None)
+
+        prospect_identity_cols = [
+            ("city", "VARCHAR(255)"),
+            ("company_domain", "VARCHAR(255)"),
+            ("company_size", "VARCHAR(64)"),
+            ("employee_count", "INTEGER"),
+            ("source_person_id", "VARCHAR(128)"),
+            ("role_normalized", "VARCHAR(255)"),
+            ("industry_origin", "VARCHAR(32)"),
+            ("size_origin", "VARCHAR(32)"),
+        ]
+        if "prospects" in names:
+            for col_name, col_def in prospect_identity_cols:
+                if col_name not in _cols("prospects"):
+                    conn.execute(text(f"ALTER TABLE prospects ADD COLUMN {col_name} {col_def}"))
+                    cols.pop("prospects", None)
+
+        if "nexus_company_cache" in names and "company_size" not in _cols("nexus_company_cache"):
+            conn.execute(
+                text("ALTER TABLE nexus_company_cache ADD COLUMN company_size VARCHAR(64)")
+            )
+            cols.pop("nexus_company_cache", None)
+        company_origin_cols = [
+            ("industry_origin", "VARCHAR(32)"),
+            ("size_origin", "VARCHAR(32)"),
+        ]
+        if "nexus_company_cache" in names:
+            for col_name, col_def in company_origin_cols:
+                if col_name not in _cols("nexus_company_cache"):
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE nexus_company_cache ADD COLUMN {col_name} {col_def}"
+                        )
+                    )
+                    cols.pop("nexus_company_cache", None)
+
+        contact_identity_cols = [
+            ("city", "VARCHAR(255)"),
+            ("company_size", "VARCHAR(64)"),
+            ("employee_count", "INTEGER"),
+            ("source_person_id", "VARCHAR(128)"),
+            ("role_normalized", "VARCHAR(255)"),
+            ("country_origin", "VARCHAR(32)"),
+            ("industry_origin", "VARCHAR(32)"),
+            ("size_origin", "VARCHAR(32)"),
+        ]
+        if "nexus_contact_cache" in names:
+            for col_name, col_def in contact_identity_cols:
+                if col_name not in _cols("nexus_contact_cache"):
+                    conn.execute(
+                        text(f"ALTER TABLE nexus_contact_cache ADD COLUMN {col_name} {col_def}")
+                    )
+                    cols.pop("nexus_contact_cache", None)
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_nexus_contact_cache_source_person_id "
+                    "ON nexus_contact_cache (source_person_id)"
+                )
+            )
+
+        if "user_outreach_styles" not in names:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE user_outreach_styles (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL UNIQUE,
+                        country VARCHAR(64),
+                        examples_linkedin TEXT NOT NULL DEFAULT '[]',
+                        examples_email TEXT NOT NULL DEFAULT '[]',
+                        examples_whatsapp TEXT NOT NULL DEFAULT '[]',
+                        templates_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY (user_id) REFERENCES users (id)
+                    )
+                    """
+                )
+            )
+        elif "templates_json" not in _cols("user_outreach_styles"):
+            conn.execute(
+                text("ALTER TABLE user_outreach_styles ADD COLUMN templates_json TEXT NOT NULL DEFAULT '{}'")
+            )
+            cols.pop("user_outreach_styles", None)
+
+        if "campaign_presets" not in names:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE campaign_presets (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        company_id INTEGER NOT NULL,
+                        created_by_user_id INTEGER,
+                        name VARCHAR(128) NOT NULL,
+                        description TEXT,
+                        config JSON NOT NULL,
+                        source_campaign_id INTEGER,
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TEXT,
+                        FOREIGN KEY (company_id) REFERENCES companies (id),
+                        FOREIGN KEY (created_by_user_id) REFERENCES users (id)
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_campaign_presets_company_id "
+                    "ON campaign_presets (company_id)"
+                )
+            )
+
+        if "outreach_tasks" in names:
+            outreach_task_cols = [
+                ("dedup_key", "VARCHAR(128)"),
+                ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error", "TEXT"),
+                ("next_attempt_at", "TEXT"),
+            ]
+            for col_name, col_def in outreach_task_cols:
+                if col_name not in _cols("outreach_tasks"):
+                    conn.execute(
+                        text(f"ALTER TABLE outreach_tasks ADD COLUMN {col_name} {col_def}")
+                    )
+                    cols.pop("outreach_tasks", None)
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_outreach_tasks_pending_dedup "
+                    "ON outreach_tasks (company_id, prospect_id, task_kind, dedup_key) "
+                    "WHERE status = 'pending' AND dedup_key IS NOT NULL"
+                )
+            )
 
         conn.commit()
 

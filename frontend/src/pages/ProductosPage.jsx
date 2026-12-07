@@ -87,7 +87,9 @@ export default function ProductosPage() {
   const [fileLabel, setFileLabel] = useState('')
   const [docError, setDocError] = useState(null)
   const [extracting, setExtracting] = useState(false)
+  const [dragOverDoc, setDragOverDoc] = useState(false)
   const fileInputRef = useRef(null)
+  const dragDepthRef = useRef(0)
 
   const loadProducts = useCallback(async () => {
     if (!companyId) {
@@ -200,12 +202,8 @@ export default function ProductosPage() {
     fileInputRef.current?.click()
   }
 
-  async function handleFileSelected(ev) {
-    const file = ev.target.files?.[0]
-    ev.target.value = ''
-    if (!file || !companyId) {
-      return
-    }
+  async function processProductFile(file) {
+    if (!file || !companyId) return
     setExtracting(true)
     setDocError(null)
     try {
@@ -218,6 +216,47 @@ export default function ProductosPage() {
     } finally {
       setExtracting(false)
     }
+  }
+
+  async function handleFileSelected(ev) {
+    const file = ev.target.files?.[0]
+    ev.target.value = ''
+    await processProductFile(file)
+  }
+
+  function handleDocDragEnter(ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (extracting || !companyId) return
+    dragDepthRef.current += 1
+    setDragOverDoc(true)
+  }
+
+  function handleDocDragLeave(ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragOverDoc(false)
+  }
+
+  function handleDocDragOver(ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy'
+  }
+
+  async function handleDocDrop(ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dragDepthRef.current = 0
+    setDragOverDoc(false)
+    if (extracting || !companyId) return
+    const file = ev.dataTransfer?.files?.[0]
+    if (!file) {
+      setDocError('Soltá un archivo (PDF, DOC, DOCX, TXT…).')
+      return
+    }
+    await processProductFile(file)
   }
 
   async function handleDelete(product) {
@@ -238,16 +277,27 @@ export default function ProductosPage() {
   }
 
   const docUploadBlock = (
-    <div className="rounded-lg border border-nx-border bg-nx-card-muted/80 p-3">
+    <div
+      className={[
+        'rounded-lg border bg-nx-card-muted/80 p-3 transition-colors',
+        dragOverDoc
+          ? 'border-nx-brand border-dashed bg-nx-brand/5 ring-2 ring-nx-brand/20'
+          : 'border-nx-border',
+      ].join(' ')}
+      onDragEnter={handleDocDragEnter}
+      onDragLeave={handleDocDragLeave}
+      onDragOver={handleDocDragOver}
+      onDrop={(e) => void handleDocDrop(e)}
+    >
       <input
         ref={fileInputRef}
         type="file"
-        accept=".pdf,.docx,.txt,.md,.markdown,.csv,.tsv,.html,.htm,.json,.xml,.rtf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,text/csv,text/html,application/json"
+        accept=".pdf,.doc,.docx,.txt,.md,.markdown,.csv,.tsv,.html,.htm,.json,.xml,.rtf,.jpg,.jpeg,.png,.webp,.gif,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,text/csv,text/html,application/json,image/jpeg,image/png,image/webp"
         className="hidden"
         onChange={(e) => void handleFileSelected(e)}
       />
       <label className="text-xs font-medium text-nx-ink">
-        Pegá información del producto/servicio o cargá un documento.
+        Pegá información del producto/servicio, subí un documento o arrastralo acá.
       </label>
       <div className="mt-2 flex flex-wrap gap-2">
         <button
@@ -259,9 +309,12 @@ export default function ProductosPage() {
           {extracting ? 'Extrayendo…' : 'Subir documento'}
         </button>
         <span className="self-center text-[11px] text-nx-ink/70">
-          PDF, DOCX, TXT, MD, CSV, HTML, JSON · al guardar la IA estructura el ítem.
+          PDF, DOC, DOCX, TXT, MD, CSV, HTML, JSON, JPG/PNG · arrastrá y soltá o elegí archivo.
         </span>
       </div>
+      {dragOverDoc ? (
+        <p className="mt-2 text-[11px] font-semibold text-nx-brand">Soltá el archivo para extraerlo…</p>
+      ) : null}
       {fileLabel ? (
         <p className="mt-2 text-[11px] font-medium text-nx-brand">{fileLabel}</p>
       ) : null}
@@ -275,7 +328,7 @@ export default function ProductosPage() {
             : 'border border-nx-border',
         ].join(' ')}
         rows={10}
-        placeholder="Brochure, página web, bullets, FAQs… (~40 caracteres como mínimo)."
+        placeholder="Brochure, página web, bullets, FAQs… (~40 caracteres como mínimo). También podés arrastrar un PDF/DOCX acá."
         value={pasteDoc}
         onChange={(e) => {
           setPasteDoc(e.target.value)

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from app.models.prospect import Prospect
     from app.models.seller_allocation import SellerCreditAllocation
     from app.models.team import Team
+    from app.models.user_outreach_style import UserOutreachStyle
 
 
 class User(Base):
@@ -34,6 +35,11 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     # Foto de perfil interna (equipo / UI). No se usa en copy de outreach.
     avatar_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Zona del vendedor (todas las campañas). No se pide por secuencia.
+    timezone: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="America/Argentina/Buenos_Aires"
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -61,6 +67,11 @@ class User(Base):
         "Prospect",
         back_populates="owner",
         foreign_keys="Prospect.owner_user_id",
+    )
+    outreach_style: Mapped[UserOutreachStyle | None] = relationship(
+        "UserOutreachStyle",
+        back_populates="user",
+        uselist=False,
     )
 
     @property

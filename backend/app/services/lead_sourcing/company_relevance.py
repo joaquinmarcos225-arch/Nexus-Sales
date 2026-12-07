@@ -7,6 +7,10 @@ from urllib.parse import urlparse
 
 from app.schemas.lead_sourcing import CompanyCandidateRead
 from app.services.lead_sourcing.company_search_classifier import CompanyResultKind
+from app.services.lead_sourcing.firmographics import (
+    extract_brave_observed_industry,
+    overlay_company_firmographics,
+)
 from app.services.lead_sourcing.icp_intelligence import CompanyIcpProfile
 from app.services.lead_sourcing.icp_region import text_has_conflicting_country
 
@@ -51,26 +55,19 @@ def score_company_relevance(
     industry = profile.industry.lower().strip()
     industry_required = bool(getattr(profile, "industry_user_set", True))
     if industry:
-        if industry in blob:
+        observed = extract_brave_observed_industry(
+            title=title,
+            snippet=snippet,
+            campaign_industry=profile.industry,
+        )
+        if observed:
+            # Evidencia independiente de actividad (no el texto de la consulta ICP).
             score += 28
+        elif industry_required:
+            score -= 22
         else:
-            tokens = [t for t in re.split(r"[\s,/\-]+", industry) if len(t) > 2]
-            hits = sum(1 for t in tokens if t in blob)
-            if tokens:
-                ratio = hits / len(tokens)
-                if ratio >= 0.8:
-                    score += 22
-                elif ratio >= 0.5:
-                    score += 12
-                elif hits == 1 and len(tokens) > 1:
-                    score += 4
-                elif industry_required:
-                    # Sin evidencia de industria en el snippet: penalizar fuerte solo si el ICP la pidió.
-                    score -= 22
-                else:
-                    # Industria soft/default: no castigar; bonus leve si huele a software.
-                    if any(s in blob for s in ("software", "saas", "platform", "b2b", "startup")):
-                        score += 8
+            if any(s in blob for s in ("software", "saas", "platform", "b2b", "startup")):
+                score += 8
 
     geo_hit = False
     if profile.country and profile.country.lower() in blob:
@@ -190,7 +187,7 @@ def merge_company_candidates(
         prev = merged[key]
         best_url = _prefer_url(prev.website_url, c.website_url)
         best_name = _prefer_display_name(prev, c)
-        merged[key] = prev.model_copy(
+        merged_row = prev.model_copy(
             update={
                 "name": best_name,
                 "website_url": best_url,
@@ -203,6 +200,7 @@ def merge_company_candidates(
                 "description": prev.description or c.description,
             }
         )
+        merged[key] = overlay_company_firmographics(merged_row, c)
 
     return sorted(
         merged.values(),

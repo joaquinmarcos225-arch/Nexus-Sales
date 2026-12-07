@@ -18,7 +18,7 @@ from app.services.lead_sourcing.mvp_outreach_playbook import (
     Channel,
 )
 
-VALID_CHANNELS: tuple[Channel, ...] = ("email", "linkedin", "whatsapp")
+VALID_CHANNELS: tuple[Channel, ...] = ("email", "linkedin", "whatsapp", "call")
 VALID_FOLLOWUP_CHANNELS: tuple[str, ...] = ("auto", *VALID_CHANNELS)
 SequenceMode = Literal["fixed", "ia"]
 
@@ -35,16 +35,17 @@ def _default_steps() -> list[dict[str, Any]]:
 
 
 def nexus_3_li_email_wa_plan() -> dict[str, Any]:
-    """Plantilla recomendada SDR: LinkedIn → Email → WhatsApp (3 toques)."""
+    """Plantilla recomendada: LI → Email → LI → WhatsApp (WA al 4º toque, COGS B)."""
     return {
         "template_id": SYSTEM_TEMPLATE_NEXUS_3_LI_EMAIL_WA,
-        "template_name": "LinkedIn → Email → WhatsApp",
+        "template_name": "LinkedIn → Email → LinkedIn → WhatsApp",
         "mode": "fixed",
         "is_system": True,
         "steps": [
             {"day": 1, "channel": "linkedin"},
             {"day": 4, "channel": "email"},
-            {"day": 7, "channel": "whatsapp"},
+            {"day": 7, "channel": "linkedin"},
+            {"day": 10, "channel": "whatsapp"},
         ],
         "follow_up": {"enabled": True, "channel": "auto"},
     }
@@ -283,11 +284,11 @@ def resolve_ia_touch_channel(
     day_bias: dict[int, tuple[Channel, ...]] = {
         1: ("email", "linkedin", "whatsapp"),
         4: ("linkedin", "email", "whatsapp"),
-        7: ("whatsapp", "email", "linkedin"),
-        10: ("email", "whatsapp", "linkedin"),
-        13: ("linkedin", "whatsapp", "email"),
-        16: ("whatsapp", "linkedin", "email"),
-        19: ("email", "linkedin", "whatsapp"),
+        7: ("email", "linkedin", "whatsapp"),
+        10: ("whatsapp", "email", "linkedin"),
+        13: ("linkedin", "email", "whatsapp"),
+        16: ("email", "linkedin", "whatsapp"),
+        19: ("whatsapp", "email", "linkedin"),
     }
     for pref in day_bias.get(d, ("email", "linkedin", "whatsapp")):
         if pref in candidates:

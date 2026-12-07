@@ -33,7 +33,7 @@ export function isCreditEligibleUser(user) {
   if (user.is_active === false) return false
   if (isDemoTestUser(user)) return false
   const role = normalizeRole(user.role)
-  return role === ROLES.sdr || role === ROLES.manager
+  return role === ROLES.sdr || role === ROLES.manager || role === ROLES.gerente
 }
 
 export function filterCampaignAssignableUsers(users) {

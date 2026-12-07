@@ -13,9 +13,8 @@ from app.services.openai_fallback import (
 
 def test_value_proposition_converts_consolida_to_infinitive():
     product = {"value_proposition": "Consolida prospectos, campañas y reporting en un solo lugar."}
-    assert _value_proposition_benefit(product) == (
-        "consolidar prospectos, campañas y reporting en un solo lugar"
-    )
+    benefit = _value_proposition_benefit(product)
+    assert "consolidamos prospectos, campañas y reporting en un solo lugar" in benefit
 
 
 def test_problem_line_no_duplicate_ayudamos_and_no_fixed_audience():

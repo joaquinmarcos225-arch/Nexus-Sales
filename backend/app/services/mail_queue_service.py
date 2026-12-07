@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.campaign import Campaign
@@ -16,6 +16,7 @@ from app.schemas.mail_queue import (
     MailPendingItemRead,
     MailQueueDayBucket,
     MailQueueItemRead,
+    MailboxStatusRead,
     MailQueueRead,
 )
 from app.services import daily_send_limits as dsl
@@ -44,6 +45,15 @@ def gmail_web_link_for(message_id: str | None) -> str | None:
     if not mid:
         return None
     return f"https://mail.google.com/mail/u/0/#all/{mid}"
+
+
+def _mail_item_kind(row: OutreachMessage, first_inbound_at: dict[int, Any]) -> str:
+    if (row.direction or "").lower() == "inbound":
+        return "inbound"
+    first_in = first_inbound_at.get(int(row.prospect_id))
+    if first_in is not None and row.created_at is not None and row.created_at > first_in:
+        return "reply"
+    return "sent"
 
 
 def _touch_log(prospect: Prospect) -> dict[str, dict[str, Any]]:
@@ -88,7 +98,7 @@ def _collect_pending_email_items(
     campaign: Campaign,
     viewer: Any = None,
 ) -> list[MailPendingItemRead]:
-    from app.services.prospect_sequence import next_executable_channel, next_executable_day
+    from app.services.prospect_sequence import next_executable_day, next_touch_due_for_channel
 
     rows = list(db.scalars(select(Prospect).where(Prospect.campaign_id == campaign.id)).all())
     if viewer is not None and rows:
@@ -100,7 +110,7 @@ def _collect_pending_email_items(
     for p in rows:
         if not getattr(p, "sequence_started_at", None):
             continue
-        if next_executable_channel(p, campaign) != "email":
+        if not next_touch_due_for_channel(p, "email", campaign):
             continue
         day = next_executable_day(p, campaign)
         if day is None:
@@ -118,7 +128,9 @@ def _build_email_schedule_days(
     seller_id: int,
     db: Session,
 ) -> list[MailQueueDayBucket]:
-    email_limit = dsl.limit_for(dsl.KIND_EMAIL)
+    email_limit = (
+        int(dsl.email_cap_today(db, seller_id)["cap"]) if seller_id else dsl.limit_for(dsl.KIND_EMAIL)
+    )
     email_remaining = dsl.remaining(db, seller_id, dsl.KIND_EMAIL) if seller_id else email_limit
     day_rows = qds.schedule_single_budget(
         pending,
@@ -156,14 +168,31 @@ def build_campaign_mail_queue(
             .where(
                 OutreachMessage.campaign_id == campaign_id,
                 OutreachMessage.channel == "email",
-                OutreachMessage.direction == "outbound",
-                OutreachMessage.gmail_message_id.isnot(None),
+                or_(
+                    and_(
+                        OutreachMessage.direction == "outbound",
+                        OutreachMessage.gmail_message_id.isnot(None),
+                    ),
+                    OutreachMessage.direction == "inbound",
+                ),
             )
             .options(selectinload(OutreachMessage.prospect))
             .order_by(OutreachMessage.created_at.desc())
             .limit(limit)
         ).all()
     )
+    first_inbound_at: dict[int, Any] = {
+        int(pid): at
+        for pid, at in db.execute(
+            select(OutreachMessage.prospect_id, func.min(OutreachMessage.created_at))
+            .where(
+                OutreachMessage.campaign_id == campaign_id,
+                OutreachMessage.channel == "email",
+                OutreachMessage.direction == "inbound",
+            )
+            .group_by(OutreachMessage.prospect_id)
+        ).all()
+    }
 
     if viewer is not None and campaign is not None and rows:
         from app.services.campaign_visibility import filter_prospects_for_viewer
@@ -184,9 +213,7 @@ def build_campaign_mail_queue(
 
     items: list[MailQueueItemRead] = []
     for row in rows:
-        gid = (row.gmail_message_id or "").strip()
-        if not gid:
-            continue
+        gid = (row.gmail_message_id or "").strip() or None
         prospect = row.prospect
         subject, body = parse_mail_history_text(row.message)
         items.append(
@@ -201,17 +228,24 @@ def build_campaign_mail_queue(
                 sent_at=row.created_at,
                 gmail_message_id=gid,
                 gmail_web_link=gmail_web_link_for(gid),
+                kind=_mail_item_kind(row, first_inbound_at),
             )
         )
 
     pending_items = _collect_pending_email_items(db, campaign, viewer) if campaign else []
     seller_id = int(getattr(campaign, "seller_id", 0) or 0) if campaign else 0
+    mailbox = None
+    if seller_id:
+        from app.services.mailbox_health import mailbox_status
+
+        mailbox = MailboxStatusRead.model_validate(mailbox_status(db, seller_id))
     return MailQueueRead(
         campaign_id=campaign_id,
         items=items,
         total=len(items),
-        limit=dsl.limit_for(dsl.KIND_EMAIL),
+        limit=mailbox.cap_today if mailbox else dsl.limit_for(dsl.KIND_EMAIL),
         remaining_today=dsl.remaining(db, seller_id, dsl.KIND_EMAIL) if seller_id else dsl.limit_for(dsl.KIND_EMAIL),
         pending_total=len(pending_items),
         days=_build_email_schedule_days(pending_items, seller_id=seller_id, db=db) if pending_items else [],
+        mailbox=mailbox,
     )

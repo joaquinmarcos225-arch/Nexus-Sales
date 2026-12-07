@@ -137,7 +137,7 @@ def test_support_observability_empty_workspace(monkeypatch):
     result = build_support_observability(db)
 
     assert result["summary"]["companies"] == 0
-    assert result["summary"]["estimated_cost_per_sequence_usd"] == 0.20
+    assert result["summary"]["estimated_cost_per_sequence_usd"] == 0.15
     assert result["scheduler"]["running"] is True
     assert {p["key"] for p in result["providers"]} == {
         "openai",

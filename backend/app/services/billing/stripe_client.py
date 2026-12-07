@@ -205,16 +205,32 @@ def handle_webhook_event(db: Session, event: dict[str, Any]) -> dict[str, Any]:
     obj = (event.get("data") or {}).get("object") or {}
 
     if etype == "checkout.session.completed":
+        from app.services.billing.credit_pack_checkout import fulfill_credit_pack_purchase
+
         company_id = int(
             obj.get("client_reference_id")
             or (obj.get("metadata") or {}).get("company_id")
             or 0
         )
-        plan = normalize_plan_key((obj.get("metadata") or {}).get("plan"))
-        customer = str(obj.get("customer") or "")
-        sub = str(obj.get("subscription") or "")
+        meta = obj.get("metadata") or {}
+        pack_key = (meta.get("pack_key") if isinstance(meta, dict) else None) or None
+        mode = str(obj.get("mode") or "")
         if not company_id:
             return {"ok": False, "reason": "missing company_id"}
+        if pack_key or mode == "payment":
+            if not pack_key:
+                return {"ok": False, "reason": "missing pack_key"}
+            result = fulfill_credit_pack_purchase(
+                db,
+                company_id,
+                str(pack_key),
+                provider=billing.PROVIDER_STRIPE,
+                payment_ref=str(obj.get("payment_intent") or obj.get("id") or ""),
+            )
+            return {**result, "action": result.get("action", "pack_credited")}
+        plan = normalize_plan_key((meta or {}).get("plan"))
+        customer = str(obj.get("customer") or "")
+        sub = str(obj.get("subscription") or "")
         billing.activate_paid_plan(
             db,
             company_id,

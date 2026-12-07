@@ -134,16 +134,17 @@ function textsAfterOursLocal(texts, ours) {
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase()
-  if (!o || o.length < 12) return list.slice(-2)
+  // Sin nuestro mensaje identificable no hay cómo saber qué es nuevo.
+  if (!o || o.length < 12) return []
   const head = o.slice(0, Math.min(50, o.length))
   let lastOurs = -1
   for (let i = 0; i < list.length; i += 1) {
     const t = String(list[i] || '')
       .toLowerCase()
       .replace(/\s+/g, ' ')
-    if (t.includes(head) || head.includes(t.slice(0, 40))) lastOurs = i
+    if (t && (t.includes(head) || head.includes(t.slice(0, 40)))) lastOurs = i
   }
-  if (lastOurs < 0) return list.slice(-3)
+  if (lastOurs < 0) return []
   return list.slice(lastOurs + 1)
 }
 
@@ -674,7 +675,7 @@ async function loadWaWatchList() {
   }
 }
 
-async function upsertWaWatchTarget({ prospectId, phoneDigits, prospectName, outboundText }) {
+async function upsertWaWatchTarget({ prospectId, phoneDigits, prospectName, outboundText, since }) {
   const phone = String(phoneDigits || '').replace(/\D/g, '')
   const pid = Number(prospectId || 0) || 0
   if (!pid && phone.length < 8) return
@@ -692,7 +693,7 @@ async function upsertWaWatchTarget({ prospectId, phoneDigits, prospectName, outb
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 240),
-    since: Date.now(),
+    since: Number(since || 0) || Date.now(),
   })
   await chrome.storage.local.set({
     [WA_WATCH_LIST_KEY]: next.slice(0, WA_WATCH_MAX),
@@ -859,7 +860,8 @@ function cleanWaPreviewText(raw) {
 }
 
 /**
- * Inbounds en el chat abierto después del último outbound (o el último inbound si no hay out).
+ * Inbounds en el chat abierto después de nuestro último mensaje.
+ * Si nuestro mensaje no está a la vista, no se toma nada: podrían ser mensajes viejos.
  */
 function extractInboundAfterOurOutbound() {
   const ordered = collectOrderedWaMessages()
@@ -868,18 +870,11 @@ function extractInboundAfterOurOutbound() {
   for (let i = 0; i < ordered.length; i += 1) {
     if (ordered[i].kind === 'out') lastOut = i
   }
-  // Si el último mensaje es nuestro, no hay respuesta nueva a registrar.
+  if (lastOut < 0) return []
   if (ordered[ordered.length - 1]?.kind === 'out') return []
 
   /** @type {{ text: string, phone: string }[]} */
   const out = []
-  if (lastOut < 0) {
-    const last = ordered[ordered.length - 1]
-    if (last?.kind === 'in' && last.text) {
-      out.push({ text: last.text.slice(0, 500), phone: last.phone || '' })
-    }
-    return out
-  }
   for (const row of ordered.slice(lastOut + 1)) {
     if (row.kind !== 'in' || !row.text) continue
     out.push({ text: row.text.slice(0, 500), phone: row.phone || '' })
@@ -888,21 +883,13 @@ function extractInboundAfterOurOutbound() {
 }
 
 /**
- * Fallback: si classify falló para inbound, busca textos tras nuestro outbound conocido.
+ * Si no se pudo distinguir burbujas propias/ajenas, busca textos tras nuestro mensaje conocido.
  */
 async function extractInboundViaOutboundTextFallback(watch) {
   const ours = String(watch?.outboundText || '').replace(/\s+/g, ' ').trim()
   const ordered = collectOrderedWaMessages()
   if (!ordered.length) {
-    // Último recurso: scrape de textos visibles en #main.
     const texts = scrapeAllVisibleMessageTexts()
-    if (!ours || ours.length < 12) {
-      const last = texts[texts.length - 1]
-      if (last && !(await isEchoOfOurOutbound(last, watch?.phone, ours))) {
-        return [{ text: last.slice(0, 500), phone: watch?.phone || '' }]
-      }
-      return []
-    }
     return textsAfterOursLocal(texts, ours)
       .filter((t) => t && !waTextsLookSame(t, ours))
       .slice(-2)
@@ -964,6 +951,7 @@ async function ensureWatchListSeeded() {
         stored?.nexusWaLastProspectName || stored?.[WA_PENDING_KEY]?.prospectName || '',
       outboundText:
         stored?.nexusWaLastOutboundText || stored?.[WA_PENDING_KEY]?.message || '',
+      since: recent ? lastOut : 0,
     })
     return loadWaWatchList()
   } catch {
@@ -982,6 +970,7 @@ async function requestWaStoreRead(watchList) {
             phone: w.phone,
             name: w.name,
             outboundText: w.outboundText,
+            since: w.since,
           })),
         },
         (res) => {
@@ -1638,6 +1627,27 @@ function digPhoneFromElement(root) {
   return ''
 }
 
+const WA_LIST_BASELINE_KEY = 'nexusWaListBaseline'
+
+async function waListPreviewChanged(watch, rawPreview) {
+  const key = `${watch.prospectId || watch.phone}|${watch.since || 0}`
+  const now = normalizeWaCompare(rawPreview)
+  try {
+    const stored = await chrome.storage.local.get([WA_LIST_BASELINE_KEY])
+    const all = stored?.[WA_LIST_BASELINE_KEY] || {}
+    if (!(key in all)) {
+      const keys = Object.keys(all)
+      for (const k of keys.slice(0, Math.max(0, keys.length - WA_WATCH_MAX * 2))) delete all[k]
+      all[key] = now
+      await chrome.storage.local.set({ [WA_LIST_BASELINE_KEY]: all })
+      return false
+    }
+    return all[key] !== now
+  } catch {
+    return false
+  }
+}
+
 /**
  * Lista de chats: lee previews SIN abrir el chat.
  * Solo filas que matchean la watch list de Nexus (números/nombres con los que hablamos).
@@ -1661,7 +1671,7 @@ async function scanChatListInboundPreviewsAsync(cfg) {
           phone: hints.phone || '',
           name: knownName,
           outboundText: '',
-          since: Date.now(),
+          since: 0,
         },
       ]
     }
@@ -1705,6 +1715,8 @@ async function scanChatListInboundPreviewsAsync(cfg) {
     if (!preview || preview.length < 1) continue
 
     const rawPreview = String(previewEl?.innerText || previewEl?.textContent || '')
+    // Lo que ya mostraba el chat al empezar a vigilarlo es viejo: solo cuenta si cambia.
+    if (!(await waListPreviewChanged(watched, rawPreview))) continue
     // Prefijo “Tú:” / “You:” = nuestro último mensaje en la lista.
     if (/^(t[uú]|you|vos)\s*:/i.test(rawPreview.trim())) continue
     if (await isEchoOfOurOutbound(preview, phone || watched.phone, watched.outboundText)) continue

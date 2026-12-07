@@ -160,15 +160,25 @@ def process_linkedin_inbound_for_prospect(
     db.flush()
 
     followup_engine.record_prospect_inbound(db, prospect)
+    from app.services import prospect_opt_out
+
+    if prospect_opt_out.should_suppress_inbound(prospect, body):
+        prospect_opt_out.apply_opt_out(
+            db, campaign=campaign, prospect=prospect, channel="linkedin", inbound_text=body
+        )
+        return True
     mseq.on_inbound_pause_sequence(db, prospect)
 
     education = campaign_education_blob(db, campaign)
     digest = _conversation_digest_rows(db, prospect.id)
+    from app.services.outreach_language import language_from_campaign_model
+
     sig = ci.classify_inbound_full(
         inbound_text=body,
         prior_interest=getattr(prospect, "interest_level", None),
         conversation_digest=digest,
         education=education,
+        outreach_language=language_from_campaign_model(campaign),
     )
     followup_engine.apply_inbound_signals(
         db,
@@ -324,7 +334,9 @@ def register_linkedin_inbound(
     )
     draft: str | None = None
     reply_available_at: datetime | None = None
-    if inserted and prepare_reply_draft:
+    from app.services.prospect_opt_out import is_suppressed
+
+    if inserted and prepare_reply_draft and not is_suppressed(prospect):
         try:
             draft = las.prepare_linkedin_reply_after_inbound(db, prospect, campaign)
             reply_available_at = apply_reply_queue_delay(prospect)

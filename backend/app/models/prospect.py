@@ -27,8 +27,23 @@ class Prospect(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     company_name: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    role_normalized: Mapped[str | None] = mapped_column(String(255), nullable=True)
     industry: Mapped[str | None] = mapped_column(String(255), nullable=True)
     country: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    company_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    company_size: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    employee_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    industry_origin: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        doc="prospeo | brave | icp | uncertain. Vacío = histórico sin procedencia.",
+    )
+    size_origin: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        doc="prospeo | brave | icp | uncertain. Vacío = histórico sin procedencia.",
+    )
 
     linkedin_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     # URN interno LinkedIn (fsd_profile) para abrir /messaging/compose directo.
@@ -43,6 +58,10 @@ class Prospect(Base):
 
     source_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_external_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_person_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # De dónde salió cada dato cuando no vino con el prospecto (ej. «website», «brave»).
+    email_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    phone_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
     hubspot_contact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     salesforce_contact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
@@ -73,6 +92,14 @@ class Prospect(Base):
 
     pipeline_stage: Mapped[str] = mapped_column(String(32), nullable=False, default="nuevo")
     meeting_suggestion_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # JSON: horarios ofrecidos al prospecto y horario esperando mail para la invitación.
+    meeting_scheduling_state: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # JSON: quién lo derivó (en el derivado) o derivación pendiente de contacto (en quien deriva).
+    referral_info: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Campaña donde venía antes de pasar a «Postergados».
+    origin_campaign_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # JSON: señales de intención de la empresa (búsquedas, inversión) y si se mencionaron.
+    intent_signals: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     preferred_channel: Mapped[str | None] = mapped_column(String(32), nullable=True)
     channel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -144,6 +171,10 @@ class Prospect(Base):
     commercial_state: Mapped[str] = mapped_column(String(32), nullable=False, default="prospeccion")
     commercial_state_is_testing: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     conversation_state: Mapped[str] = mapped_column(String(32), nullable=False, default="sin_conversacion")
+    conversation_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conversation_summary_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sequence_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sequence_playbook_draft: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -181,3 +212,31 @@ class Prospect(Base):
     meetings: Mapped[list[Meeting]] = relationship(
         "Meeting", back_populates="prospect", cascade="all, delete-orphan"
     )
+
+    def _from_verified_source(self) -> bool:
+        # Prospeo solo entrega mails/celulares VERIFIED; el resto (manual, CSV, patrón) no está verificado.
+        src = (self.source_provider or "").strip().lower()
+        ext = (self.source_external_id or "").strip().lower()
+        return src.startswith("prospeo") or ext.startswith("explorar-")
+
+    def _field_verified(self, field_source: str | None) -> bool:
+        src = (field_source or "").strip().lower()
+        if src:
+            return src.startswith("prospeo") and not src.endswith("_unverified")
+        return self._from_verified_source()
+
+    @property
+    def email_verification(self) -> str:
+        if not (self.email or "").strip():
+            return "none"
+        return "verified" if self._field_verified(self.email_source) else "unverified"
+
+    @property
+    def mobile_verification(self) -> str:
+        if (self.whatsapp or self.phone or "").strip():
+            return "verified" if self._field_verified(self.phone_source) else "unverified"
+        # Celular conocido en origen pero aún no revelado (lazy enrich).
+        src = (self.phone_source or "").strip().lower()
+        if src in {"prospeo_available", "prospeo_pending"} or src.endswith("_available"):
+            return "available"
+        return "none"

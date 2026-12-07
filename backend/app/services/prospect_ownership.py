@@ -142,8 +142,13 @@ def can_claim_prospect(user: User, prospect: Prospect) -> bool:
 
 
 def assert_company_access(user: User, company_id: int) -> None:
-    if user.company_id != company_id:
-        raise HTTPException(status_code=403, detail="No tenés acceso a esta empresa")
+    from app.core.tenant_scope import deny_cross_tenant
+
+    deny_cross_tenant(
+        user=user,
+        resource_company_id=int(company_id),
+        not_found_detail="Empresa no encontrada",
+    )
 
 
 def can_release_prospect(user: User, prospect: Prospect) -> bool:

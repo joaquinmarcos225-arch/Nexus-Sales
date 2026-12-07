@@ -2,8 +2,6 @@
 
 import logging
 
-from datetime import UTC, datetime
-
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -13,10 +11,8 @@ from app.models.credit_wallet import CreditWallet
 from app.models.campaign import Campaign
 from app.models.enums import UserRole
 from app.models.product import Product
-from app.models.seller_allocation import SellerCreditAllocation
 from app.models.team import Team
-from app.services.credit_ledger import current_plan_cycle_key, record_credit_ledger
-from app.services.credit_plans import credits_for_plan, normalize_plan_key, plan_definition
+from app.services.credit_plans import normalize_plan_key
 from app.services.credits import ensure_wallet
 
 _logger = logging.getLogger("nexus.seed")
@@ -112,7 +108,7 @@ def _get_or_create_demo_company(db: Session) -> Company:
         company = Company(name=DEMO_COMPANY_NAME, employee_count=72, plan="starter")
         db.add(company)
         db.flush()
-        db.add(CreditWallet(company_id=company.id, total_balance=credits_for_plan("starter")))
+        db.add(CreditWallet(company_id=company.id, total_balance=0))
         _logger.info("[seed] empresa demo creada: %s (id=%s)", DEMO_COMPANY_NAME, company.id)
         return company
 
@@ -324,101 +320,14 @@ def seed_demo_ventas_team(db: Session) -> None:
 
 
 def seed_demo_credit_wallet(db: Session, company: Company) -> None:
-    """
-    Demo: plan Starter acreditado al pool (600).
-    No pisa asignaciones existentes (evita dejar al SDR en 0 en cada reload).
-    Si no hay ninguna asignación, reparte un cupo demo al SDR.
-    """
+    """No inventa créditos. Si la cuenta no tiene, queda en 0."""
     if company.name != DEMO_COMPANY_NAME:
         return
-
     company.plan = normalize_plan_key(company.plan or "starter")
     company.billing_status = company.billing_status or "none"
     if (company.billing_provider or "").strip().lower() in ("", "none", "dev"):
         company.billing_provider = None
-    plan_credits = credits_for_plan(company.plan)
-    wallet = ensure_wallet(db, company)
-    cycle = current_plan_cycle_key()
-    prev_balance = int(wallet.total_balance or 0)
-
-    # Solo reconciliar el pool si está vacío o por debajo del plan (no quemar saldos altos de demo).
-    if prev_balance < plan_credits:
-        wallet.total_balance = plan_credits
-        wallet.plan_cycle_key = cycle
-        wallet.plan_last_credited_at = datetime.now(UTC)
-        plan = plan_definition(company.plan)
-        record_credit_ledger(
-            db,
-            company_id=company.id,
-            kind="reconcile",
-            amount=plan_credits - prev_balance,
-            note=(
-                f"Demo top-up pool → {plan_credits} ({plan.label} / {cycle}); "
-                f"antes={prev_balance}"
-            ),
-        )
-        db.flush()
-
-    existing = db.scalars(
-        select(SellerCreditAllocation).where(SellerCreditAllocation.company_id == company.id)
-    ).all()
-    if existing:
-        # Si ya hay cupos pero quedaron en 0 (consumo / reload), reponer demo al SDR/manager.
-        demo_sdr_credits = min(2_000, int(wallet.total_balance or 0))
-        refilled = 0
-        for alloc in existing:
-            left = int(alloc.allocated_balance or 0) - int(alloc.used_balance or 0)
-            if left <= 0 and demo_sdr_credits > 0:
-                used = int(alloc.used_balance or 0)
-                alloc.allocated_balance = used + demo_sdr_credits
-                refilled += 1
-        if refilled:
-            db.flush()
-            _logger.info(
-                "[seed] creditos demo repuestos asignaciones=%s empresa=%s cupo=%s pool=%s",
-                refilled,
-                company.id,
-                demo_sdr_credits,
-                int(wallet.total_balance or 0),
-            )
-        else:
-            _logger.info(
-                "[seed] creditos demo empresa=%s pool=%s asignaciones=%s (sin reset)",
-                company.id,
-                int(wallet.total_balance or 0),
-                len(existing),
-            )
-        return
-
-    sdr = db.scalars(
-        select(User).where(
-            User.company_id == company.id,
-            User.email == "sdr@test.com",
-        )
-    ).first()
-    demo_sdr_credits = min(2_000, int(wallet.total_balance or 0))
-    if sdr is not None and demo_sdr_credits > 0:
-        db.add(
-            SellerCreditAllocation(
-                company_id=company.id,
-                seller_id=sdr.id,
-                allocated_balance=demo_sdr_credits,
-                used_balance=0,
-            )
-        )
-        db.flush()
-        _logger.info(
-            "[seed] creditos demo SDR asignados=%s empresa=%s pool=%s",
-            demo_sdr_credits,
-            company.id,
-            int(wallet.total_balance or 0),
-        )
-    else:
-        _logger.info(
-            "[seed] creditos demo empresa=%s pool=%s asignado=0 (sin SDR)",
-            company.id,
-            int(wallet.total_balance or 0),
-        )
+    ensure_wallet(db, company)
 
 
 def seed_demo_nexus_product_copy(db: Session, company: Company) -> None:
@@ -482,7 +391,7 @@ def seed_demo_if_empty(db: Session) -> None:
     db.add(company)
     db.flush()
 
-    wallet = CreditWallet(company_id=company.id, total_balance=credits_for_plan("starter"))
+    wallet = CreditWallet(company_id=company.id, total_balance=0)
     db.add(wallet)
 
     gerente = User(

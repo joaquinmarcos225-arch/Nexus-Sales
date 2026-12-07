@@ -236,9 +236,33 @@ def build_sdr_playbook_fallback_json(
             step_day=step_day,
             step_objective=step_objective,
         )
-    payload: dict[str, Any] = {"internal": internal, "body": rendered.body}
+    payload: dict[str, Any] = {
+        "internal": internal,
+        "body": rendered.body,
+        "bank_template_id": rendered.template_id,
+    }
     if channel == "email":
         payload["subject"] = rendered.subject or "Seguimiento"
+    try:
+        from app.services.message_structure_variants import (
+            pick_first_touch_variant,
+            pick_follow_up_variant,
+        )
+
+        if first_on_ch:
+            payload["structure_variant"] = pick_first_touch_variant(
+                channel=channel,
+                prospect_id=prospect.get("id"),
+                campaign_id=campaign.get("id"),
+            )
+        else:
+            payload["structure_variant"] = pick_follow_up_variant(
+                channel=channel,
+                prospect_id=prospect.get("id"),
+                campaign_id=campaign.get("id"),
+            )
+    except Exception:
+        pass
     return json.dumps(payload, ensure_ascii=False)
 
 

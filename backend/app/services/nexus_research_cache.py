@@ -34,13 +34,48 @@ def outreach_snippets_cache_key(
     mode: str,
     company_name: str,
     country: str | None,
+    company_domain: str | None = None,
 ) -> str | None:
+    """
+    Clave de cache de snippets.
+
+    L14: preferir dominio normalizado (compartido entre contactos de la misma empresa).
+    Fallback: nombre de empresa (v1, compat).
+    """
+    mode_n = normalize_research_key_part(mode) or "b2b"
+    country_n = normalize_research_key_part(country) or "any"
+    dom = (company_domain or "").strip().lower().removeprefix("www.").split("/")[0].strip()
+    if dom and "." in dom:
+        return f"outreach_snippets:v2:{mode_n}:{dom[:180]}:{country_n}"
     company = normalize_research_key_part(company_name)
     if not company or company in {"—", "-", "n/a", "sin empresa"}:
         return None
-    mode_n = normalize_research_key_part(mode) or "b2b"
-    country_n = normalize_research_key_part(country) or "any"
     return f"outreach_snippets:v1:{mode_n}:{company}:{country_n}"
+
+
+def outreach_snippets_cache_keys(
+    *,
+    mode: str,
+    company_name: str,
+    country: str | None,
+    company_domain: str | None = None,
+) -> list[str]:
+    """Dominio primero, luego nombre — para lookup y dual-write."""
+    keys: list[str] = []
+    k_dom = outreach_snippets_cache_key(
+        mode=mode,
+        company_name=company_name,
+        country=country,
+        company_domain=company_domain,
+    )
+    if k_dom and k_dom.startswith("outreach_snippets:v2:"):
+        keys.append(k_dom)
+    k_name = outreach_snippets_cache_key(
+        mode=mode, company_name=company_name, country=country, company_domain=None
+    )
+    if k_name and k_name not in keys:
+        keys.append(k_name)
+    return keys
 
 
 def get_research_payload(

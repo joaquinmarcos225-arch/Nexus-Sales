@@ -35,20 +35,26 @@ from app.models.explorar import (
     ExplorarUsage,
 )
 from app.models.lead_sourcing_pipeline import LeadSourcingPipeline
+from app.models.mailbox_health import EmailBounce, MailboxHealth
 from app.models.nexus_research_cache import NexusResearchCache
 from app.models.nexus_contact_cache import (
     NexusCompanyCache,
     NexusContactCache,
     NexusContactDelivery,
 )
+from app.models.ops_agenda import CompanyOpsProfile, OpsPayment
 from app.models.ops_provider_balance import OpsProviderBalance
 from app.models.prospect import Prospect
 from app.models.prospect_ownership_event import ProspectOwnershipEvent
 from app.models.seller_allocation import SellerCreditAllocation
 from app.models.sequence_template import SequenceTemplate
+from app.models.campaign_preset import CampaignPreset
 from app.models.support_ticket import SupportMessage, SupportThread
 from app.models.team import Team
 from app.models.user import User
+from app.models.user_outreach_style import UserOutreachStyle
+from app.models.whatsapp_dispatch import WhatsAppDispatch, WhatsAppWebhookEvent
+from app.models.whatsapp_meow import WhatsappMeowMessage, WhatsappMeowSession
 
 __all__ = [
     "AutomationJobState",
@@ -69,22 +75,26 @@ __all__ = [
     "MeetingStatus",
     "CreditLedgerEntry",
     "CreditWallet",
-    "CompanyMobileUsage",
-    "ExplorarFavorite",
-    "ExplorarReveal",
-    "ExplorarSearchCache",
-    "ExplorarUsage",
     "OutreachMessage",
     "OutreachTask",
     "OutreachSequence",
     "PasswordResetCode",
     "Product",
     "PushSubscription",
+    "CompanyMobileUsage",
+    "ExplorarFavorite",
+    "ExplorarReveal",
+    "ExplorarSearchCache",
+    "ExplorarUsage",
     "LeadSourcingPipeline",
+    "EmailBounce",
+    "MailboxHealth",
     "NexusCompanyCache",
     "NexusContactCache",
     "NexusContactDelivery",
     "NexusResearchCache",
+    "CompanyOpsProfile",
+    "OpsPayment",
     "OpsProviderBalance",
     "Prospect",
     "ProspectOwnershipEvent",
@@ -92,9 +102,15 @@ __all__ = [
     "ProspectStatus",
     "SellerCreditAllocation",
     "SequenceTemplate",
+    "CampaignPreset",
     "SupportMessage",
     "SupportThread",
     "Team",
     "User",
+    "UserOutreachStyle",
     "UserRole",
+    "WhatsAppDispatch",
+    "WhatsAppWebhookEvent",
+    "WhatsappMeowMessage",
+    "WhatsappMeowSession",
 ]

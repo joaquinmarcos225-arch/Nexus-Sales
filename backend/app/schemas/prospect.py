@@ -16,16 +16,24 @@ class ProspectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     company_name: str = Field(min_length=1, max_length=255)
     role: str | None = Field(default=None, max_length=255)
+    role_normalized: str | None = Field(default=None, max_length=255)
     industry: str | None = Field(default=None, max_length=255)
     country: str | None = Field(default=None, max_length=255)
+    city: str | None = Field(default=None, max_length=255)
     linkedin_url: str | None = Field(default=None, max_length=2048)
     email: str | None = Field(default=None, max_length=255)
     phone: str | None = Field(default=None, max_length=64)
     whatsapp: str | None = Field(default=None, max_length=64)
     landline_phone: str | None = Field(default=None, max_length=64)
     company_website: str | None = Field(default=None, max_length=2048)
+    company_domain: str | None = Field(default=None, max_length=255)
+    company_size: str | None = Field(default=None, max_length=64)
+    employee_count: int | None = Field(default=None, ge=1)
+    industry_origin: str | None = Field(default=None, max_length=32)
+    size_origin: str | None = Field(default=None, max_length=32)
     source_provider: str | None = Field(default=None, max_length=32)
     source_external_id: str | None = Field(default=None, max_length=128)
+    source_person_id: str | None = Field(default=None, max_length=128)
     notes: str | None = None
 
 
@@ -86,8 +94,15 @@ class ProspectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     company_name: str | None = Field(default=None, min_length=1, max_length=255)
     role: str | None = Field(default=None, max_length=255)
+    role_normalized: str | None = Field(default=None, max_length=255)
     industry: str | None = Field(default=None, max_length=255)
     country: str | None = Field(default=None, max_length=255)
+    city: str | None = Field(default=None, max_length=255)
+    company_domain: str | None = Field(default=None, max_length=255)
+    company_size: str | None = Field(default=None, max_length=64)
+    employee_count: int | None = Field(default=None, ge=1)
+    industry_origin: str | None = Field(default=None, max_length=32)
+    size_origin: str | None = Field(default=None, max_length=32)
     linkedin_url: str | None = Field(default=None, max_length=2048)
     email: str | None = Field(default=None, max_length=255)
     phone: str | None = Field(default=None, max_length=64)
@@ -121,8 +136,10 @@ class ProspectRead(BaseModel):
     name: str
     company_name: str
     role: str | None
+    role_normalized: str | None = None
     industry: str | None
     country: str | None
+    city: str | None = None
     linkedin_url: str | None
     linkedin_profile_urn: str | None = None
     email: str | None
@@ -130,8 +147,18 @@ class ProspectRead(BaseModel):
     whatsapp: str | None = None
     landline_phone: str | None = None
     company_website: str | None = None
+    company_domain: str | None = None
+    company_size: str | None = None
+    employee_count: int | None = None
+    industry_origin: str | None = None
+    size_origin: str | None = None
     source_provider: str | None = None
     source_external_id: str | None = None
+    source_person_id: str | None = None
+    email_verification: str = "none"
+    mobile_verification: str = "none"
+    phone_source: str | None = None
+    email_source: str | None = None
     status: ProspectStatus
     compatibility_score: int
     interest_probability: int
@@ -148,7 +175,13 @@ class ProspectRead(BaseModel):
     last_followup_at: datetime | None = None
     score_reason: str | None = None
     icp_checklist: list[dict] = Field(default_factory=list)
+    icp_fit_score: int | None = None
+    icp_fit_score_displayable: bool = False
+    icp_score_aligned: bool = True
+    icp_formula: str | None = None
     next_best_action: str | None = None
+    conversation_summary: str | None = None
+    conversation_summary_updated_at: datetime | None = None
     pipeline_stage: str = "nuevo"
     meeting_suggestion_pending: bool = False
 
@@ -178,6 +211,8 @@ class ProspectRead(BaseModel):
     sequence_paused: bool = False
     reactivation_sent_at: datetime | None = None
     defer_resume_at: datetime | None = None
+    intent_signals: dict | None = None
+    origin_campaign_id: int | None = None
 
     owner_user_id: int | None = None
     owner_name: str | None = None

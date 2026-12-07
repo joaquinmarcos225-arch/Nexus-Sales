@@ -566,3 +566,94 @@ def test_ensure_single_assisted_queue_drops_whatsapp_while_linkedin_pending():
     assert changed is True
     assert prospect.linkedin_assisted_draft
     assert prospect.whatsapp_assisted_draft is None
+
+
+def _email_li_wa_campaign():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=8,
+        company_id=1,
+        seller_id=3,
+        allowed_channels=["email", "linkedin", "whatsapp"],
+        post_sequence_followup_enabled=False,
+        sequence_plan={
+            "mode": "fixed",
+            "steps": [
+                {"day": 1, "channel": "email"},
+                {"day": 4, "channel": "linkedin"},
+                {"day": 7, "channel": "whatsapp"},
+            ],
+        },
+    )
+
+
+def _prospect_mail_sent_today(*, days_elapsed: int) -> Prospect:
+    started = datetime.now(UTC) - timedelta(days=days_elapsed)
+    log = {
+        "1": {
+            "status": "enviado",
+            "channel": "email",
+            "sent_at": (started + timedelta(minutes=5)).isoformat(),
+            "message_body": "Hola día 1",
+            "body": "Hola día 1",
+            "gmail_draft_id": "draft-1",
+        },
+        "4": {"status": "pendiente"},
+        "7": {"status": "pendiente"},
+    }
+    return Prospect(
+        id=70,
+        company_id=1,
+        campaign_id=8,
+        owner_user_id=3,
+        name="Ana",
+        email="ana@acme.com",
+        phone="+5491112345678",
+        whatsapp="+5491112345678",
+        linkedin_url="https://www.linkedin.com/in/ana-test",
+        linkedin_assisted_draft="Hola Ana por LinkedIn",
+        whatsapp_assisted_draft="Hola Ana por WhatsApp",
+        sequence_started_at=started,
+        sequence_touch_log=json.dumps(log),
+        sequence_fired_milestones=json.dumps([1]),
+    )
+
+
+def test_next_linkedin_touch_waits_for_its_day_after_mail_sent_today():
+    """Mail del día 1 enviado hoy: el LinkedIn del día 4 no entra a la bandeja hoy."""
+    from app.services.linkedin_assisted_service import is_queue_eligible
+    from app.services.prospect_sequence import next_executable_day, next_touch_due_for_channel
+
+    campaign = _email_li_wa_campaign()
+    today = _prospect_mail_sent_today(days_elapsed=0)
+    assert next_executable_day(today, campaign) == 4
+    assert next_touch_due_for_channel(today, "linkedin", campaign) is False
+    assert is_queue_eligible(today) is False
+
+    on_day4 = _prospect_mail_sent_today(days_elapsed=3)
+    assert next_touch_due_for_channel(on_day4, "linkedin", campaign) is True
+
+
+def test_whatsapp_and_call_queues_also_wait_for_the_touch_day():
+    from app.services import call_assisted_service as calls
+    from app.services import whatsapp_assisted_service as wa
+    from app.services.prospect_sequence import next_touch_due_for_channel
+
+    campaign = _email_li_wa_campaign()
+    campaign.sequence_plan = {
+        "mode": "fixed",
+        "steps": [{"day": 1, "channel": "email"}, {"day": 4, "channel": "whatsapp"}, {"day": 7, "channel": "call"}],
+    }
+    campaign.allowed_channels = ["email", "whatsapp", "call"]
+    today = _prospect_mail_sent_today(days_elapsed=0)
+    today.sequence_touch_log = json.dumps(
+        {**json.loads(today.sequence_touch_log), "4": {"status": "pendiente"}, "7": {"status": "pendiente"}}
+    )
+    assert wa.is_queue_eligible(today, campaign) is False
+    assert next_touch_due_for_channel(_prospect_mail_sent_today(days_elapsed=3), "whatsapp", campaign) is True
+
+    log = json.loads(today.sequence_touch_log)
+    log["4"] = {"status": "omitido", "channel": "whatsapp", "skip_reason": "x"}
+    today.sequence_touch_log = json.dumps(log)
+    assert calls.is_queue_eligible(today, campaign) is False

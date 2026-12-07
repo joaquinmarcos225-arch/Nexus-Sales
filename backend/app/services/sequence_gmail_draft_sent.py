@@ -12,6 +12,11 @@ from sqlalchemy.orm import Session
 from app.models.campaign import Campaign
 from app.models.prospect import Prospect
 from app.models.user import User
+from app.services.gmail_api_quota import (
+    GmailQuotaContext,
+    GmailQuotaExhausted,
+    GmailRateLimitError,
+)
 from app.services.gmail_threads import (
     fetch_thread_full,
     gmail_get,
@@ -46,11 +51,15 @@ def gmail_draft_status(
     client: httpx.Client,
     access: str,
     draft_id: str,
+    *,
+    quota_ctx: GmailQuotaContext | None = None,
 ) -> str:
     """Devuelve exists | missing | auth_error."""
     did = urllib.parse.quote(str(draft_id).strip(), safe="")
     if not did:
         return "missing"
+    if quota_ctx is not None and not quota_ctx.budget.try_charge(2):
+        raise GmailQuotaExhausted("draft status quota")
     url = f"{GMAIL_API}/drafts/{did}"
     res = client.get(url, headers={"Authorization": f"Bearer {access}"}, timeout=45.0)
     if res.status_code == 404:
@@ -107,8 +116,12 @@ def thread_has_matching_outbound(
     user_email: str,
     prospect_email: str,
     subject: str,
+    quota_ctx: GmailQuotaContext | None = None,
 ) -> bool:
-    data = fetch_thread_full(client, access, thread_id)
+    try:
+        data = fetch_thread_full(client, access, thread_id, quota_ctx=quota_ctx)
+    except (GmailRateLimitError, GmailQuotaExhausted):
+        raise
     if not data:
         return False
     for msg in data.get("messages") or []:
@@ -129,6 +142,7 @@ def search_sent_to_prospect(
     user_email: str,
     prospect_email: str,
     subject: str,
+    quota_ctx: GmailQuotaContext | None = None,
 ) -> bool:
     pe = norm_email(prospect_email)
     if not pe:
@@ -138,20 +152,37 @@ def search_sent_to_prospect(
         f'in:sent to:{pe} subject:"{subj[:80]}" newer_than:30d',
         f'in:sent to:{pe} newer_than:14d',
     ]
+    budget = quota_ctx.budget if quota_ctx else None
+    retry = quota_ctx.retry if quota_ctx else None
     for q in queries:
-        data = gmail_get(client, access, "/messages", params={"q": q, "maxResults": "8"})
+        try:
+            data = gmail_get(
+                client,
+                access,
+                "/messages",
+                params={"q": q, "maxResults": "8"},
+                budget=budget,
+                retry=retry,
+            )
+        except (GmailRateLimitError, GmailQuotaExhausted):
+            raise
         if data.get("_unauthorized"):
             return False
         for ref in data.get("messages") or []:
             mid = ref.get("id")
             if not mid:
                 continue
-            meta = gmail_get(
-                client,
-                access,
-                f"/messages/{urllib.parse.quote(str(mid), safe='')}",
-                params={"format": "metadata", "metadataHeaders": ["From", "To", "Subject"]},
-            )
+            try:
+                meta = gmail_get(
+                    client,
+                    access,
+                    f"/messages/{urllib.parse.quote(str(mid), safe='')}",
+                    params={"format": "metadata", "metadataHeaders": ["From", "To", "Subject"]},
+                    budget=budget,
+                    retry=retry,
+                )
+            except (GmailRateLimitError, GmailQuotaExhausted):
+                raise
             if meta.get("_unauthorized"):
                 return False
             if _message_is_user_outbound_to_prospect(
@@ -172,6 +203,7 @@ def draft_touch_was_sent(
     prospect: Prospect,
     subject: str,
     thread_id: str | None,
+    quota_ctx: GmailQuotaContext | None = None,
 ) -> bool:
     pe = norm_email(prospect.email)
     tid = (thread_id or prospect.gmail_thread_id or "").strip()
@@ -182,6 +214,7 @@ def draft_touch_was_sent(
         user_email=user_email,
         prospect_email=pe,
         subject=subject,
+        quota_ctx=quota_ctx,
     ):
         return True
     return search_sent_to_prospect(
@@ -190,6 +223,7 @@ def draft_touch_was_sent(
         user_email=user_email,
         prospect_email=pe,
         subject=subject,
+        quota_ctx=quota_ctx,
     )
 
 
@@ -202,6 +236,7 @@ def reconcile_prospect_gmail_draft_sents(
     user_email: str,
     client: httpx.Client,
     access: str,
+    quota_ctx: GmailQuotaContext | None = None,
 ) -> list[int]:
     """Marca toques Gmail pendientes si el borrador ya fue enviado en Gmail."""
     log = _touch_log(prospect)
@@ -218,7 +253,7 @@ def reconcile_prospect_gmail_draft_sents(
         if not draft_id:
             continue
 
-        status = gmail_draft_status(client, access, draft_id)
+        status = gmail_draft_status(client, access, draft_id, quota_ctx=quota_ctx)
         if status == "exists":
             continue
         if status == "auth_error":
@@ -232,6 +267,7 @@ def reconcile_prospect_gmail_draft_sents(
             prospect=prospect,
             subject=subject,
             thread_id=str(entry.get("gmail_thread_id") or "").strip() or None,
+            quota_ctx=quota_ctx,
         ):
             continue
 
@@ -270,20 +306,36 @@ def reconcile_campaign_gmail_draft_sents(
     user_email: str,
     client: httpx.Client,
     access: str,
+    quota_ctx: GmailQuotaContext | None = None,
 ) -> dict[str, Any]:
     total = 0
     by_prospect: dict[int, list[int]] = {}
+    quota_stopped = False
     for prospect in prospects:
-        days = reconcile_prospect_gmail_draft_sents(
-            db,
-            user=user,
-            campaign=campaign,
-            prospect=prospect,
-            user_email=user_email,
-            client=client,
-            access=access,
-        )
+        if quota_ctx is not None and quota_ctx.should_stop_prospect_loop():
+            quota_stopped = True
+            break
+        try:
+            days = reconcile_prospect_gmail_draft_sents(
+                db,
+                user=user,
+                campaign=campaign,
+                prospect=prospect,
+                user_email=user_email,
+                client=client,
+                access=access,
+                quota_ctx=quota_ctx,
+            )
+        except (GmailRateLimitError, GmailQuotaExhausted):
+            if quota_ctx:
+                quota_ctx.mark_quota_exhausted()
+            quota_stopped = True
+            break
         if days:
             by_prospect[prospect.id] = days
             total += len(days)
-    return {"gmail_draft_sents_detected": total, "by_prospect": by_prospect}
+    return {
+        "gmail_draft_sents_detected": total,
+        "by_prospect": by_prospect,
+        "quota_stopped": quota_stopped,
+    }

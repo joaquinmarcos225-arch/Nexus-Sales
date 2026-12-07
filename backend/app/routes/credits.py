@@ -20,6 +20,8 @@ from app.schemas.credit import (
     CreditPackRead,
     CreditPurchaseRequestCreate,
     CreditPurchaseRequestRead,
+    CreditPurchaseCheckoutCreate,
+    CreditPurchaseCheckoutRead,
     SellerAllocationCreate,
     WalletRead,
     WalletTopUp,
@@ -29,11 +31,10 @@ from app.services.credit_ledger import (
     list_credit_ledger,
     list_peer_transfer_ledger,
 )
-from app.services.credit_plans import credits_for_plan
+from app.services.credit_plans import CUSTOM_PRICE_PER_CREDIT_USD, credits_for_plan
 from app.services.credits import (
     CreditError,
     allocate_to_seller,
-    apply_plan_credits_to_company,
     assert_gerente_actor,
     assert_purchase_request_actor,
     assert_transfer_actor,
@@ -81,7 +82,15 @@ def get_my_credits(
     user: User = Depends(get_current_user),
 ) -> dict[str, int | str]:
     role = normalize_role(user.role)
-    if role in (UserRole.gerente, UserRole.owner):
+    row = db.scalars(
+        select(SellerCreditAllocation).where(
+            SellerCreditAllocation.company_id == user.company_id,
+            SellerCreditAllocation.seller_id == user.id,
+        )
+    ).first()
+    if role in (UserRole.gerente, UserRole.owner) and not (
+        row is not None and int(row.allocated_balance) > 0
+    ):
         try:
             _, _total, assigned, unassigned = get_wallet_totals(db, user.company_id)
         except CreditError:
@@ -98,12 +107,6 @@ def get_my_credits(
         }
 
     available = get_user_available_credits(db, user.company_id, user.id)
-    row = db.scalars(
-        select(SellerCreditAllocation).where(
-            SellerCreditAllocation.company_id == user.company_id,
-            SellerCreditAllocation.seller_id == user.id,
-        )
-    ).first()
     allocated = int(row.allocated_balance) if row else 0
     used = int(row.used_balance) if row else 0
     return {
@@ -134,26 +137,16 @@ def get_company_wallet(
     return _wallet_read(db, company_id, wallet, total, assigned, unassigned)
 
 
-@router.post("/companies/{company_id}/wallet/apply-plan", response_model=WalletRead)
-def apply_plan_wallet_credits(
+@router.get("/companies/{company_id}/whatsapp-usage")
+def get_company_whatsapp_usage(
     company_id: int,
     db: Session = Depends(get_db),
     _company=Depends(get_company),
     user: User = Depends(get_current_user),
-) -> WalletRead:
-    """Acredita al pool los contactos del plan comercial (renovación / alta)."""
-    try:
-        assert_gerente_actor(user)
-        wallet = apply_plan_credits_to_company(db, company_id, manual=True, actor_user_id=user.id)
-        db.commit()
-        db.refresh(wallet)
-        _, total, assigned, unassigned = get_wallet_totals(db, company_id)
-    except CreditError as e:
-        db.rollback()
-        msg = str(e)
-        status = 409 if "ya fue acreditado" in msg.lower() else 403
-        raise HTTPException(status_code=status, detail=msg) from e
-    return _wallet_read(db, company_id, wallet, total, assigned, unassigned)
+) -> dict:
+    from app.services.mobile_fair_use import mobile_usage_status
+
+    return mobile_usage_status(db, company_id)
 
 
 @router.post("/companies/{company_id}/wallet/top-up", response_model=WalletRead)
@@ -164,7 +157,14 @@ def top_up_wallet(
     _company=Depends(get_company),
     user: User = Depends(get_current_user),
 ) -> WalletRead:
-    """Ajuste manual de créditos (ops). Preferir apply-plan según contrato."""
+    """Ajuste manual de créditos (ops). Preferir el flujo de Support (cobro → proveedores → activar)."""
+    from app.services.support import is_nexus_support_ops
+
+    if not is_nexus_support_ops(user):
+        raise HTTPException(
+            status_code=403,
+            detail="La carga manual de créditos la hace el equipo de Nexus.",
+        )
     try:
         assert_gerente_actor(user)
         wallet = top_up_company(db, company_id, payload.amount, actor_user_id=user.id)
@@ -406,13 +406,24 @@ def list_credit_packs_route(
 
 @router.get("/credit-packs/info")
 def credit_packs_info(user: User = Depends(get_current_user)) -> dict:
+    from app.services.billing import config as billing_config
     from app.services.credit_packs import LOW_CREDIT_THRESHOLD, payment_instructions_text
 
     _ = user
+    providers = billing_config.providers_status()
+    checkout_available = bool(
+        providers.get("mercadopago") or providers.get("stripe") or providers.get("dev_mode")
+    )
+    preferred = "mercadopago" if providers.get("mercadopago") else (
+        "stripe" if providers.get("stripe") else "dev" if providers.get("dev_mode") else None
+    )
     return {
         "low_credit_threshold": LOW_CREDIT_THRESHOLD,
         "payment_instructions": payment_instructions_text(),
-        "price_per_credit_usd": 0.50,
+        "price_per_credit_usd": CUSTOM_PRICE_PER_CREDIT_USD,
+        "checkout_available": checkout_available,
+        "preferred_provider": preferred,
+        "providers": providers,
     }
 
 
@@ -479,3 +490,102 @@ def create_credit_purchase_request(
             "Te respondemos por Soporte con el pago."
         ),
     )
+
+
+@router.post(
+    "/companies/{company_id}/credit-purchase-checkout",
+    response_model=CreditPurchaseCheckoutRead,
+)
+def create_credit_purchase_checkout(
+    company_id: int,
+    payload: CreditPurchaseCheckoutCreate,
+    db: Session = Depends(get_db),
+    _company=Depends(get_company),
+    user: User = Depends(get_current_user),
+) -> CreditPurchaseCheckoutRead:
+    from app.services.billing import config as billing_config
+    from app.services.billing.credit_pack_checkout import (
+        create_mp_pack_checkout,
+        create_stripe_pack_checkout,
+        fulfill_dev_pack_purchase,
+    )
+    from app.services.billing.mercadopago_client import MercadoPagoError
+    from app.services.billing.stripe_client import StripeError
+    from app.services.credit_packs import get_credit_pack
+
+    try:
+        assert_purchase_request_actor(user)
+    except CreditError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
+
+    pack = get_credit_pack(payload.pack_key)
+    if pack is None:
+        raise HTTPException(status_code=400, detail="Paquete de créditos inválido")
+
+    company = db.get(Company, company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Empresa no encontrada")
+
+    provider = payload.provider
+    if provider == "mercadopago" and not billing_config.mp_configured():
+        if billing_config.stripe_configured():
+            provider = "stripe"
+        elif billing_config.billing_dev_mode():
+            provider = "dev"
+        else:
+            raise HTTPException(
+                status_code=503,
+                detail="Mercado Pago no configurado (MERCADOPAGO_ACCESS_TOKEN)",
+            )
+    if provider == "stripe" and not billing_config.stripe_configured():
+        if billing_config.mp_configured():
+            provider = "mercadopago"
+        elif billing_config.billing_dev_mode():
+            provider = "dev"
+        else:
+            raise HTTPException(
+                status_code=503,
+                detail="Stripe no configurado (STRIPE_SECRET_KEY)",
+            )
+
+    try:
+        if provider == "dev":
+            if not billing_config.billing_dev_mode():
+                raise HTTPException(
+                    status_code=403,
+                    detail="BILLING_DEV_MODE no está activo en el servidor",
+                )
+            result = fulfill_dev_pack_purchase(db, company=company, pack=pack, actor=user)
+            db.commit()
+            return CreditPurchaseCheckoutRead(
+                provider="dev",
+                activated=True,
+                credits=pack.credits,
+                message=(
+                    f"Paquete {pack.label} acreditado en modo desarrollo "
+                    f"({pack.credits} créditos)."
+                ),
+            )
+
+        if provider == "mercadopago":
+            checkout = create_mp_pack_checkout(db, company=company, pack=pack, actor=user)
+            db.commit()
+            return CreditPurchaseCheckoutRead(
+                provider="mercadopago",
+                checkout_url=checkout["checkout_url"],
+                credits=pack.credits,
+                message=f"Checkout Mercado Pago — {pack.label} ({pack.credits} cr).",
+            )
+
+        checkout = create_stripe_pack_checkout(db, company=company, pack=pack, actor=user)
+        db.commit()
+        return CreditPurchaseCheckoutRead(
+            provider="stripe",
+            checkout_url=checkout["checkout_url"],
+            session_id=checkout.get("session_id"),
+            credits=pack.credits,
+            message=f"Checkout Stripe — {pack.label} ({pack.credits} cr).",
+        )
+    except (MercadoPagoError, StripeError, CreditError) as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

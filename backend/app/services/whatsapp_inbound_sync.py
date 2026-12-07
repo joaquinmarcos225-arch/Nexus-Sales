@@ -6,7 +6,7 @@ import hashlib
 import logging
 import re
 import unicodedata
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -22,6 +22,7 @@ from app.services import followup_engine
 from app.services import multichannel_sequence as mseq
 from app.services import pipeline_sync
 from app.services.ai_instruction_context import campaign_education_blob
+from app.services.audio_transcription import AUDIO_PREFIX, VOICE_NOTE_PLACEHOLDER
 from app.services.gmail_inbound_sync import (
     _conversation_digest_rows,
     _has_pending_hot_lead,
@@ -39,6 +40,13 @@ WHATSAPP_INBOUND_PREFIX = "[WhatsApp · respuesta real]"
 
 # IDs sintéticos de la extensión: no sirven como dedupe (cambian con tipitos / path).
 _WA_SYNTHETIC_ID_PREFIXES = ("wa-store:", "wa-list:", "wa-in:", "wa-hash:")
+# ID real de WhatsApp Web (msg.id._serialized) leído por la extensión de la Store:
+# ya viene sólo de mensajes ajenos, así que no hace falta filtro de eco ni dedupe por texto.
+WA_WEB_ID_PREFIX = "wa-web:"
+
+
+def _is_wa_web_id(external_id: str | None) -> bool:
+    return str(external_id or "").startswith(WA_WEB_ID_PREFIX)
 
 
 def _normalize_wa_echo_text(text: str) -> str:
@@ -151,11 +159,16 @@ def _recent_whatsapp_inbound_is_duplicate(
     prospect_id: int,
     inbound_plain: str,
     limit: int = 30,
+    within_sec: int = 45,
 ) -> bool:
-    """True si ya hay un inbound WA reciente casi igual (tipitos / re-poll extensión)."""
+    """True si el mismo texto reapareció hace segundos (re-poll de extensión).
+
+    No aplica a IDs reales (meow:/wamid): dos 'Dale' o dos 'sos una IA?' son dos mensajes.
+    """
     inbound = _normalize_wa_echo_text(inbound_plain)
     if len(inbound) < 2:
         return False
+    cutoff = datetime.now(UTC) - timedelta(seconds=max(5, int(within_sec)))
     try:
         rows = list(
             db.scalars(
@@ -172,8 +185,40 @@ def _recent_whatsapp_inbound_is_duplicate(
     except Exception:
         return False
     for row in rows:
+        created = getattr(row, "created_at", None)
+        if created is not None:
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)
+            if created < cutoff:
+                continue
         prev = _normalize_wa_echo_text(getattr(row, "message", None) or "")
         if prev and _wa_texts_look_like_same_message(inbound, prev):
+            return True
+    return False
+
+
+def _legacy_inbound_with_same_text(db: Session, *, prospect_id: int, inbound_plain: str) -> bool:
+    """Mismo texto ya registrado por un lector viejo (sin ID real de WhatsApp)."""
+    compact = _normalize_wa_dedup_compact(inbound_plain)
+    if not compact:
+        return False
+    rows = db.scalars(
+        select(OutreachMessage)
+        .where(
+            OutreachMessage.prospect_id == int(prospect_id),
+            OutreachMessage.channel == "whatsapp",
+            OutreachMessage.direction == "inbound",
+        )
+        .order_by(OutreachMessage.id.desc())
+        .limit(30)
+    ).all()
+    for row in rows:
+        if _is_wa_web_id(row.whatsapp_message_id):
+            continue
+        body = row.message or ""
+        if body.startswith(WHATSAPP_INBOUND_PREFIX):
+            body = body.split("\n", 1)[-1]
+        if _normalize_wa_dedup_compact(body) == compact:
             return True
     return False
 
@@ -196,6 +241,9 @@ def resolve_prospect_by_whatsapp_digits(
     if company_id is not None:
         stmt = stmt.where(Prospect.company_id == int(company_id))
     rows = db.scalars(stmt.order_by(Prospect.id.desc()).limit(500)).all()
+    from app.services.inbound_reply_limits import leftover_qa_whatsapp_prospect
+
+    hits: list[Prospect] = []
     for p in rows:
         for cand in candidates:
             for field in (p.whatsapp, p.phone):
@@ -205,8 +253,13 @@ def resolve_prospect_by_whatsapp_digits(
                 variants = set(meta_api_recipient_candidates(field, field))
                 variants.add(norm)
                 if cand in variants:
-                    return p
-    return None
+                    hits.append(p)
+                    break
+            else:
+                continue
+            break
+    live = [p for p in hits if getattr(p, "campaign_id", None) and not leftover_qa_whatsapp_prospect(p)]
+    return live[0] if live else None
 
 
 def process_whatsapp_inbound_for_prospect(
@@ -218,6 +271,12 @@ def process_whatsapp_inbound_for_prospect(
     whatsapp_message_id: str | None = None,
 ) -> bool:
     """Persiste inbound WhatsApp (dedupe) y dispara reglas. True si insertó."""
+    from app.services.meeting_scheduling_extras import should_ignore_inbound_after_meeting
+
+    # Reunión confirmada: no persistir ni clasificar (paridad Gmail / ahorro IA).
+    if should_ignore_inbound_after_meeting(prospect):
+        return False
+
     body = (inbound_plain or "").strip()
     if len(body) < 1:
         return False
@@ -231,7 +290,14 @@ def process_whatsapp_inbound_for_prospect(
     )
     if int(exists or 0) > 0:
         return False
-    if _recent_whatsapp_inbound_is_duplicate(db, prospect_id=prospect.id, inbound_plain=body):
+    ext = (whatsapp_message_id or "").strip()
+    synthetic = (not ext) or ext.startswith(_WA_SYNTHETIC_ID_PREFIXES)
+    if _is_wa_web_id(whatsapp_message_id):
+        if _legacy_inbound_with_same_text(db, prospect_id=prospect.id, inbound_plain=body):
+            return False
+    elif synthetic and _recent_whatsapp_inbound_is_duplicate(
+        db, prospect_id=prospect.id, inbound_plain=body
+    ):
         return False
 
     display = f"{WHATSAPP_INBOUND_PREFIX}\n{body}"
@@ -275,16 +341,26 @@ def process_whatsapp_inbound_for_prospect(
             raise
 
     followup_engine.record_prospect_inbound(db, prospect)
+    from app.services import prospect_opt_out
+
+    if prospect_opt_out.should_suppress_inbound(prospect, body):
+        prospect_opt_out.apply_opt_out(
+            db, campaign=campaign, prospect=prospect, channel="whatsapp", inbound_text=body
+        )
+        return True
     mseq.on_inbound_pause_sequence(db, prospect)
 
     try:
         education = campaign_education_blob(db, campaign)
         digest = _conversation_digest_rows(db, prospect.id)
+        from app.services.outreach_language import language_from_campaign_model
+
         sig = ci.classify_inbound_full(
             inbound_text=body,
             prior_interest=getattr(prospect, "interest_level", None),
             conversation_digest=digest,
             education=education,
+            outreach_language=language_from_campaign_model(campaign),
         )
         followup_engine.apply_inbound_signals(
             db,
@@ -316,12 +392,14 @@ def process_whatsapp_inbound_for_prospect(
 
         from app.services import prospect_commercial_state as pcs
 
+        from app.services.inbound_reply_limits import prospect_commercial_testing
+
         pcs.sync_commercial_state_from_inbound(
             db,
             prospect=prospect,
             inbound_text=body,
             sig=sig,
-            testing=False,
+            testing=prospect_commercial_testing(prospect),
         )
 
         if mseq.prospect_in_meeting_priority(db, prospect):
@@ -329,7 +407,10 @@ def process_whatsapp_inbound_for_prospect(
         else:
             timing_soft = ci.timing_deferral_should_apply(sig, inbound_text=body)
             if sig.objection_type == "not_interested":
-                mseq.mark_encajonado(prospect)
+                from app.services.whatsapp_reply_compose import apply_whatsapp_rejection_closeout
+
+                # Encajona ya; ai_paused recién cuando se manda el cierre (auto-reply).
+                apply_whatsapp_rejection_closeout(prospect, stop_watching=False)
             elif timing_soft:
                 resume = ci.infer_defer_resume_utc(
                     inbound_text=body,
@@ -392,6 +473,47 @@ def process_whatsapp_inbound_for_prospect(
     return True
 
 
+def maybe_upgrade_voice_note_inbound(
+    db: Session,
+    *,
+    prospect: Prospect,
+    message_text: str,
+    whatsapp_message_id: str | None,
+) -> bool:
+    """Si ya quedó el placeholder sin audio, reemplaza por la transcripción."""
+    if not _is_wa_web_id(whatsapp_message_id):
+        return False
+    body = (message_text or "").strip()
+    if not body.startswith(AUDIO_PREFIX):
+        return False
+    dedup_id = _wa_dedup_id(
+        prospect_id=prospect.id, text=body, external_id=whatsapp_message_id
+    )
+    row = db.scalars(
+        select(OutreachMessage)
+        .where(
+            OutreachMessage.prospect_id == prospect.id,
+            OutreachMessage.whatsapp_message_id == dedup_id,
+            OutreachMessage.direction == "inbound",
+        )
+        .limit(1)
+    ).first()
+    if row is None:
+        return False
+    current = row.message or ""
+    if VOICE_NOTE_PLACEHOLDER not in current:
+        return False
+    if AUDIO_PREFIX in current:
+        return False
+    row.message = f"{WHATSAPP_INBOUND_PREFIX}\n{body}"
+    logger.info(
+        "whatsapp voice placeholder upgraded prospect_id=%s dedup_id=%s",
+        prospect.id,
+        dedup_id,
+    )
+    return True
+
+
 def register_whatsapp_inbound(
     db: Session,
     *,
@@ -400,18 +522,27 @@ def register_whatsapp_inbound(
     message: str,
     whatsapp_message_id: str | None = None,
     prepare_reply_draft: bool = True,
+    send_via: str = "assisted",
 ) -> dict[str, Any]:
-    """Webhook/extensión: registra inbound y genera borrador de réplica en cola."""
+    """Webhook/extensión: registra inbound y genera réplica.
+
+    send_via:
+      - assisted: cola Nexus (WhatsApp Web). Nunca envía solo.
+      - meta_api: Cloud API oficial; puede auto-enviar si está habilitado.
+    """
     from app.services import whatsapp_assisted_service as was
 
     # Eco de nuestro propio envío (preview WA Web) → no insertar ni regenerar draft.
-    if _is_echo_of_our_whatsapp_outbound(db, prospect=prospect, inbound_plain=message):
+    if not _is_wa_web_id(whatsapp_message_id) and _is_echo_of_our_whatsapp_outbound(
+        db, prospect=prospect, inbound_plain=message
+    ):
         logger.info(
             "whatsapp inbound ignored as outbound echo prospect_id=%s",
             prospect.id,
         )
         return {
             "inserted": False,
+            "upgraded": False,
             "sequence_paused": bool(prospect.sequence_paused),
             "reply_draft": None,
             "reply_draft_ready": False,
@@ -425,6 +556,16 @@ def register_whatsapp_inbound(
         inbound_plain=message,
         whatsapp_message_id=whatsapp_message_id,
     )
+    upgraded = False
+    if not inserted:
+        upgraded = maybe_upgrade_voice_note_inbound(
+            db,
+            prospect=prospect,
+            message_text=message,
+            whatsapp_message_id=whatsapp_message_id,
+        )
+        if upgraded:
+            prepare_reply_draft = True
     draft: str | None = None
     calendar_reconnect_required = False
     operator_message = ""
@@ -433,7 +574,9 @@ def register_whatsapp_inbound(
         prospect.whatsapp_assisted_draft = None
         prospect.whatsapp_assist_session_id = None
         prospect.whatsapp_last_assisted_at = None
-    if inserted and prepare_reply_draft:
+    from app.services.prospect_opt_out import is_suppressed
+
+    if (inserted or upgraded) and prepare_reply_draft and not is_suppressed(prospect):
         skipped = False
         prep_meta: dict = {}
         try:
@@ -469,9 +612,40 @@ def register_whatsapp_inbound(
                 )
                 draft = None
 
+        if not skipped and not calendar_reconnect_required:
+            try:
+                from app.services.whatsapp_inbound_auto_reply import (
+                    deliver_whatsapp_auto_reply_for_inbound,
+                )
+
+                inbound_id = _wa_dedup_id(
+                    prospect_id=int(prospect.id),
+                    text=message,
+                    external_id=whatsapp_message_id,
+                )
+                ar_out = deliver_whatsapp_auto_reply_for_inbound(
+                    db,
+                    campaign=campaign,
+                    prospect=prospect,
+                    inbound_id=inbound_id,
+                    inbound_plain=message,
+                    allow_meta_send=(str(send_via or "").strip().lower() == "meta_api"),
+                )
+                logger.info(
+                    "whatsapp inbound auto-reply prospect_id=%s outcome=%s",
+                    prospect.id,
+                    ar_out,
+                )
+            except Exception:
+                logger.exception(
+                    "whatsapp inbound auto-reply failed prospect_id=%s",
+                    prospect.id,
+                )
+
     return {
         "inserted": inserted,
-        "duplicate": not inserted,
+        "upgraded": upgraded,
+        "duplicate": not inserted and not upgraded,
         "sequence_paused": bool(prospect.sequence_paused),
         "reply_draft": draft,
         "reply_draft_ready": bool((draft or "").strip()),
@@ -523,8 +697,8 @@ def ingest_meta_webhook_messages(
                     continue
                 processed += 1
                 msg_type = str(msg.get("type") or "").strip().lower()
-                if msg_type and msg_type not in ("text", "button", "interactive"):
-                    # Ignorar audio/imagen/status-only por ahora; contar como processed.
+                if msg_type and msg_type not in ("text", "button", "interactive", "audio"):
+                    # Ignorar imagen/status-only por ahora; contar como processed.
                     continue
                 from_raw = str(msg.get("from") or "").strip()
                 wamid = str(msg.get("id") or "").strip() or None
@@ -542,6 +716,17 @@ def ingest_meta_webhook_messages(
                         or list_reply.get("title")
                         or ""
                     ).strip()
+                elif msg_type == "audio":
+                    from app.services.audio_transcription import (
+                        download_meta_media,
+                        transcribe_audio,
+                        transcribed_message,
+                    )
+
+                    media_id = str((msg.get("audio") or {}).get("id") or "").strip()
+                    media = download_meta_media(media_id) if media_id else None
+                    transcript = transcribe_audio(*media) if media else None
+                    text = transcribed_message(transcript)
                 if not text:
                     continue
 
@@ -586,7 +771,8 @@ def ingest_meta_webhook_messages(
                     campaign=campaign,
                     message=text,
                     whatsapp_message_id=wamid,
-                    prepare_reply_draft=True,
+                    prepare_reply_draft=text != VOICE_NOTE_PLACEHOLDER,
+                    send_via="meta_api",
                 )
                 if result.get("inserted"):
                     inserted += 1

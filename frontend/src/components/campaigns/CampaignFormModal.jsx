@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Modal } from '../Modal.jsx'
 import { AlertBanner } from '../AlertBanner.jsx'
-import { createCampaign, updateCampaign } from '../../utils/api.js'
+import {
+  createCampaign,
+  updateCampaign,
+  fetchCampaignPresets,
+  createCampaignPreset,
+  explorarPotentialCustomers,
+} from '../../utils/api.js'
 import { useAuth } from '../../context/AuthContext.jsx'
 import {
   SUGGEST_AVAILABLE_HOURS,
@@ -12,25 +18,26 @@ import {
   SUGGEST_REGION,
   SUGGEST_INDUSTRY,
   SUGGEST_INTERESTS,
-  SUGGEST_LANGUAGE,
   SUGGEST_ROLE,
-  SUGGEST_TONE,
 } from '../../data/campaignFormSuggestions.js'
 import {
   ICP_MISSING_MESSAGE,
   icpHasMinimumSignal,
   icpLooksEmpty,
 } from '../../utils/icp.js'
-import { DEFAULT_ALLOWED_CHANNELS } from '../../utils/campaignChannels.js'
+import { CHANNEL_ORDER, DEFAULT_ALLOWED_CHANNELS } from '../../utils/campaignChannels.js'
+import { campaignSequenceChannels } from '../../utils/sequenceUi.js'
+import { mapPotentialFiltersToIcp } from '../../utils/potentialCustomersIcp.js'
 import { isCampaignAssignableUser } from '../../utils/campaignUsers.js'
 import { ROLES, normalizeRole } from '../../data/navigation.js'
-import { CampaignChannelsField } from './CampaignChannelsField.jsx'
 import { SequenceTemplatePicker } from './SequenceTemplatePicker.jsx'
 import { TimezoneSelect } from './TimezoneSelect.jsx'
 import { SuggestSelect } from './SuggestSelect.jsx'
 import { resolveTimezoneQuery, buildTimezoneOptions, canonicalizeTimezoneId } from '../../utils/timezones.js'
 import { formatContactCredits } from '../../utils/format.js'
 import { notifyCreditsChanged, useMyCredits } from '../../hooks/useMyCredits.js'
+
+const DEFAULT_TONE = 'Profesional'
 
 const inputClass =
   'mt-1 w-full rounded-md border border-nx-border bg-white px-2.5 py-1.5 text-sm text-nx-ink shadow-none placeholder:text-nx-subtle focus:border-nx-brand/50 focus:outline-none focus:ring-1 focus:ring-nx-brand/20'
@@ -58,6 +65,11 @@ function toApiIcp(value) {
   return v
 }
 
+function channelsFromPlan(plan) {
+  const derived = campaignSequenceChannels({ sequence_plan: plan })
+  return derived.length ? derived : [...DEFAULT_ALLOWED_CHANNELS]
+}
+
 const defaultForm = () => ({
   name: '',
   productQuery: '',
@@ -66,19 +78,14 @@ const defaultForm = () => ({
   target_company_size: '',
   target_industry: '',
   target_country: '',
-  target_language: '',
   target_role: '',
   target_area: '',
   target_interests: '',
   prospect_count: '30',
   timezone: '',
   available_hours: '',
-  tone: '',
-  allowed_channels: [...DEFAULT_ALLOWED_CHANNELS],
   sequence_plan: null,
   autopilot_status: 'off',
-  post_sequence_followup_enabled: 'yes',
-  followup_delay_days: '',
 })
 
 function formFromCampaign(c) {
@@ -90,21 +97,54 @@ function formFromCampaign(c) {
     target_company_size: c.target_company_size ?? '',
     target_industry: c.target_industry ?? '',
     target_country: c.target_country ?? '',
-    target_language: c.target_language ?? '',
     target_role: c.target_role ?? '',
     target_area: c.target_area ?? '',
     target_interests: c.target_interests ?? '',
     prospect_count: String(c.prospect_count ?? 120),
     timezone: c.timezone ?? '',
     available_hours: c.available_hours ?? '',
-    tone: c.tone ?? '',
-    allowed_channels: Array.isArray(c.allowed_channels) ? [...c.allowed_channels] : [...DEFAULT_ALLOWED_CHANNELS],
     autopilot_status: c.autopilot_status ?? 'off',
-    post_sequence_followup_enabled:
-      c.post_sequence_followup_enabled === false ? 'no' : 'yes',
-    followup_delay_days: c.followup_delay_days != null ? String(c.followup_delay_days) : '',
     sequence_plan: c.sequence_plan ?? null,
   }
+}
+
+function formFromPresetConfig(config, { keepName = false } = {}) {
+  const base = defaultForm()
+  if (!config || typeof config !== 'object') return base
+  return {
+    ...base,
+    name: keepName ? base.name : '',
+    productQuery: config.product_name ?? '',
+    outreach_mode: config.outreach_mode === 'b2c' ? 'b2c' : 'b2b',
+    target_company_size: config.target_company_size ?? '',
+    target_industry: config.target_industry ?? '',
+    target_country: config.target_country ?? '',
+    target_role: config.target_role ?? '',
+    target_area: config.target_area ?? '',
+    target_interests: config.target_interests ?? '',
+    prospect_count: String(config.prospect_count ?? 30),
+    timezone: config.timezone ?? '',
+    available_hours: config.available_hours ?? '',
+    sequence_plan: config.sequence_plan ?? null,
+    autopilot_status: 'off',
+  }
+}
+
+function icpFilled(form, isB2c) {
+  if (isB2c) {
+    return (
+      !icpLooksEmpty(form.target_country) &&
+      (!icpLooksEmpty(form.target_role) || !icpLooksEmpty(form.target_interests))
+    )
+  }
+  return icpHasMinimumSignal({
+    target_company_size: form.target_company_size,
+    target_industry: form.target_industry,
+    target_country: form.target_country,
+    target_language: form.target_language,
+    target_role: form.target_role,
+    target_area: form.target_area,
+  })
 }
 
 /**
@@ -119,6 +159,7 @@ export function CampaignFormModal({
   mode = 'create',
   campaignId = null,
   initialCampaign = null,
+  initialPreset = null,
   onSaved,
   sellerCreditAvailable = null,
   prospectsImported = 0,
@@ -130,6 +171,13 @@ export function CampaignFormModal({
   const [form, setForm] = useState(defaultForm())
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(null)
+  const [presets, setPresets] = useState([])
+  const [presetId, setPresetId] = useState('')
+  const [savingPreset, setSavingPreset] = useState(false)
+  const [presetMsg, setPresetMsg] = useState(null)
+  const [potentialLoading, setPotentialLoading] = useState(false)
+  const [potentialInfo, setPotentialInfo] = useState(null)
+  const [manualIcpOpen, setManualIcpOpen] = useState(false)
   const errorRef = useRef(null)
 
   useEffect(() => {
@@ -153,12 +201,38 @@ export function CampaignFormModal({
       return
     }
     setError(null)
+    setPresetMsg(null)
+    setPresetId('')
+    setPotentialInfo(null)
+    setPotentialLoading(false)
     if (isEdit && initialCampaign) {
       setForm(formFromCampaign(initialCampaign))
+      setManualIcpOpen(true)
+    } else if (initialPreset?.config) {
+      setForm(formFromPresetConfig(initialPreset.config))
+      setPresetId(initialPreset.id != null ? String(initialPreset.id) : '')
+      setManualIcpOpen(icpFilled(formFromPresetConfig(initialPreset.config), initialPreset.config?.outreach_mode === 'b2c'))
     } else {
       setForm(defaultForm())
+      setManualIcpOpen(false)
     }
-  }, [open, isEdit, initialCampaign])
+  }, [open, isEdit, initialCampaign, initialPreset])
+
+  useEffect(() => {
+    if (!open || !companyId || isEdit) return
+    let cancelled = false
+    ;(async () => {
+      try {
+        const rows = await fetchCampaignPresets(companyId)
+        if (!cancelled) setPresets(Array.isArray(rows) ? rows : [])
+      } catch {
+        if (!cancelled) setPresets([])
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [open, companyId, isEdit])
 
   const productDatalistId = 'dl-campaign-products'
   const prospectParsed = Number(form.prospect_count)
@@ -197,14 +271,11 @@ export function CampaignFormModal({
   }
 
   const selectedProduct = useMemo(() => {
-    const id = (() => {
-      const q = form.productQuery.trim().toLowerCase()
-      if (!q) return null
-      const exact = products.find((p) => p.name.trim().toLowerCase() === q)
-      if (exact) return exact
-      return products.find((p) => p.name.toLowerCase().includes(q)) ?? null
-    })()
-    return id
+    const q = form.productQuery.trim().toLowerCase()
+    if (!q) return null
+    const exact = products.find((p) => p.name.trim().toLowerCase() === q)
+    if (exact) return exact
+    return products.find((p) => p.name.toLowerCase().includes(q)) ?? null
   }, [form.productQuery, products])
 
   const productScope = selectedProduct?.market_scope || 'b2b'
@@ -216,6 +287,7 @@ export function CampaignFormModal({
   }, [productScope, form.outreach_mode])
 
   const isB2cCampaign = effectiveOutreachMode === 'b2c'
+  const hasIcp = icpFilled(form, isB2cCampaign)
 
   useEffect(() => {
     if (!open || !selectedProduct) return
@@ -225,6 +297,109 @@ export function CampaignFormModal({
       setForm((f) => ({ ...f, outreach_mode: 'b2b' }))
     }
   }, [open, selectedProduct, productScope, form.outreach_mode])
+
+  function applyPresetById(id) {
+    setPresetId(id)
+    if (!id) return
+    const row = presets.find((p) => String(p.id) === String(id))
+    if (!row?.config) return
+    const next = formFromPresetConfig(row.config)
+    setForm(next)
+    setPotentialInfo(null)
+    setManualIcpOpen(icpFilled(next, next.outreach_mode === 'b2c'))
+    setPresetMsg(`Config cargada desde «${row.name}». Revisá el nombre y los créditos.`)
+  }
+
+  async function handlePotentialCustomers() {
+    setError(null)
+    if (!companyId) {
+      setError('No hay empresa seleccionada.')
+      return
+    }
+    if (products.length === 0) {
+      setError('Primero cargá un producto o servicio en Productos.')
+      return
+    }
+    const product = selectedProduct
+    if (!product?.id) {
+      setError('Elegí un producto/servicio de la lista antes de buscar posibles clientes.')
+      return
+    }
+    setPotentialLoading(true)
+    try {
+      const filters = await explorarPotentialCustomers(companyId, product.id)
+      const patch = mapPotentialFiltersToIcp(filters, { isB2c: isB2cCampaign })
+      setForm((f) => ({ ...f, ...patch }))
+      setPotentialInfo({
+        name: filters?.product_name || product.name,
+        summary: filters?.summary || '',
+      })
+      setManualIcpOpen(false)
+      setPresetMsg(null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No pudimos armar posibles clientes.')
+    } finally {
+      setPotentialLoading(false)
+    }
+  }
+
+  function buildPresetConfigFromForm() {
+    const productId = resolveProductId()
+    const allowed = channelsFromPlan(form.sequence_plan)
+    return {
+      product_id: productId,
+      product_name: form.productQuery.trim() || null,
+      outreach_mode: effectiveOutreachMode,
+      target_company_size: isB2cCampaign ? null : toApiIcp(form.target_company_size),
+      target_industry: isB2cCampaign ? null : toApiIcp(form.target_industry),
+      target_country: toApiIcp(form.target_country),
+      target_language: toApiIcp(form.target_language),
+      target_role: toApiIcp(form.target_role),
+      target_area: toApiIcp(form.target_area),
+      target_interests: toApiIcp(form.target_interests),
+      prospect_count: Number.isFinite(prospectParsed) && prospectParsed > 0 ? prospectParsed : 30,
+      timezone: canonicalizeTimezoneId(form.timezone.trim()) || form.timezone.trim(),
+      available_hours: form.available_hours.trim(),
+      tone: DEFAULT_TONE,
+      allowed_channels: allowed,
+      sequence_plan: form.sequence_plan,
+      calendar_link: '',
+      post_sequence_followup_enabled: false,
+      outreach_email_mode: 'auto_send',
+      inbound_reply_mode: 'auto_send',
+      inbound_reply_delay_minutes: 0,
+    }
+  }
+
+  async function handleSavePreset() {
+    if (!companyId) {
+      setError('No hay empresa seleccionada.')
+      return
+    }
+    const suggested = form.name.trim() || 'Preset de campaña'
+    const name = window.prompt('Nombre del preset', `Preset · ${suggested}`)
+    if (name == null) return
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setError('Indicá un nombre para el preset.')
+      return
+    }
+    setSavingPreset(true)
+    setError(null)
+    try {
+      const created = await createCampaignPreset(companyId, {
+        name: trimmed,
+        config: buildPresetConfigFromForm(),
+        source_campaign_id: isEdit && campaignId ? campaignId : null,
+      })
+      setPresets((prev) => [created, ...prev.filter((p) => p.id !== created.id)])
+      setPresetMsg(`Preset «${created.name}» guardado.`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSavingPreset(false)
+    }
+  }
 
   async function handleSubmit(ev) {
     ev.preventDefault()
@@ -259,28 +434,13 @@ export function CampaignFormModal({
       return
     }
 
-    if (!form.tone.trim()) {
-      setError('Indicá el tono de comunicación.')
-      return
-    }
-
-    const icpOk = isB2cCampaign
-      ? !icpLooksEmpty(form.target_country) &&
-        (!icpLooksEmpty(form.target_role) || !icpLooksEmpty(form.target_interests))
-      : icpHasMinimumSignal({
-          target_company_size: form.target_company_size,
-          target_industry: form.target_industry,
-          target_country: form.target_country,
-          target_language: form.target_language,
-          target_role: form.target_role,
-          target_area: form.target_area,
-        })
-    if (!icpOk) {
+    if (!hasIcp) {
       setError(
         isB2cCampaign
-          ? 'ICP B2C: completá región y quién buscamos o keywords (LinkedIn).'
-          : ICP_MISSING_MESSAGE,
+          ? 'ICP B2C: usá «Posibles clientes» o completá región y quién buscamos a mano.'
+          : `Usá «Posibles clientes» o definí el ICP a mano. ${ICP_MISSING_MESSAGE}`,
       )
+      setManualIcpOpen(true)
       return
     }
 
@@ -315,29 +475,19 @@ export function CampaignFormModal({
       return
     }
 
-    let followup_delay_days = null
-    const postSequenceFollowupEnabled = form.post_sequence_followup_enabled === 'yes'
-
-    if (postSequenceFollowupEnabled && form.followup_delay_days.trim()) {
-      const n = Number(form.followup_delay_days)
-      if (!Number.isFinite(n) || n < 1 || n > 365) {
-        setError('Cuántos días hasta el follow-up: entre 1 y 365, o vacío para 30 días (default).')
-        return
-      }
-      followup_delay_days = n
+    if (!form.sequence_plan) {
+      setError('Elegí una secuencia de contacto.')
+      return
     }
 
-    const sequencePlan = form.sequence_plan
-      ? {
-          ...form.sequence_plan,
-          follow_up: {
-            enabled: postSequenceFollowupEnabled,
-            channel: postSequenceFollowupEnabled
-              ? form.sequence_plan.follow_up?.channel || 'auto'
-              : 'auto',
-          },
-        }
-      : null
+    const sequencePlan = {
+      ...form.sequence_plan,
+      follow_up: {
+        enabled: false,
+        channel: form.sequence_plan.follow_up?.channel || 'auto',
+      },
+    }
+    const allowedChannels = channelsFromPlan(sequencePlan)
 
     const common = {
       name: form.name.trim(),
@@ -352,11 +502,10 @@ export function CampaignFormModal({
       prospect_count: prospectParsed,
       timezone,
       available_hours: form.available_hours.trim(),
-      tone: form.tone.trim(),
-      allowed_channels: form.allowed_channels,
-      post_sequence_followup_enabled: postSequenceFollowupEnabled,
-      followup_delay_days: postSequenceFollowupEnabled ? followup_delay_days : null,
-      max_auto_followups: postSequenceFollowupEnabled ? 1 : null,
+      allowed_channels: allowedChannels,
+      post_sequence_followup_enabled: false,
+      followup_delay_days: null,
+      max_auto_followups: null,
       outreach_email_mode: 'auto_send',
       inbound_reply_mode: 'auto_send',
       sequence_plan: sequencePlan,
@@ -376,7 +525,7 @@ export function CampaignFormModal({
       } else {
         await createCampaign(companyId, {
           ...common,
-          // Calendar: la IA usa la conexión Google; no se pide link manual.
+          tone: DEFAULT_TONE,
           calendar_link: '',
           seller_id: currentSellerId,
           product_id: productId,
@@ -400,6 +549,15 @@ export function CampaignFormModal({
   const btnGhost =
     'rounded-lg border border-nx-border bg-white px-4 py-2.5 text-sm font-medium text-nx-ink hover:bg-nx-card-muted'
 
+  const icpSummaryBits = [
+    form.target_role && `Roles: ${form.target_role}`,
+    !isB2cCampaign && form.target_industry && `Industria: ${form.target_industry}`,
+    !isB2cCampaign && form.target_company_size && `Tamaño: ${form.target_company_size}`,
+    form.target_country && `Región: ${form.target_country}`,
+    form.target_area && `${isB2cCampaign ? 'Situación' : 'Área'}: ${form.target_area}`,
+    isB2cCampaign && form.target_interests && `Keywords: ${form.target_interests}`,
+  ].filter(Boolean)
+
   return (
     <Modal
       title={isEdit ? 'Editar campaña' : 'Nueva campaña'}
@@ -415,8 +573,17 @@ export function CampaignFormModal({
             </button>
             <button
               type="button"
+              className={btnGhost}
+              disabled={saving || savingPreset || !companyId}
+              onClick={() => void handleSavePreset()}
+            >
+              {savingPreset ? 'Guardando…' : 'Guardar preset'}
+            </button>
+            <button
+              type="button"
               disabled={
                 saving ||
+                savingPreset ||
                 !companyId ||
                 prospectExceedsCredits ||
                 (isEdit && (!campaignId || !initialCampaign))
@@ -435,13 +602,45 @@ export function CampaignFormModal({
           <div ref={errorRef}>
             <AlertBanner message={error} onDismiss={() => setError(null)} />
           </div>
+          {presetMsg ? (
+            <p className="rounded-lg border border-nx-brand/25 bg-nx-brand/5 px-3 py-2 text-[11px] text-nx-ink">
+              {presetMsg}
+            </p>
+          ) : null}
+
+          {!isEdit ? (
+            <section className={sectionBox}>
+              <h3 className={sectionTitle}>Usar preset</h3>
+              <p className="text-[11px] leading-relaxed text-nx-subtle">
+                Reutilizá una config ganadora (ICP + secuencia). No copia prospectos.
+              </p>
+              <div>
+                <label htmlFor="camp-preset" className="text-xs font-medium text-nx-ink">
+                  Preset guardado
+                </label>
+                <select
+                  id="camp-preset"
+                  className={inputClass}
+                  value={presetId}
+                  onChange={(e) => applyPresetById(e.target.value)}
+                >
+                  <option value="">Empezar en blanco</option>
+                  {presets.map((p) => (
+                    <option key={p.id} value={String(p.id)}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </section>
+          ) : null}
 
           <section className={sectionBox}>
             <h3 className={sectionTitle}>Datos de campaña</h3>
             {isSdrUser && !isEdit ? (
               <p className="rounded-lg border border-nx-brand/25 bg-nx-brand/5 px-3 py-2 text-[11px] leading-relaxed text-nx-ink">
-                Modo SDR: elegí producto, ICP básico y la plantilla{' '}
-                <strong>LinkedIn → Email → WhatsApp</strong>. Nexus busca contactos al iniciar la secuencia.
+                Elegí producto → <strong>Posibles clientes</strong> → secuencia. Los canales los
+                define la secuencia.
               </p>
             ) : null}
             <div>
@@ -466,7 +665,10 @@ export function CampaignFormModal({
                 required
                 className={inputClass}
                 value={form.productQuery}
-                onChange={(e) => setForm((f) => ({ ...f, productQuery: e.target.value }))}
+                onChange={(e) => {
+                  setPotentialInfo(null)
+                  setForm((f) => ({ ...f, productQuery: e.target.value }))
+                }}
                 list={productDatalistId}
                 placeholder="Escribí o elegí de sugerencias"
                 autoComplete="off"
@@ -476,9 +678,6 @@ export function CampaignFormModal({
                   <option key={p.id} value={p.name} />
                 ))}
               </datalist>
-              <p className="mt-1 text-[11px] text-nx-subtle">
-                Podés escribir libremente; si coincide con un producto activo, se usará al guardar.
-              </p>
             </div>
             {selectedProduct ? (
               <div>
@@ -486,7 +685,7 @@ export function CampaignFormModal({
                 {productAllowsBoth ? (
                   <>
                     <p className="mt-0.5 text-[11px] text-nx-subtle">
-                      Este producto admite B2B y B2C. Elegí el modo de esta campaña (no se mezclan).
+                      Este producto admite B2B y B2C. Elegí el modo de esta campaña.
                     </p>
                     <div className="mt-2 flex flex-wrap gap-2">
                       {[
@@ -519,242 +718,11 @@ export function CampaignFormModal({
                     <strong className="text-nx-ink">
                       {effectiveOutreachMode === 'b2c' ? 'B2C' : 'B2B'}
                     </strong>
-                    . Misma secuencia; cambia el perfil y la búsqueda.
+                    .
                   </p>
                 )}
               </div>
             ) : null}
-          </section>
-
-          <section className={sectionBox}>
-            <h3 className={sectionTitle}>
-              {isB2cCampaign ? 'Perfil de persona (B2C)' : 'Perfil objetivo'}
-            </h3>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <SuggestSelect
-                id="icp-role"
-                label={isB2cCampaign ? 'Quién buscamos' : 'Rol objetivo'}
-                value={form.target_role}
-                onChange={(v) => setForm((f) => ({ ...f, target_role: v }))}
-                suggestions={isB2cCampaign ? SUGGEST_B2C_PROFILE : SUGGEST_ROLE}
-                hint="Podés escribir cualquier cargo. Eso es lo que Nexus busca; la lista es atajo."
-                placeholder="Ej. Gerente de planta, Director médico…"
-              />
-              <div>
-                <SuggestSelect
-                  id="icp-area"
-                  label={isB2cCampaign ? 'Situación / momento' : 'Área objetivo'}
-                  value={form.target_area}
-                  onChange={(v) => setForm((f) => ({ ...f, target_area: v }))}
-                  suggestions={isB2cCampaign ? SUGGEST_B2C_SITUATION : SUGGEST_AREA}
-                />
-                {isB2cCampaign ? (
-                  <p className="mt-1 text-[11px] text-nx-subtle">
-                    Solo para redactar mensajes. No filtra leads en Prospeo.
-                  </p>
-                ) : null}
-              </div>
-            </div>
-            {isB2cCampaign ? (
-              <p className="mt-2 text-[11px] text-nx-subtle">
-                Tipo de persona (no un cargo B2B). Ej.: comprador de vivienda, inversor particular,
-                freelancer.
-              </p>
-            ) : null}
-          </section>
-
-          <section className={sectionBox}>
-            <h3 className={sectionTitle}>
-              {isB2cCampaign ? 'ICP B2C — criterios' : 'ICP — criterios adicionales'}
-            </h3>
-            <p className="mb-2 text-[11px] text-nx-subtle">
-              {isB2cCampaign
-                ? 'Completá región + quién buscamos o keywords. Nexus busca personas (Prospeo), no empresas.'
-                : 'Completá al menos un criterio (incluido rol o área arriba); en el detalle verás el bloque ICP objetivo.'}
-            </p>
-            <div className="grid gap-3 sm:grid-cols-2">
-              {isB2cCampaign ? (
-                <>
-                  <div>
-                    <SuggestSelect
-                      id="icp-interests"
-                      label="Señales / keywords (LinkedIn)"
-                      value={form.target_interests}
-                      onChange={(v) => setForm((f) => ({ ...f, target_interests: v }))}
-                      suggestions={SUGGEST_INTERESTS}
-                    />
-                    <p className="mt-1 text-[11px] text-nx-subtle">
-                      Palabras que suelen aparecer en perfil o titular. Prospeo las usa para buscar.
-                    </p>
-                  </div>
-                  <div>
-                    <SuggestSelect
-                      id="icp-region"
-                      label="Región / país"
-                      value={form.target_country}
-                      onChange={(v) => setForm((f) => ({ ...f, target_country: v }))}
-                      suggestions={SUGGEST_REGION}
-                    />
-                    <p className="mt-1 text-[11px] text-nx-subtle">
-                      LATAM - Brasil = Hispanoamérica sin Brasil · LATAM + Brasil = toda Latinoamérica
-                    </p>
-                  </div>
-                  <div>
-                    <SuggestSelect
-                      id="icp-lang"
-                      label="Idioma"
-                      value={form.target_language}
-                      onChange={(v) => setForm((f) => ({ ...f, target_language: v }))}
-                      suggestions={SUGGEST_LANGUAGE}
-                    />
-                    <p className="mt-1 text-[11px] text-nx-subtle">
-                      Se usa en los mensajes. No filtra la búsqueda en Prospeo.
-                    </p>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <SuggestSelect
-                    id="icp-size"
-                    label="Tamaño de empresa objetivo"
-                    value={form.target_company_size}
-                    onChange={(v) => setForm((f) => ({ ...f, target_company_size: v }))}
-                    suggestions={SUGGEST_COMPANY_SIZE}
-                  />
-                  <SuggestSelect
-                    id="icp-industry"
-                    label="Industria / sector"
-                    value={form.target_industry}
-                    onChange={(v) => setForm((f) => ({ ...f, target_industry: v }))}
-                    suggestions={SUGGEST_INDUSTRY}
-                    hint="Podés escribir el sector exacto si no está en la lista."
-                    placeholder="Ej. Clínicas, Agro, Construcción…"
-                  />
-                  <div>
-                    <SuggestSelect
-                      id="icp-region"
-                      label="Región"
-                      value={form.target_country}
-                      onChange={(v) => setForm((f) => ({ ...f, target_country: v }))}
-                      suggestions={SUGGEST_REGION}
-                    />
-                    <p className="mt-1 text-[11px] text-nx-subtle">
-                      LATAM - Brasil = Hispanoamérica sin Brasil · LATAM + Brasil = toda Latinoamérica incluido Brasil
-                    </p>
-                  </div>
-                  <SuggestSelect
-                    id="icp-lang"
-                    label="Idioma"
-                    value={form.target_language}
-                    onChange={(v) => setForm((f) => ({ ...f, target_language: v }))}
-                    suggestions={SUGGEST_LANGUAGE}
-                  />
-                </>
-              )}
-            </div>
-            <p className="text-[11px] leading-relaxed text-nx-subtle">
-              Al menos un campo del ICP debe tener criterio (no puede quedar todo vacío o solo “No
-              importante”). Lo que escribas (rol, industria, etc.) es lo que se busca; la lista es
-              ayuda, no un menú cerrado.
-            </p>
-            <div className="mt-4 space-y-3 border-t border-nx-border pt-4">
-              <div>
-                <p className="text-xs font-medium text-nx-ink">
-                  ¿Generar follow-up después de la secuencia?
-                </p>
-                <p className="mt-0.5 text-[11px] text-nx-subtle">
-                  Tras la secuencia inicial, Nexus puede recontactar automáticamente una vez si el
-                  prospecto no respondió.
-                </p>
-                <div className="mt-2 flex flex-wrap gap-4">
-                  <label className="flex cursor-pointer items-center gap-2 text-sm text-nx-ink">
-                    <input
-                      type="radio"
-                      name="post-sequence-followup"
-                      checked={form.post_sequence_followup_enabled === 'yes'}
-                      onChange={() =>
-                        setForm((f) => ({ ...f, post_sequence_followup_enabled: 'yes' }))
-                      }
-                    />
-                    Sí
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-sm text-nx-ink">
-                    <input
-                      type="radio"
-                      name="post-sequence-followup"
-                      checked={form.post_sequence_followup_enabled === 'no'}
-                      onChange={() =>
-                        setForm((f) => ({
-                          ...f,
-                          post_sequence_followup_enabled: 'no',
-                          followup_delay_days: '',
-                        }))
-                      }
-                    />
-                    No
-                  </label>
-                </div>
-              </div>
-              {form.post_sequence_followup_enabled === 'yes' ? (
-                <div>
-                  <label htmlFor="camp-fu-days" className="text-xs font-medium text-nx-ink">
-                    Cuántos días hasta el follow-up
-                  </label>
-                  <p className="mt-0.5 text-[11px] text-nx-subtle">
-                    Tiempo después de terminar la secuencia inicial antes del primer recontacto automático.
-                  </p>
-                  <input
-                    id="camp-fu-days"
-                    inputMode="numeric"
-                    className={inputClass}
-                    value={form.followup_delay_days}
-                    onChange={(e) => setForm((f) => ({ ...f, followup_delay_days: e.target.value }))}
-                    placeholder="Vacío = 30 días (1 mes)"
-                  />
-                </div>
-              ) : null}
-            </div>
-          </section>
-
-          <section className={sectionBox}>
-            <h3 className={sectionTitle}>Configuración de contacto</h3>
-            <TimezoneSelect
-              id="camp-tz"
-              value={form.timezone}
-              onChange={(v) => setForm((f) => ({ ...f, timezone: canonicalizeTimezoneId(v) }))}
-              required
-            />
-            <SuggestSelect
-              id="camp-hours"
-              label="Horarios disponibles"
-              value={form.available_hours}
-              onChange={(v) => setForm((f) => ({ ...f, available_hours: v }))}
-              suggestions={SUGGEST_AVAILABLE_HOURS}
-              required
-            />
-            <SuggestSelect
-              id="camp-tone"
-              label="Tono de comunicación"
-              value={form.tone}
-              onChange={(v) => setForm((f) => ({ ...f, tone: v }))}
-              suggestions={SUGGEST_TONE}
-              required
-            />
-            <CampaignChannelsField
-              value={form.allowed_channels}
-              onChange={(channels) =>
-                setForm((f) => ({ ...f, allowed_channels: channels }))
-              }
-              companyId={companyId}
-              sellerId={currentSellerId}
-            />
-            <SequenceTemplatePicker
-              companyId={companyId}
-              value={form.sequence_plan}
-              onChange={(plan) => setForm((f) => ({ ...f, sequence_plan: plan }))}
-              allowedChannels={form.allowed_channels}
-              campaignFollowupEnabled={form.post_sequence_followup_enabled === 'yes'}
-            />
             <div>
               <label htmlFor="camp-prospects" className="text-xs font-medium text-nx-ink">
                 Prospecciones (créditos)
@@ -769,24 +737,16 @@ export function CampaignFormModal({
                 aria-describedby={prospectExceedsCredits ? 'camp-prospects-error' : undefined}
                 className={prospectExceedsCredits ? inputClassError : inputClass}
                 value={form.prospect_count}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, prospect_count: e.target.value }))
-                }
+                onChange={(e) => setForm((f) => ({ ...f, prospect_count: e.target.value }))}
               />
               {prospectExceedsCredits ? (
                 <p id="camp-prospects-error" className="mt-1 text-xs font-medium text-red-600">
-                  Superás tu saldo: tenés {formatContactCredits(creditCap)} disponibles. Bajá las
-                  prospecciones o{' '}
-                  <a href="/creditos" className="font-semibold underline">
-                    recargá créditos
-                  </a>
-                  .
+                  Superás tu saldo: tenés {formatContactCredits(creditCap)} disponibles.
                 </p>
               ) : (
                 <p className="mt-1 text-[11px] text-nx-subtle">
-                  1 crédito = 1 persona en secuencia completa (búsqueda → toques + follow-up
-                  opcional). Al crear la campaña se comprometen esos créditos.
-                  {` Máximo según tu saldo: ${formatContactCredits(creditCap)}.`}
+                  1 crédito = 1 persona en secuencia completa. Máximo según tu saldo:{' '}
+                  {formatContactCredits(creditCap)}.
                   {isEdit && minProspections > 1
                     ? ` Mínimo ${minProspections} (ya importados).`
                     : ''}
@@ -795,9 +755,169 @@ export function CampaignFormModal({
             </div>
           </section>
 
-          {isEdit ? (
+          <section className="rounded-xl border-2 border-violet-300 bg-gradient-to-r from-violet-50 via-white to-sky-50 p-4 shadow-sm space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-nx-ink">Posibles clientes</h3>
+                <p className="mt-0.5 text-xs text-nx-muted">
+                  Primera opción: Nexus arma el ICP según tu producto (quién te compraría).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={potentialLoading || !selectedProduct}
+                onClick={() => void handlePotentialCustomers()}
+                className="nx-btn nx-btn-primary h-9 shrink-0 px-4 text-sm disabled:opacity-50"
+              >
+                {potentialLoading ? 'Buscando…' : 'Buscar posibles clientes'}
+              </button>
+            </div>
+            {!selectedProduct ? (
+              <p className="text-[11px] text-amber-800">
+                Elegí un producto arriba para habilitar el botón.
+              </p>
+            ) : null}
+            {potentialInfo ? (
+              <div className="rounded-lg bg-violet-50/80 px-3 py-2.5 text-sm text-violet-950 ring-1 ring-violet-200">
+                <p className="font-semibold">ICP sugerido para «{potentialInfo.name}»</p>
+                {potentialInfo.summary ? (
+                  <p className="mt-0.5 text-violet-900/80">{potentialInfo.summary}</p>
+                ) : null}
+                {icpSummaryBits.length ? (
+                  <ul className="mt-2 space-y-0.5 text-xs text-violet-900/75">
+                    {icpSummaryBits.map((line) => (
+                      <li key={line}>· {line}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : hasIcp && !manualIcpOpen ? (
+              <div className="rounded-lg bg-white/70 px-3 py-2 text-xs text-nx-ink ring-1 ring-nx-border">
+                <p className="font-medium">ICP listo</p>
+                <ul className="mt-1 space-y-0.5 text-nx-muted">
+                  {icpSummaryBits.map((line) => (
+                    <li key={line}>· {line}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            <button
+              type="button"
+              className="text-xs font-semibold text-nx-ink/80 hover:text-nx-ink"
+              onClick={() => setManualIcpOpen((v) => !v)}
+            >
+              {manualIcpOpen ? 'Ocultar ICP manual ▴' : 'Definir ICP a mano ▾'}
+            </button>
+            {manualIcpOpen ? (
+              <div className="space-y-3 border-t border-violet-200/80 pt-3">
+                <p className="text-[11px] text-nx-subtle">
+                  Opción secundaria. Completá al menos un criterio de búsqueda. Rol, industria y
+                  región sí filtran; el área no. En rol e industria podés poner varios valores
+                  separados por coma. El tamaño solo se usa si Nexus trae headcount.
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <SuggestSelect
+                    id="icp-role"
+                    label={isB2cCampaign ? 'Quién buscamos' : 'Rol objetivo'}
+                    value={form.target_role}
+                    onChange={(v) => setForm((f) => ({ ...f, target_role: v }))}
+                    suggestions={isB2cCampaign ? SUGGEST_B2C_PROFILE : SUGGEST_ROLE}
+                    placeholder="Ej. CEO, CTO, Gerente Comercial…"
+                    multi
+                  />
+                  <SuggestSelect
+                    id="icp-area"
+                    label={
+                      isB2cCampaign
+                        ? 'Situación / momento (no filtra la búsqueda)'
+                        : 'Área objetivo (no filtra la búsqueda)'
+                    }
+                    value={form.target_area}
+                    onChange={(v) => setForm((f) => ({ ...f, target_area: v }))}
+                    suggestions={isB2cCampaign ? SUGGEST_B2C_SITUATION : SUGGEST_AREA}
+                  />
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {isB2cCampaign ? (
+                    <>
+                      <SuggestSelect
+                        id="icp-interests"
+                        label="Señales / keywords (LinkedIn)"
+                        value={form.target_interests}
+                        onChange={(v) => setForm((f) => ({ ...f, target_interests: v }))}
+                        suggestions={SUGGEST_INTERESTS}
+                        multi
+                      />
+                      <SuggestSelect
+                        id="icp-region"
+                        label="Región / país"
+                        value={form.target_country}
+                        onChange={(v) => setForm((f) => ({ ...f, target_country: v }))}
+                        suggestions={SUGGEST_REGION}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <SuggestSelect
+                        id="icp-size"
+                        label="Tamaño de empresa (si Nexus trae headcount)"
+                        value={form.target_company_size}
+                        onChange={(v) => setForm((f) => ({ ...f, target_company_size: v }))}
+                        suggestions={SUGGEST_COMPANY_SIZE}
+                      />
+                      <SuggestSelect
+                        id="icp-industry"
+                        label="Industria / sector"
+                        value={form.target_industry}
+                        onChange={(v) => setForm((f) => ({ ...f, target_industry: v }))}
+                        suggestions={SUGGEST_INDUSTRY}
+                        placeholder="Ej. Software / SaaS, Fintech…"
+                        multi
+                      />
+                      <SuggestSelect
+                        id="icp-region"
+                        label="Región"
+                        value={form.target_country}
+                        onChange={(v) => setForm((f) => ({ ...f, target_country: v }))}
+                        suggestions={SUGGEST_REGION}
+                      />
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </section>
+
           <section className={sectionBox}>
-            <h3 className={sectionTitle}>Autopilot</h3>
+            <h3 className={sectionTitle}>Configuración de contacto</h3>
+            <p className="text-[11px] text-nx-subtle">
+              Los canales los define la secuencia (no hay selector aparte).
+            </p>
+            <TimezoneSelect
+              id="camp-tz"
+              value={form.timezone}
+              onChange={(v) => setForm((f) => ({ ...f, timezone: canonicalizeTimezoneId(v) }))}
+              required
+            />
+            <SuggestSelect
+              id="camp-hours"
+              label="Horarios disponibles"
+              value={form.available_hours}
+              onChange={(v) => setForm((f) => ({ ...f, available_hours: v }))}
+              suggestions={SUGGEST_AVAILABLE_HOURS}
+              required
+            />
+            <SequenceTemplatePicker
+              companyId={companyId}
+              value={form.sequence_plan}
+              onChange={(plan) => setForm((f) => ({ ...f, sequence_plan: plan }))}
+              allowedChannels={CHANNEL_ORDER}
+            />
+          </section>
+
+          {isEdit ? (
+            <section className={sectionBox}>
+              <h3 className={sectionTitle}>Autopilot</h3>
               <div>
                 <label htmlFor="camp-autopilot" className="text-xs font-medium text-nx-ink">
                   Modo autopilot (simulado)
@@ -813,12 +933,8 @@ export function CampaignFormModal({
                   <option value="paused">Automático en pausa</option>
                   <option value="completed">Ciclo autopilot completado</option>
                 </select>
-                <p className="mt-1 text-[11px] text-nx-subtle">
-                  No detiene la secuencia de prospectos salvo que uses el flujo de outreach; solo afecta el autopilot
-                  por campaña.
-                </p>
               </div>
-          </section>
+            </section>
           ) : null}
         </div>
       </form>

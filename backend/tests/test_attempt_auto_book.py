@@ -82,6 +82,8 @@ def test_attempt_auto_book_creates_meeting_and_confirmation(
 ):
     db = _session()
     campaign, prospect = _bundle(db)
+    prospect.email_source = "prospect"
+    db.flush()
     result = attempt_auto_book_from_message(
         db,
         campaign=campaign,
@@ -94,5 +96,49 @@ def test_attempt_auto_book_creates_meeting_and_confirmation(
     assert result is not None
     assert result.get("calendar_created") is True
     assert result.get("confirmation_reply")
-    assert "Te agendé" in result["confirmation_reply"]
-    assert prospect.commercial_state == "reunion_agendada"
+    reply = result["confirmation_reply"]
+    assert "te agendé" in reply.lower()
+    assert "te mandé la invitación" in reply.lower()
+    assert "gracias" in reply.lower()
+    assert "¿está bien ese mail?" not in reply.lower()
+
+
+@patch("app.services.meeting_booking._seller_google_calendar_ready", return_value=True)
+def test_attempt_auto_book_picks_free_slot_among_options(_ready):
+    db = _session()
+    campaign, prospect = _bundle(db)
+    seen: list = []
+
+    def _fake_book(_db=None, **kwargs):
+        slot = kwargs["slot"]
+        seen.append(slot)
+        if len(seen) == 1:
+            return {
+                "slot_busy": True,
+                "alternatives_reply": "ocupado",
+                "requested_slot": slot.isoformat(),
+            }
+        return {
+            "slot_busy": False,
+            "needs_email": True,
+            "ask_email_reply": "ese horario me queda, pasame el mail",
+            "requested_slot": slot.isoformat(),
+        }
+
+    with patch(
+        "app.services.meeting_booking._book_with_calendar_availability",
+        side_effect=_fake_book,
+    ):
+        result = attempt_auto_book_from_message(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_text="puede ser mañana a las 11 o pasado mañana a las 15",
+            reply_objective="agendar",
+            testing=False,
+        )
+
+    assert len(seen) == 2
+    assert result is not None
+    assert result.get("slot_busy") is False
+    assert "mail" in (result.get("ask_email_reply") or "")

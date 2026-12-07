@@ -18,7 +18,7 @@ from app.services.lead_sourcing.mvp_outreach_playbook import (
 )
 
 PLAYBOOK_NAME = "SDR Nexus 7 toques"
-PLAYBOOK_VERSION = "1.0"
+PLAYBOOK_VERSION = "1.1"
 
 PLAYBOOK_DAYS: tuple[int, ...] = tuple(step.day for step in DEFAULT_MVP_PLAYBOOK)
 PLAYBOOK_LAST_TOUCH_DAY: int = PLAYBOOK_DAYS[-1]
@@ -38,6 +38,7 @@ PLAYBOOK_WHATSAPP_DAYS = frozenset(s.day for s in DEFAULT_MVP_PLAYBOOK if s.chan
 _CHANNEL_FALLBACK: dict[Channel, tuple[Channel, ...]] = {
     "linkedin": ("email",),
     "whatsapp": ("email",),
+    "call": ("email",),
     "email": (),
 }
 
@@ -117,9 +118,6 @@ def resolve_touch_channel(
         whatsapp_number=whatsapp_number,
     )
     primary: Channel = planned or (step.channel if step else "email")  # type: ignore[assignment]
-    if str(primary) == "call":
-        # Legacy assisted-call channel removed; fall back to email.
-        primary = "email"
     candidates: list[Channel] = [primary, *_CHANNEL_FALLBACK.get(primary, ())]
     for ch in candidates:
         if ch not in available:
@@ -128,7 +126,7 @@ def resolve_touch_channel(
             continue
         return ch
     if allowed:
-        for ch in ("email", "linkedin", "whatsapp"):
+        for ch in ("email", "linkedin", "whatsapp", "call"):
             if ch in allowed and ch in available:
                 return ch
     return primary

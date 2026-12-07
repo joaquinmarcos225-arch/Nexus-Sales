@@ -41,6 +41,22 @@ def test_custom_plan_channels_respected():
     assert [s["channel"] for s in summary[:3]] == ["whatsapp", "linkedin", "email"]
 
 
+def test_call_step_kept_even_if_not_a_connected_channel():
+    campaign = SimpleNamespace(
+        allowed_channels=["linkedin", "email"],
+        sequence_plan={
+            "mode": "fixed",
+            "steps": [
+                {"day": 1, "channel": "email"},
+                {"day": 4, "channel": "call"},
+                {"day": 7, "channel": "whatsapp"},
+            ],
+        },
+    )
+    assert effective_channel_for_day(campaign, 4) == "call"
+    assert effective_channel_for_day(campaign, 7) in ("linkedin", "email")
+
+
 def test_short_custom_plan_only_those_touches():
     from app.core.sequence_templates import plan_touch_days, validate_plan
     from app.services.campaign_sequence_channels import effective_playbook_steps
@@ -84,6 +100,22 @@ def test_subset_whatsapp_linkedin_only_cycles_order():
     # Nunca email si no está habilitado
     for day in (1, 4, 7, 10, 13, 16, 19):
         assert effective_channel_for_day(campaign, day) in ("whatsapp", "linkedin")
+
+
+def test_individual_container_keeps_whatsapp_even_if_allowed_is_stale():
+    from app.services.campaign_sequence_channels import campaign_allowed_channels_ordered
+
+    campaign = SimpleNamespace(
+        name="Secuencias individuales",
+        allowed_channels=["linkedin", "email"],
+        sequence_plan={
+            "mode": "fixed",
+            "steps": [{"day": 1, "channel": "whatsapp"}],
+        },
+    )
+    allowed = campaign_allowed_channels_ordered(campaign)
+    assert "whatsapp" in allowed
+    assert effective_channel_for_day(campaign, 1) == "whatsapp"
 
 
 def test_plan_email_day_remapped_when_email_not_allowed():

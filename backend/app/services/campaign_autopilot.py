@@ -35,10 +35,9 @@ def _conversation_for_prospect(db: Session, prospect_id: int) -> list[OutreachMe
 
 
 def _conversation_payload(messages: list[OutreachMessage]) -> list[dict[str, str]]:
-    return [
-        {"sender_type": m.sender_type, "direction": m.direction, "message": m.message}
-        for m in messages
-    ]
+    from app.services.conversation_history import conversation_payload
+
+    return conversation_payload(messages)
 
 
 def _campaign_payload(campaign: Campaign) -> dict[str, str]:
@@ -82,6 +81,9 @@ def _prospect_payload(prospect: Prospect) -> dict[str, str]:
         "role": prospect.role or "",
         "industry": prospect.industry or "",
         "country": prospect.country or "",
+        "email": prospect.email or "",
+        "company_website": getattr(prospect, "company_website", None) or "",
+        "source_provider": getattr(prospect, "source_provider", None) or "",
     }
 
 
@@ -252,10 +254,11 @@ def run_campaign_cycle(db: Session, campaign: Campaign) -> tuple[AutopilotCycleS
             db.add(inbound)
             followup_engine.record_prospect_inbound(db, prospect)
             mseq.on_inbound_pause_sequence(db, prospect)
-            digest = "\n".join(
-                f"{x['sender_type']}/{x['direction']}: {(x.get('message') or '')[:220]}"
-                for x in _conversation_payload(_conversation_for_prospect(db, prospect.id))[-16:]
-            ) or "(vacío)"
+            from app.services.conversation_history import digest_from_payload
+
+            digest = digest_from_payload(
+                _conversation_payload(_conversation_for_prospect(db, prospect.id)), limit=16
+            )
             sig = conversation_intelligence.classify_inbound_full(
                 inbound_text=inbound_text,
                 prior_interest=getattr(prospect, "interest_level", None),
@@ -310,6 +313,7 @@ def run_campaign_cycle(db: Session, campaign: Campaign) -> tuple[AutopilotCycleS
                         campaign_loaded,
                         defer_resume_at=resume,
                         inbound_snippet=(inbound_text or "")[:480],
+                        move_to_postergados=False,
                     )
                 else:
                     plain_in = (inbound_text or "").strip()
