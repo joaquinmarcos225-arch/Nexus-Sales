@@ -464,12 +464,14 @@ def get_campaign_detail(
     db: Session = Depends(get_db),
     _: Campaign = Depends(get_campaign),
 ) -> CampaignRead:
+    from app.services.prospect_base_campaign import is_prospect_base_campaign
+
     campaign_loaded = db.scalars(
         select(Campaign)
         .where(Campaign.id == campaign_id)
         .options(selectinload(Campaign.product), selectinload(Campaign.seller))
     ).first()
-    if campaign_loaded is None:
+    if campaign_loaded is None or is_prospect_base_campaign(campaign_loaded):
         raise HTTPException(status_code=404, detail="Campaña no encontrada")
     # Light: el detalle se pide seguido al iniciar secuencia; el full block de providers
     # hace lenta la pantalla sin aportar al arranque.
