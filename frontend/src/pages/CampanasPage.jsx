@@ -191,19 +191,20 @@ export default function CampanasPage() {
       status_label: STATUS_LABEL[c.status] ?? c.status,
       response_rate_pct: pctRate(c.prospects_contacted, c.prospects_responded),
     }))
-    if (teamCampaignView) return mapped
-    return mapped.filter(
+    const scoped = mapped.filter((c) => !isProspectBaseCampaign(c))
+    if (teamCampaignView) return scoped
+    return scoped.filter(
       (c) =>
         Number(c.seller_id) === Number(viewerId) || isIndividualContainerCampaign(c),
     )
   }, [analyticsData, teamCampaignView, viewerId])
 
   const visibleCampaigns = useMemo(() => {
-    if (teamCampaignView) return campaigns
-    return campaigns.filter(
+    const withoutBase = campaigns.filter((c) => !isProspectBaseCampaign(c))
+    if (teamCampaignView) return withoutBase
+    return withoutBase.filter(
       (c) =>
-        !isProspectBaseCampaign(c) &&
-        (Number(c.seller_id) === Number(viewerId) || isIndividualContainerCampaign(c)),
+        Number(c.seller_id) === Number(viewerId) || isIndividualContainerCampaign(c),
     )
   }, [campaigns, teamCampaignView, viewerId])
 

@@ -102,6 +102,9 @@ def build_company_analytics_read(
         from app.services.campaign_visibility import campaign_is_visible_to_user
 
         camps = [c for c in camps if campaign_is_visible_to_user(viewer, c)]
+    from app.services.prospect_base_campaign import is_prospect_base_campaign
+
+    camps = [c for c in camps if not is_prospect_base_campaign(c)]
 
     use_real = om.is_real_mode()
 
