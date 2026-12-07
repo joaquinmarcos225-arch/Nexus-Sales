@@ -52,9 +52,13 @@ _ROLE_FIRST_NAMES = frozenset({"sdr", "seller", "vendedor", "vendedora", "demo",
 _UNSOLICITED_PITCH_RE = re.compile(
     r"(?:"
     r"reduce\s+hasta|\d+\s*%\s*del\s+trabajo|trabajo\s+manual\s+en\s+prospec"
-    r"|automatiza(?:r|ción|mos)?\s+prospec|nuestra\s+plataforma\s+(?:reduce|automatiza|une)"
+    r"|automatiza(?:r|ción|mos)?\s+(?:entre\s+)?(?:\d+\s*%|prospec)|"
+    r"\d+\s*%\s*y\s*\d+\s*%|"
+    r"tareas\s+(?:manuales\s+)?de\s+prospec|"
+    r"nuestra\s+plataforma\s+(?:reduce|automatiza|une)"
     r"|te\s+cuento\s+que\s+nuestra|propuesta\s+de\s+valor|leaving\s+que\s+el\s+sdr"
     r"|beneficio\s+concreto|ahorr(?:o|ás|ar)\s+(?:hasta\s+)?\d+"
+    r"|unificando\s+email\s*,?\s*linkedin\s+y\s+whatsapp"
     r")",
     re.I,
 )
@@ -138,7 +142,6 @@ def build_price_unknown_email_reply(
             "¿Qué día y franja te quedan cómodos?"
         )
     return (
-        "Buena pregunta.\n\n"
         "El pricing lo armamos según tamaño del equipo y alcance"
         f"{team_bit}; no hay un número único que valga para todos.\n\n"
         "¿Lo vemos en una call corta y te paso números concretos para tu caso?"
@@ -168,10 +171,11 @@ def looks_like_invented_pricing(text: str | None) -> bool:
 
 
 HOW_IT_WORKS_RE = re.compile(
-    r"\bqu[eé]\s+(hace|hacen|hacés|haces|ofrecen|ofrec[eé]s)\b"
+    r"\bqu[eé]\s+(?:me\s+)?(hace|hacen|hacés|haces|ofrecen|ofrec[eé]s)\b"
     r"|\bqu[eé]\s+es\s+(exactamente|eso|esto|el\s+producto|la\s+plataforma|la\s+herramienta)\b"
     r"|\bc[oó]mo\s+funciona\w*|\bpara\s+qu[eé]\s+sirve\b"
     r"|\bqu[eé]\s+es\b"
+    r"|\bde\s+qu[eé]\s+se\s+trata\b|\ben\s+qu[eé]\s+consiste\b|\bde\s+qu[eé]\s+va\b"
     r"|\bc[oó]mo\s+es\s+(el|la)\s+(producto|plataforma|herramienta|servicio)\b",
     re.I,
 )
@@ -273,14 +277,17 @@ _DANGLING_WORD_TAIL_RE = re.compile(
     r"(?:\s+(?:con|de|del|la|el|los|las|y|o|u|por|para|en|a|al|que|un|una|sin|"
     r"sobre|entre|tu|su|cuando|como|cual|si|porque|aunque|mientras|donde|quien|"
     r"permite\w*|permitiendo|integrando|incluyendo|ayudando|usando|mediante|"
-    r"haciendo|dejando|mostrando|logrando|evitando)\s*)$",
+    r"haciendo|dejando|mostrando|logrando|evitando|"
+    r"exclusivamente|unicamente|únicamente|solamente|respectivamente|"
+    r"frente|mediante|respecto|acerca|dentro|fuera)\s*)$",
     re.I,
 )
 
-# Cola gerundio incompleta: «… con IA, permitiendo que el SDR solo intervenga».
+# Cola gerundio truncada (poca sustancia tras el gerundio).
+# No marcar participios completos tipo «…, usando la red bajo demanda».
 _INCOMPLETE_GERUND_CLAUSE_RE = re.compile(
     r"(?:,?\s+(?:permitiendo|integrando|incluyendo|haciendo|dejando|mostrando|"
-    r"ayudando|usando|logrando|evitando)\b[^.?!]*)$",
+    r"ayudando|usando|logrando|evitando)\b(?:\s+\S+){0,2})$",
     re.I,
 )
 
@@ -308,9 +315,10 @@ def _strip_dangling_tails(text: str) -> str:
     for _ in range(16):
         nxt = _DANGLING_WORD_TAIL_RE.sub("", out).rstrip(".,;: ")
         nxt2 = _INCOMPLETE_GERUND_CLAUSE_RE.sub("", nxt).rstrip(".,;: ")
-        if nxt2 == out:
+        nxt3 = _INCOMPLETE_CONTRAST_TAIL_RE.sub("", nxt2).rstrip(".,;: ")
+        if nxt3 == out:
             break
-        out = nxt2
+        out = nxt3
     return out
 
 
@@ -318,7 +326,17 @@ _HANGING_TAIL_TOKEN_RE = re.compile(
     r"\b(cuando|como|cual|que|si|porque|aunque|mientras|donde|quien|"
     r"con|de|del|la|el|los|las|y|o|u|por|para|en|a|al|un|una|sin|sobre|entre|"
     r"tu|su|permitiendo|integrando|incluyendo|haciendo|dejando|mostrando|"
-    r"ayudando|usando|logrando|evitando|mediante)\s*$",
+    r"ayudando|usando|logrando|evitando|mediante|"
+    r"exclusivamente|unicamente|únicamente|solamente|respectivamente|"
+    r"frente|respecto|acerca|dentro|fuera|"
+    r"depender|mantener|utilizar|usar|operar)\s*$",
+    re.I,
+)
+
+# Contraste a medias: «… o depender exclusivamente.» / «… frente a mantener».
+_INCOMPLETE_CONTRAST_TAIL_RE = re.compile(
+    r"(?:,?\s+(?:frente\s+a|en\s+lugar\s+de|en\s+vez\s+de|o\s+depender|"
+    r"o\s+mantener|sin\s+tener\s+que)\b[^.?!]*)$",
     re.I,
 )
 
@@ -330,12 +348,17 @@ def utterance_looks_truncated(text: str | None) -> bool:
         return False
     if raw.endswith(("…", "...")):
         return True
+    # Clip/corrupción a mitad: «Direct e. comercio…» (letra suelta + punto).
+    if re.search(r"(?<![0-9])\b[a-záéíóúñ]\.\s+[a-záéíóúñ]{3,}\b", raw, re.I):
+        return True
     core = raw.rstrip(".!?…;: ")
     if not core:
         return True
     if _HANGING_TAIL_TOKEN_RE.search(core):
         return True
     if _INCOMPLETE_GERUND_CLAUSE_RE.search(core):
+        return True
+    if _INCOMPLETE_CONTRAST_TAIL_RE.search(core):
         return True
     return False
 
@@ -678,8 +701,7 @@ def product_value_pitch_variants(
         return []
 
     variants: list[str] = []
-    # 1) Ficha literal (hechos), recorte seguro.
-    variants.append(_clip_complete_thought(core, max_chars))
+    # Nunca pegar value_proposition literal: solo reescrituras conversacionales.
 
     def _keeps_list_facts(candidate: str) -> bool:
         """Si la VP nombra una lista A, B y C, la variante no puede perderla."""
@@ -716,16 +738,56 @@ def product_value_pitch_variants(
     except Exception:
         logger.debug("product pitch variants rewrite failed", exc_info=True)
 
-    # Fallback genérico si el rewrite no aportó diversidad.
+    # Fallback conversacional (nunca el primer párrafo de la VP tal cual).
     if len({re.sub(r"\s+", " ", v.lower()) for v in variants}) < 2:
-        low = core[0].lower() + core[1:] if core else core
-        variants.append(_clip_complete_thought(f"{name} {low}", max_chars))
-        variants.append(
-            _clip_complete_thought(
-                f"En la práctica, {name} {low}",
-                max_chars,
+        blob_l = re.sub(r"\s+", " ", core).strip().lower()
+        if re.search(r"document|firma\s+electr|gesti[oó]n\s+document", blob_l):
+            variants.append(
+                _clip_complete_thought(
+                    f"Con {name} digitalizamos y centralizamos documentos, "
+                    "contratos y firmas en un solo flujo.",
+                    max_chars,
+                )
             )
-        )
+            variants.append(
+                _clip_complete_thought(
+                    f"Con {name} unificamos el ciclo de documentos y firma "
+                    "electrónica para menos ida y vuelta manual.",
+                    max_chars,
+                )
+            )
+        else:
+            first = re.split(r"(?<=[.!?])\s+", core, maxsplit=1)[0].strip()
+            first = re.sub(
+                rf"(?i)^(en|con)\s+{re.escape(name)}\s+",
+                "",
+                first,
+            ).strip(" .")
+            # Si sigue siendo casi la VP, no la uses: frase genérica anclada al nombre.
+            too_close = bool(
+                first
+                and len(first) > 60
+                and sum(
+                    1
+                    for w in ("ayudamos", "transformar", "manera", "gestionan", "empresas")
+                    if w in first.lower()
+                )
+                >= 3
+            )
+            if first and not too_close:
+                low = first[0].lower() + first[1:] if first else first
+                variants.append(
+                    _clip_complete_thought(
+                        f"Con {name} {low}" if not low.lower().startswith("con ") else first,
+                        max_chars,
+                    )
+                )
+            variants.append(
+                _clip_complete_thought(
+                    f"Con {name} te resumo en 2 minutos qué resolvemos y cómo.",
+                    max_chars,
+                )
+            )
 
     uniq: list[str] = []
     seen: set[str] = set()
@@ -879,19 +941,31 @@ def product_contrast_reply(
 
 
 def product_value_sentence(product: str, value: str) -> str:
-    """'{producto}: {valor}.' o una invitación a contarlo en llamada si la campaña no tiene propuesta."""
+    """Oración de valor conversacional (sin «Producto: …» pegado de ficha)."""
     v = value.strip() if isinstance(value, str) else ""
     v = v.rstrip(".…")
     pname = product.strip() if isinstance(product, str) else ""
     if not v:
         label = pname or "nuestra solución"
         return f"te cuento bien qué hace {label} en una llamada corta."
-    # Evitar «Nexus: Con Nexus …» cuando la variante ya nombra el producto.
-    if pname and re.match(rf"^(?:con\s+)?{re.escape(pname)}\b", v, flags=re.I):
+    # Evitar «Contractia: en Contractia…» / «Nexus: Con Nexus…».
+    if pname and re.match(
+        rf"^(?:con|en)\s+{re.escape(pname)}\b",
+        v,
+        flags=re.I,
+    ):
         out = v[0].upper() + v[1:]
         return out if out.endswith(".") else out + "."
-    label = pname or "Producto"
-    return f"{label}: {v[0].lower() + v[1:]}."
+    if pname and re.match(rf"^{re.escape(pname)}\b", v, flags=re.I):
+        out = v[0].upper() + v[1:]
+        return out if out.endswith(".") else out + "."
+    # Preferir voz natural sin rótulo «Nombre:».
+    if pname:
+        low = v[0].lower() + v[1:] if v else v
+        out = f"Con {pname} {low}"
+        return out if out.endswith(".") else out + "."
+    out = v[0].upper() + v[1:] if v else v
+    return out if out.endswith(".") else out + "."
 
 
 def linkedin_inbound_offline_draft(
@@ -917,14 +991,14 @@ def linkedin_inbound_offline_draft(
 
     summary = product_value_sentence(product, value)
     how_frames = (
-        ("buena pregunta. En corto, {summary}", "¿Te sirve una charla breve esta semana?"),
-        ("te lo resumo: {summary}", "¿Lo vemos en una llamada corta?"),
-        ("en una línea, {summary}", "¿Te sirve una demo breve esta semana?"),
+        ("En corto, {summary}", "¿Te sirve una charla breve esta semana?"),
+        ("Te lo resumo: {summary}", "¿Lo vemos en una llamada corta?"),
+        ("En una línea, {summary}", "¿Te sirve una demo breve esta semana?"),
     )
     frame_lead, frame_cta = how_frames[pitch_seed % len(how_frames)]
     if price_asked(_normalize_inbound_for_reply(inbound_text)):
         body = (
-            f"{greet}buena pregunta. Depende de lo que necesiten; "
+            f"{greet}El pricing depende de lo que necesiten; "
             f"¿lo vemos en una llamada corta y te paso números concretos para tu caso?"
         )
     elif angle == "how_it_works":
@@ -946,13 +1020,12 @@ def linkedin_inbound_offline_draft(
         )
     else:
         body = (
-            f"Genial {first}! ¿Te parece agendar una reunión breve de 15 min esta semana?"
-            if first
-            else "Genial! ¿Te parece agendar una reunión breve de 15 min esta semana?"
+            f"{greet}¿Te parece agendar una reunión breve de 15 min esta semana?"
+            if greet
+            else "¿Te parece agendar una reunión breve de 15 min esta semana?"
         )
 
     body = apply_opening_greeting_policy(body, allow_greeting=allow_opening_greeting)
-    # Capitalizar si quedó "buena pregunta..." sin saludo
     if body and body[0].islower():
         body = body[0].upper() + body[1:]
     return _trim_words(body)
@@ -1005,9 +1078,12 @@ def compose_linkedin_inbound_reply(
                 allow_soft_meeting_close=True,
                 allow_opening_greeting=allow_greeting,
             )
+            from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
+
             draft = _trim_words((draft or "").strip())
             draft = apply_opening_greeting_policy(draft, allow_greeting=allow_greeting)
             draft = strip_linkedin_chat_signoff(draft)
+            draft = enforce_one_meeting_cta_per_message(draft)
             allow_pitch = _inbound_asks_about_product(inbound_text)
             if draft and utterance_looks_truncated(draft):
                 logger.warning(
@@ -1046,9 +1122,12 @@ def compose_linkedin_inbound_reply(
             inbound_text=inbound_text,
             prior_touches=prior,
         )
+        from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
+
         draft = _trim_words(draft)
         draft = apply_opening_greeting_policy(draft, allow_greeting=allow_greeting)
         draft = strip_linkedin_chat_signoff(draft)
+        draft = enforce_one_meeting_cta_per_message(draft)
         allow_pitch = _inbound_asks_about_product(inbound_text)
         if draft and (not allow_pitch) and _looks_like_unsolicited_product_pitch(draft):
             draft = ""

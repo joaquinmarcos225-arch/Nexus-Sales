@@ -372,8 +372,6 @@ export default function CampanaDetallePage() {
   }
 
   const prospectsInCampaign = outreachProspects.length
-  const prospectsWithEmail = outreachProspects.filter((p) => (p.email || '').trim()).length
-
   /** Total histórico de encontrados (no baja al eliminar de la lista). */
   const prospectsFoundTotal = useMemo(() => {
     const fromCampaign = Number(campaign?.prospects_found_total)
@@ -901,7 +899,7 @@ export default function CampanaDetallePage() {
                 value={
                   prospectsLoading
                     ? 'Cargando…'
-                    : `${prospectsInCampaign}${prospectsWithEmail > 0 ? ` · ${prospectsWithEmail} con email` : ''}`
+                    : String(prospectsInCampaign)
                 }
               />
               <Row label="Meta ICP (objetivo)" value={`${campaign.prospect_count} contactos`} />
@@ -951,7 +949,8 @@ export default function CampanaDetallePage() {
                 <>
                   <Row label="Quién buscamos" value={campaign.target_role} />
                   <Row label="Señales / keywords" value={campaign.target_interests} />
-                  <Row label="Región" value={campaign.target_country} />
+                  <Row label="Ubicación del contacto" value={campaign.target_country} />
+                  <Row label="Sede / HQ de la empresa" value={campaign.target_company_hq} />
                   <Row
                     label="Situación / momento (no filtra búsqueda)"
                     value={campaign.target_area}
@@ -964,7 +963,8 @@ export default function CampanaDetallePage() {
                     value={campaign.target_company_size}
                   />
                   <Row label="Industria" value={campaign.target_industry} />
-                  <Row label="Región" value={campaign.target_country} />
+                  <Row label="Ubicación del contacto" value={campaign.target_country} />
+                  <Row label="Sede / HQ de la empresa" value={campaign.target_company_hq} />
                   <Row label="Rol" value={campaign.target_role} />
                 </>
               )}

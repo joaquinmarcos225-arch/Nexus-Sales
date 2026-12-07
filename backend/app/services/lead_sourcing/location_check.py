@@ -97,12 +97,131 @@ def country_allowed(person_country: str | None, locations: list[str] | None) -> 
     return bool(_person_country_set(person_country) & allowed)
 
 
+def resolve_company_hq_locations(hq: str | None, *, max_locations: int = 6) -> list[str]:
+    """Valores canónicos para ``company_location_search`` (HQ), o []."""
+    from app.services.campaign_icp import is_icp_token_empty
+
+    raw = (hq or "").strip()
+    if not raw or is_icp_token_empty(raw):
+        return []
+    from app.services.lead_sourcing.b2c_person_search import (
+        _location_queries,
+        resolve_canonical_locations,
+    )
+
+    locations = resolve_canonical_locations(raw, max_locations=max_locations)
+    if not locations:
+        locations = _location_queries(raw) or [raw]
+    return list(locations[:max_locations])
+
+
+def company_hq_search_filter(hq: str | None, *, max_locations: int = 6) -> dict[str, Any]:
+    """Filtro Prospeo por sede/HQ. Vacío si no hay ICP de HQ."""
+    locations = resolve_company_hq_locations(hq, max_locations=max_locations)
+    if not locations:
+        return {}
+    return {"company_location_search": {"include": locations}}
+
+
+# ccTLD → país. Solo señales claras (no `.com` / `.co` ambiguos).
+_DOMAIN_COUNTRY_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".com.ar", "Argentina"),
+    (".gob.ar", "Argentina"),
+    (".org.ar", "Argentina"),
+    (".gov.ar", "Argentina"),
+    (".ar", "Argentina"),
+    (".com.pe", "Peru"),
+    (".pe", "Peru"),
+    (".com.mx", "Mexico"),
+    (".mx", "Mexico"),
+    (".com.cl", "Chile"),
+    (".cl", "Chile"),
+    (".com.co", "Colombia"),
+    (".com.uy", "Uruguay"),
+    (".uy", "Uruguay"),
+    (".com.br", "Brazil"),
+    (".br", "Brazil"),
+    (".com.fr", "France"),
+    (".fr", "France"),
+    (".com.de", "Germany"),
+    (".de", "Germany"),
+    (".co.uk", "United Kingdom"),
+    (".uk", "United Kingdom"),
+    (".com.es", "Spain"),
+    (".es", "Spain"),
+    (".com.us", "United States"),
+    (".us", "United States"),
+    (".ca", "Canada"),
+)
+
+_FREE_EMAIL_DOMAINS = {
+    "gmail.com",
+    "googlemail.com",
+    "hotmail.com",
+    "outlook.com",
+    "yahoo.com",
+    "yahoo.com.ar",
+    "icloud.com",
+    "live.com",
+    "msn.com",
+    "proton.me",
+    "protonmail.com",
+}
+
+
+def country_hint_from_company_domain(domain_or_host: str | None) -> str | None:
+    """País probable por dominio corporativo (ccTLD). None si no hay señal clara."""
+    raw = (domain_or_host or "").strip().lower()
+    if not raw:
+        return None
+    if "@" in raw:
+        raw = raw.rsplit("@", 1)[-1].strip()
+    raw = raw.removeprefix("www.")
+    if not raw or raw in _FREE_EMAIL_DOMAINS:
+        return None
+    for suffix, country in _DOMAIN_COUNTRY_SUFFIXES:
+        if raw == suffix.lstrip(".") or raw.endswith(suffix):
+            return country
+    return None
+
+
+def company_hq_matches(
+    *,
+    company_country: str | None,
+    campaign_hq: str | None,
+    company_domain: str | None = None,
+) -> bool:
+    """False si el país de empresa (o dominio ccTLD claro) contradice el HQ pedido.
+
+    Sin país ni dominio usable → True (incomplete; no inventar HQ con el país de la persona).
+    """
+    locations = resolve_company_hq_locations(campaign_hq)
+    if not locations:
+        return True
+    raw = (company_country or "").strip()
+    if raw:
+        return country_allowed(raw, locations)
+    inferred = country_hint_from_company_domain(company_domain)
+    if not inferred:
+        return True
+    return country_allowed(inferred, locations)
+
+
 def person_country(person: dict[str, Any]) -> str | None:
     """País de la persona (no de la sede de su empresa)."""
     loc = person.get("location") if isinstance(person.get("location"), dict) else {}
     value = loc.get("country") or person.get("country")
     text = str(value).strip() if value else ""
-    return text or None
+    if text:
+        return text
+    # Prospeo search-person a menudo omite location.country pero sí manda
+    # mobile.mobile_country (aunque el número venga enmascarado).
+    mobile = person.get("mobile")
+    if isinstance(mobile, dict):
+        mc = mobile.get("mobile_country") or mobile.get("country")
+        if mc and str(mc).strip():
+            return str(mc).strip()
+    return None
 
 
 def person_city(person: dict[str, Any]) -> str | None:

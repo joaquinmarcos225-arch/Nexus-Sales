@@ -39,8 +39,15 @@ def _humanize_kickoff_failure(detail: str) -> str:
     low = raw.lower()
     if "asunto" in low or "cuerpo" in low or "compose" in low:
         return "No se pudo armar el primer mensaje. Reintentá en un momento."
-    if "gmail" in low and ("conect" in low or "oauth" in low or "access blocked" in low):
-        return "Gmail del vendedor no está listo. Conectalo en Integraciones e intentá de nuevo."
+    if (
+        "invalid_grant" in low
+        or "revoc" in low
+        or (
+            ("gmail" in low or "google" in low)
+            and ("conect" in low or "oauth" in low or "access blocked" in low or "desconect" in low)
+        )
+    ):
+        return "Google está desconectado. Conectalo de nuevo en Integraciones."
     if "whatsapp" in low and ("sesión" in low or "meow" in low or "conect" in low):
         return "WhatsApp no está conectado. Escaneá el QR e intentá de nuevo."
     if "mismo número conectado" in low or "no el tuyo" in low:
@@ -211,10 +218,16 @@ def get_or_create_individual_container(
     company_id: int,
     product: Product,
     operator: User,
+    bind_product: bool = True,
 ) -> Campaign:
     """
     Una secuencia individual por empresa (visible en Campañas).
     Queda en ready; no dispara búsqueda ICP.
+
+    ``bind_product=True`` (insert manual): fija el producto elegido para vender.
+    ``bind_product=False`` (ensure al listar campañas / seed): NO pisa el producto —
+    si no, el primer Product de la empresa (p. ej. Nexus Sales) vuelve a quedar
+    pegado y el copy vende Nexus aunque el SDR eligió Contractia.
     """
     from app.services.campaign_prospects import count_campaign_prospects
     from app.services.prospect_timezone import operator_timezone
@@ -247,7 +260,10 @@ def get_or_create_individual_container(
         # No reasignar el vendedor: si no, las secuencias de un SDR aparecen en la bandeja de otro.
         if not existing.seller_id:
             existing.seller_id = operator.id
-        existing.product_id = product.id
+        if bind_product:
+            existing.product_id = product.id
+        elif not existing.product_id:
+            existing.product_id = product.id
         existing.automation_paused = False
         if (existing.status or "").lower() not in ("ready", "running"):
             existing.status = CampaignStatus.ready.value
@@ -324,6 +340,7 @@ def ensure_individual_container_for_company(
         company_id=company_id,
         product=product,
         operator=operator,
+        bind_product=False,
     )
 
 
@@ -394,15 +411,23 @@ def _undo_failed_individual_start(
         prospect_has_whatsapp_sequence_outbound,
     )
 
-    had_outbound = prospect_has_confirmed_gmail_outbound(
-        db, prospect_id
-    ) or prospect_has_whatsapp_sequence_outbound(db, prospect_id)
+    gmail_confirmed = prospect_has_confirmed_gmail_outbound(db, prospect_id)
+    if gmail_confirmed:
+        # Mail con ID Gmail ya salió: no borrar el start ni devolver crédito.
+        logger.info(
+            "kickoff undo skipped: Gmail outbound confirmado prospect=%s",
+            prospect_id,
+        )
+        return False
+
+    had_outbound = prospect_has_whatsapp_sequence_outbound(db, prospect_id)
     if had_outbound:
         logger.info(
-            "kickoff undo: reset sin devolver crédito (hubo outbound previo) prospect=%s",
+            "kickoff undo: reset sin devolver crédito (hubo outbound WA previo) prospect=%s",
             prospect_id,
         )
 
+    # Sin Gmail confirmado: liberar started_at para poder reintentar kickoff.
     prospect.sequence_started_at = None
     prospect.next_touch_at = None
     prospect.sequence_touch_log = None
@@ -617,6 +642,9 @@ def kickoff_individual_sequence_for_prospect(
         pass
     elif prospect.sequence_started_at is not None or not try_claim_sequence_start(db, prospect):
         if _prospect_has_delivered_sequence_touch(prospect, campaign):
+            return _already_started_payload(prospect, campaign)
+        # Blast Día 1 / otro path ya mandó mail: no re-ejecutar el primer toque.
+        if prospect_has_confirmed_gmail_outbound(db, int(prospect.id)):
             return _already_started_payload(prospect, campaign)
         resuming = True
         notes.append("Retomando el primer toque: el arranque anterior no llegó a enviar.")

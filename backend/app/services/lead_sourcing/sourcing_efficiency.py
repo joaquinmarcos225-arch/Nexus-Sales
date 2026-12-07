@@ -56,29 +56,79 @@ def effective_passes_limit(
     *,
     max_pipeline_passes: int | None = None,
 ) -> int:
+    """Cuántos pases de pipeline en un tick de bootstrap.
+
+    Nunca limitar a ``remaining_slots``: con 1 cupo libre hace falta varios
+    reintentos (duplicados de empresa / pool chato), no un solo pase.
+    """
     need = max(0, int(remaining_slots))
     if need <= 0:
         return 0
     base = max_pipeline_passes if max_pipeline_passes is not None else max_auto_passes_default()
-    return max(1, min(base, need, 5))
+    base = max(1, min(int(base), 12))
+    # Cerca del cupo: más pases, no menos (el bug histórico era min(base, need)=1).
+    if need <= 3:
+        return max(base, 5)
+    if need <= 8:
+        return max(base, 4)
+    return max(1, min(base, 8))
 
 
 def passes_for_remaining(remaining_slots: int, *, hard_cap: int | None = None) -> int:
+    """Pases sugeridos para refill / background según cupo restante."""
     need = max(0, int(remaining_slots))
     if need <= 0:
         return 0
     cap = hard_cap if hard_cap is not None else max_auto_passes_default()
-    suggested = max(1, min(5, need))
-    return max(1, min(max(cap, 5), suggested))
+    cap = max(1, min(int(cap), 12))
+    # Igual que effective_passes_limit: 1 restante ≠ 1 intento.
+    if need <= 3:
+        return max(5, min(8, cap + 2))
+    if need <= 8:
+        return max(4, min(8, cap))
+    return max(3, min(8, cap))
+
+
+def stall_zero_import_ticks_for_remaining(remaining_slots: int) -> int:
+    """Más paciencia cuando falta poco para el cupo (evitar 29/30 eterno)."""
+    base = stall_zero_import_ticks()
+    need = max(0, int(remaining_slots))
+    if need <= 0:
+        return base
+    if need <= 2:
+        return max(base, 8)
+    if need <= 5:
+        return max(base, 5)
+    return base
+
+
+def stall_cooldown_sec_for_remaining(remaining_slots: int) -> int:
+    """Cooldownjo cupo: reintentar en minutos, no esperar 24h."""
+    base = stall_cooldown_sec()
+    need = max(0, int(remaining_slots))
+    if need <= 0:
+        return base
+    if need <= 2:
+        return min(base, 30 * 60)
+    if need <= 5:
+        return min(base, 2 * 3600)
+    return base
 
 
 def auto_company_limit(remaining_slots: int) -> int:
     need = max(1, int(remaining_slots))
+    if need <= 3:
+        return min(30, max(12, need + 10))
     return min(25, max(5, need + 3))
 
 
 def auto_people_limit(remaining_slots: int) -> int:
+    """Over-fetch cerca del cupo: 1 asiento libre ≠ pedir 1 lead (muchos mueren en gate)."""
     need = max(1, int(remaining_slots))
+    if need <= 3:
+        return min(40, max(25, need * 10))
+    if need <= 8:
+        return min(35, max(16, need * 3))
     return min(30, max(10, need * 2))
 
 
@@ -155,6 +205,7 @@ def record_sourcing_tick(
     *,
     imported: int,
     pipeline_runs: int,
+    remaining_slots: int | None = None,
 ) -> bool:
     """
     Actualiza contador de ticks sin importación. Devuelve True si quedó en stall.
@@ -170,20 +221,39 @@ def record_sourcing_tick(
         db.flush()
         return False
 
+    need = max(0, int(remaining_slots)) if remaining_slots is not None else 0
     ticks = int(stall.get("zero_import_ticks") or 0) + 1
-    threshold = stall_zero_import_ticks()
+    threshold = (
+        stall_zero_import_ticks_for_remaining(need)
+        if remaining_slots is not None
+        else stall_zero_import_ticks()
+    )
+    cooldown = (
+        stall_cooldown_sec_for_remaining(need)
+        if remaining_slots is not None
+        else stall_cooldown_sec()
+    )
     stall["zero_import_ticks"] = ticks
     stall["last_tick_at"] = now.isoformat()
     stall["last_pipeline_runs"] = int(pipeline_runs)
+    if remaining_slots is not None:
+        stall["last_remaining_slots"] = need
 
     if ticks >= threshold:
         stall["stalled"] = True
         stall["stalled_at"] = now.isoformat()
-        stall["retry_after"] = (now + timedelta(seconds=stall_cooldown_sec())).isoformat()
-        stall["reason"] = (
-            f"Sourcing pausado tras {ticks} intentos sin importar "
-            f"(ICP estricto o pool agotado). Reintento automático más tarde."
-        )
+        stall["retry_after"] = (now + timedelta(seconds=cooldown)).isoformat()
+        if need and need <= 2:
+            stall["reason"] = (
+                f"Sourcing en pausa corta: faltan {need} para el cupo tras {ticks} "
+                "intentos sin importar (muchos ya están en otra campaña). "
+                "Reintento automático pronto."
+            )
+        else:
+            stall["reason"] = (
+                f"Sourcing pausado tras {ticks} intentos sin importar "
+                f"(ICP estricto o pool agotado). Reintento automático más tarde."
+            )
     meta[_META_KEY] = stall
     store.save_meta(row, meta)
     db.flush()
@@ -287,6 +357,33 @@ def build_campaign_sourcing_status(
     elif stalled:
         state = "paused_stall"
         message = stall_reason or "Sourcing pausado tras varios intentos sin importar."
+        # Si el pipeline dejó diagnóstico de 0 hits, el mensaje de stall debe ser accionable.
+        try:
+            row = store.get_or_create(db, int(campaign_id))
+            meta = store.load_meta(row)
+            last_err = (meta.get("last_error") or "").strip()
+            diag = meta.get("role_first_search_diag")
+            raw = None
+            if isinstance(diag, dict):
+                raw = diag.get("raw_hits")
+                if raw is None:
+                    exact = diag.get("exact_search") if isinstance(diag.get("exact_search"), dict) else {}
+                    equiv = (
+                        diag.get("equivalent_search")
+                        if isinstance(diag.get("equivalent_search"), dict)
+                        else {}
+                    )
+                    parts = [exact.get("raw_hits"), equiv.get("raw_hits")]
+                    nums = [int(x) for x in parts if x is not None]
+                    raw = sum(nums) if nums else None
+            if raw == 0 or (last_err and "0 importables" in last_err):
+                message = (
+                    "Sin matches para este ICP (rol / industria / región). "
+                    "Ampliá filtros, buscá en Explorar o agregá contactos a mano. "
+                    "Nexus reintenta sola más tarde."
+                )
+        except Exception:  # noqa: BLE001
+            pass
     else:
         state = "searching"
         message = f"Buscando {remaining} prospecto(s) que coincidan con el ICP."

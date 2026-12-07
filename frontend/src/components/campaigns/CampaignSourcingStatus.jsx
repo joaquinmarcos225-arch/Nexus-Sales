@@ -45,6 +45,12 @@ export function CampaignSourcingStatus({ status, compact = false }) {
       {status.message ? (
         <p className={`mt-1 leading-relaxed ${compact ? '' : 'text-[11px]'} opacity-90`}>{status.message}</p>
       ) : null}
+      {state === 'paused_stall' && !compact ? (
+        <p className="mt-1 text-[10px] opacity-80">
+          Tip: en Explorar podés revelar contactos con el mismo ICP e importarlos a esta campaña, o
+          editar industria/país/rol y volver a iniciar.
+        </p>
+      ) : null}
       {retryAfter && (state === 'paused_stall' || state === 'paused_provider') ? (
         <p className="mt-1 text-[10px] opacity-75">Reintento automático estimado: {retryAfter}</p>
       ) : null}

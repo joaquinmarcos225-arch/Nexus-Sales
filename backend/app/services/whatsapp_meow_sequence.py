@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import uuid
 from typing import Any
 
 from fastapi import HTTPException
@@ -17,7 +18,7 @@ from app.models.outreach import OutreachMessage
 from app.models.prospect import Prospect
 from app.models.user import User
 from app.models.whatsapp_dispatch import WhatsAppDispatch
-from app.models.whatsapp_meow import WhatsappMeowSession
+from app.models.whatsapp_meow import WhatsappMeowMessage, WhatsappMeowSession
 from app.services import followup_engine, pipeline_sync
 from app.services.outreach_simulation import make_message
 from app.services.whatsapp_assisted_service import prospect_whatsapp_digits
@@ -35,11 +36,13 @@ MEOW_OUTBOUND_NOTE = (
 )
 
 _WA_BUBBLE_SPLIT_RE = re.compile(r"\n\s*\n")
-_WA_BUBBLE_MAX = 4
+# Cold outbound: saludo+soy | ancla | oferta corta | CTA → ideal 4, techo 5.
+_WA_BUBBLE_MAX = 5
+_WA_BUBBLE_MAX_INBOUND = 3
 _WA_BUBBLE_GAP_SEC = 0.45
-_WA_INTRO_SPLIT_RE = re.compile(
-    r"^(Soy\s+[^.\n]{2,80}\.)\s+(?=\S)",
-    re.I,
+_WA_CTA_RE = re.compile(
+    r"(?i)\b(?:agend|llamada|reuni[oó]n|charla|videollamada|esta semana|la pr[oó]xima|"
+    r"10\s*[-–]?\s*15\s*min|coordinamos)\b"
 )
 # Solo cortar afirmación si terminó la frase (punto/!): evita «Genial la» / «consulta…».
 _WA_AFFIRM_HEAD_RE = re.compile(
@@ -55,27 +58,154 @@ _WA_DANGLING_TAIL_RE = re.compile(
     r"que|y|o|u|mi|tu|su|les|nos|me|te|se|lo|le|a"
     r")\s*$"
 )
+# Apertura fría: cada una su burbuja (nunca juntar Hola + Soy + cómo estás).
+_WA_OPENING_KEEP_SEPARATE_RE = re.compile(
+    r"(?is)^(hola\b|buen[oa]s\b|hey\b|soy\s+\S|¿?c[oó]mo\s+est|todo\s+bien)"
+)
+
+
+_WA_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[¿¡\"«A-ZÁÉÍÓÚÑ])")
+# Párrafos de explicación (sin \n\n) que no deben ir en una sola burbuja.
+_WA_LONG_BUBBLE_SOFT = 170
+
+
+def _capitalize_sentence_start(text: str) -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return raw
+    if raw[0].islower():
+        return raw[0].upper() + raw[1:]
+    return raw
+
+
+def _split_single_long_clause(raw: str, *, soft_max: int) -> list[str]:
+    """
+    Una sola oración enorme: cortar en límites con sentido (: ; o mitad por coma).
+    Nunca mid-word ni dejando «y con» colgando.
+    """
+    text = (raw or "").strip()
+    if not text or len(text) <= soft_max:
+        return [text] if text else []
+    # «…antes y después: lista, lista, lista.»
+    colon = text.find(": ")
+    if colon >= 40 and len(text) - colon >= 40:
+        left = text[:colon].rstrip()
+        right = _capitalize_sentence_start(text[colon + 2 :])
+        if not left.endswith((".", "!", "?", "…")):
+            left = f"{left}."
+        return [left, right]
+    # «…; …»
+    if "; " in text:
+        parts = [p.strip() for p in text.split("; ") if p.strip()]
+        if len(parts) >= 2 and len(parts[0]) >= 40 and len(parts[1]) >= 30:
+            head = parts[0]
+            if not head.endswith((".", "!", "?", "…")):
+                head = f"{head}."
+            tail = _capitalize_sentence_start("; ".join(parts[1:]))
+            return [head, tail]
+    # Mitad cercana a coma (evitar cortar tras artículo corto).
+    mid = len(text) // 2
+    window_lo = max(40, mid - 90)
+    window_hi = min(len(text) - 40, mid + 90)
+    best = -1
+    for i in range(window_lo, window_hi):
+        if text[i : i + 2] != ", ":
+            continue
+        after = text[i + 2 : i + 12]
+        # No dejar «y con …» solo en la 2ª si la 1ª queda sin producto/puente.
+        if after.lower().startswith(("y ", "o ", "u ")):
+            continue
+        best = i
+        break
+    if best > 0:
+        left = text[:best].rstrip()
+        right = _capitalize_sentence_start(text[best + 2 :])
+        if not left.endswith((".", "!", "?", "…")):
+            left = f"{left}."
+        if len(left) >= 35 and len(right) >= 35:
+            return [left, right]
+    return [text]
+
+
+def _split_long_explanation_sentences(text: str, *, soft_max: int = _WA_LONG_BUBBLE_SOFT) -> list[str]:
+    """
+    Parte choclos de valor/explicación en 2–3 burbujas por oración completa.
+    No corta mid-phrase: solo tras . ! ? … (o : / ; en oraciones únicas largas).
+    """
+    raw = (text or "").strip()
+    if not raw or len(raw) <= soft_max:
+        return [raw] if raw else []
+    # «Hola X,» solo → no partir. «Hola X, sobre el precio… ¿coordinamos?» sí.
+    if _is_opening_keep_separate(raw) and len(raw) <= 80:
+        return [raw]
+    sents = [s.strip() for s in _WA_SENTENCE_SPLIT_RE.split(raw) if s and s.strip()]
+    if len(sents) <= 1:
+        return _split_single_long_clause(raw, soft_max=soft_max)
+    # Empaquetar oraciones hasta soft_max; CTA (¿…?) casi siempre sola al final.
+    packs: list[str] = []
+    buf = ""
+    for sent in sents:
+        is_q = sent.startswith(("¿", "?")) or sent.endswith("?")
+        if is_q and buf:
+            packs.append(buf.strip())
+            buf = sent
+            continue
+        candidate = f"{buf} {sent}".strip() if buf else sent
+        if buf and len(candidate) > soft_max:
+            packs.append(buf.strip())
+            buf = sent
+        else:
+            buf = candidate
+    if buf:
+        packs.append(buf.strip())
+    # Si quedó 1 pack enorme, forzar corte por oración (sin vaciar sentido).
+    if len(packs) == 1 and len(sents) >= 2:
+        mid = max(1, len(sents) // 2)
+        packs = [
+            " ".join(sents[:mid]).strip(),
+            " ".join(sents[mid:]).strip(),
+        ]
+    # Packs individuales que siguen siendo choclo → cláusula.
+    refined: list[str] = []
+    for pack in packs:
+        if len(pack) > soft_max:
+            refined.extend(_split_single_long_clause(pack, soft_max=soft_max))
+        else:
+            refined.append(pack)
+    return [p for p in refined if p]
+
+
+_SOY_PRESENTATION_HEAD_RE = re.compile(
+    r"(?is)^(Soy\s+\S[\wÁÉÍÓÚÑáéíóúñ'’.-]*(?:\s+de\s+[^.!?\n]{1,80})?\.)\s+(.+)$"
+)
 
 
 def _expand_whatsapp_human_bubble(part: str) -> list[str]:
-    """Parte presentación e info, o afirmación + resto, si vinieron en el mismo bloque."""
+    """Parte afirmación + resto si vinieron juntos; y choclos de explicación."""
     text = (part or "").strip()
     if not text:
         return []
-    intro = _WA_INTRO_SPLIT_RE.match(text)
-    if intro and len(text) > len(intro.group(1)) + 6:
-        rest = text[intro.end() :].strip()
-        return [intro.group(1).strip(), rest] if rest else [intro.group(1).strip()]
     affirm = _WA_AFFIRM_HEAD_RE.match(text)
     if affirm:
         head = text[: affirm.end()].strip()
         rest = text[affirm.end() :].strip()
         # No partir a mitad de oración (resto en minúscula = continúa la frase).
         if rest and rest[0].islower() and not rest.startswith(("¿", "¡")):
-            return [text]
+            return _split_long_explanation_sentences(text)
         if rest and len(rest) > 8:
-            return [head, rest]
-    return [text]
+            return [head, *_split_long_explanation_sentences(rest)]
+    # «Soy X de Y.» sola; el valor / ancla va en otra burbuja.
+    soy = _SOY_PRESENTATION_HEAD_RE.match(text)
+    if soy:
+        return [
+            soy.group(1).strip(),
+            *_split_long_explanation_sentences(soy.group(2).strip()),
+        ]
+    return _split_long_explanation_sentences(text)
+
+
+def _is_opening_keep_separate(text: str) -> bool:
+    return bool(_WA_OPENING_KEEP_SEPARATE_RE.match((text or "").strip()))
 
 
 def _bubble_edge_is_broken(prev_s: str, nxt_s: str) -> bool:
@@ -128,11 +258,87 @@ def _merge_broken_bubble_edges(parts: list[str]) -> list[str]:
     return out
 
 
-def split_whatsapp_default_bubbles(text: str) -> list[str]:
-    """Burbujas humanas: solo cortar en fin de frase; nunca mid-phrase."""
+def _is_whatsapp_cta_bubble(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t.endswith("?"):
+        return bool(_WA_CTA_RE.search(t))
+    # CTA sin ? todavía (raro): solo si es casi solo el pedido.
+    return bool(_WA_CTA_RE.search(t)) and len(t) < 160
+
+
+def _pack_whatsapp_cold_bubbles(parts: list[str]) -> list[str]:
+    """Cold: [Hola+Soy] | [ancla] | [oferta corta] | [CTA]. Ideal 4, máx 5."""
+    if len(parts) <= 1:
+        return parts
+    openings: list[str] = []
+    mids: list[str] = []
+    ctas: list[str] = []
+    for part in parts:
+        t = (part or "").strip()
+        if not t:
+            continue
+        if not mids and not ctas and (
+            _is_opening_keep_separate(t) or bool(re.match(r"(?i)^Soy\s+\S", t))
+        ):
+            openings.append(t)
+            continue
+        if _is_whatsapp_cta_bubble(t):
+            ctas.append(t)
+            continue
+        mids.append(t)
+    out: list[str] = []
+    if openings:
+        # Preferir 1 burbuja de apertura (Hola + Soy) para no pasar de 4.
+        out.append("\n".join(openings).strip())
+    if mids:
+        try:
+            from app.services.lead_sourcing.sdr_playbook_outreach import (
+                _whatsapp_first_touch_anchor_and_offer,
+            )
+
+            anchor, offer = _whatsapp_first_touch_anchor_and_offer(mids)
+        except Exception:
+            anchor, offer = " ".join(mids).strip(), ""
+        if anchor:
+            out.append(anchor)
+        if offer:
+            out.append(offer)
+        elif not anchor:
+            out.append(" ".join(mids).strip())
+    if ctas:
+        out.append("\n\n".join(ctas).strip())
+    # Techo duro 5: si sobra, juntar ancla+oferta.
+    if len(out) > 5 and len(out) >= 3:
+        out = [out[0], " ".join(out[1:-1]).strip(), out[-1]]
+    return out or parts
+
+
+def _looks_like_whatsapp_cold(parts: list[str]) -> bool:
+    head = parts[:3] if parts else []
+    return any(
+        _is_opening_keep_separate(p) or bool(re.match(r"(?i)^Soy\s+\S", (p or "").strip()))
+        for p in head
+    )
+
+
+def split_whatsapp_default_bubbles(
+    text: str,
+    *,
+    max_bubbles: int | None = None,
+    pack_cold: bool = True,
+) -> list[str]:
+    """
+    Burbujas humanas: cortar en párrafos / fin de frase; nunca mid-phrase.
+    Cold outbound: ideal 4 — saludo+soy | ancla | oferta corta | CTA (techo 5).
+    Réplicas inbound: pack_cold=False (no rearmar como cold; solo partir oraciones).
+    """
     raw = (text or "").strip()
     if not raw:
         return []
+    cap = int(max_bubbles) if max_bubbles is not None else _WA_BUBBLE_MAX
+    cap = max(1, min(cap, 8))
     parts = [p.strip() for p in _WA_BUBBLE_SPLIT_RE.split(raw) if p.strip()]
     expanded: list[str] = []
     for part in parts or [raw]:
@@ -148,11 +354,73 @@ def split_whatsapp_default_bubbles(text: str) -> list[str]:
     expanded = deduped
     # Último cinturón: si alguna burbuja intermedia no cierra frase, reunir todo.
     expanded = _merge_broken_bubble_edges(expanded)
+    if pack_cold and _looks_like_whatsapp_cold(expanded):
+        expanded = _pack_whatsapp_cold_bubbles(expanded)
+        cap = min(cap, 5)
+    elif len(expanded) > 2:
+        # Micro-párrafos de valor (réplicas): juntar cortos con el siguiente.
+        coalesced: list[str] = [expanded[0]]
+        i = 1
+        while i < len(expanded):
+            cur = expanded[i]
+            is_cta = _is_whatsapp_cta_bubble(cur)
+            if (
+                len(cur) < 70
+                and not is_cta
+                and not _is_opening_keep_separate(cur)
+                and i + 1 < len(expanded)
+                and not _is_opening_keep_separate(expanded[i + 1])
+            ):
+                coalesced.append(f"{cur}\n\n{expanded[i + 1]}")
+                i += 2
+                continue
+            coalesced.append(cur)
+            i += 1
+        expanded = coalesced
     if len(expanded) <= 1:
         return expanded or [raw]
-    if len(expanded) > _WA_BUBBLE_MAX:
-        expanded = [*expanded[: _WA_BUBBLE_MAX - 1], "\n\n".join(expanded[_WA_BUBBLE_MAX - 1 :])]
+    if len(expanded) > cap:
+        expanded = [*expanded[: cap - 1], "\n\n".join(expanded[cap - 1 :])]
     return expanded
+
+
+_SOY_BARE_RE = re.compile(
+    r"(?i)\bSoy\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ][\wÁÉÍÓÚÜÑáéíóúüñ'’-]{1,40})\s*\.(?!\s*de\b)"
+)
+_SOY_WITH_BRAND_RE = re.compile(
+    r"(?i)\bSoy\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ][\wÁÉÍÓÚÜÑáéíóúüñ'’-]{1,40}\s+de\s+\S+"
+)
+
+
+def ensure_sdr_brand_presentation(
+    text: str,
+    *,
+    sdr_first: str,
+    brand: str,
+) -> str:
+    """Obliga «Soy {nombre} de {empresa}.» (regla outbound)."""
+    body = (text or "").strip()
+    sdr = (sdr_first or "").strip()
+    marca = (brand or "").strip()
+    if not body or not sdr or not marca:
+        return body
+    if _SOY_WITH_BRAND_RE.search(body):
+        return body
+    bare = re.compile(
+        rf"(?i)\bSoy\s+{re.escape(sdr)}\s*\.(?!\s*de\b)"
+    )
+    if bare.search(body):
+        return bare.sub(f"Soy {sdr} de {marca}.", body, count=1)
+    if _SOY_BARE_RE.search(body):
+        return _SOY_BARE_RE.sub(rf"Soy \1 de {marca}.", body, count=1)
+    # Sin presentación: insertar tras saludo o al inicio.
+    lines = body.split("\n", 1)
+    first = lines[0].strip()
+    intro = f"Soy {sdr} de {marca}."
+    if re.match(r"(?i)^(hola|buen[oa]s|hey)\b", first):
+        rest = lines[1].strip() if len(lines) > 1 else ""
+        return f"{first}\n\n{intro}" + (f"\n\n{rest}" if rest else "")
+    return f"{intro}\n\n{body}"
 
 
 def _record_sequence_outbound_history(
@@ -192,12 +460,62 @@ def meow_sequence_touch_idempotency_key(
     prospect: Prospect, *, day: int, to_digits: str, campaign_id: int | None = None
 ) -> str:
     """Misma tanda = misma clave (no reenvía). Otra campaña / reinicio explícito = clave nueva."""
-    from app.services.commercial_conversation_state import sequence_send_cycle
+    from app.services.commercial_conversation_state import (
+        sequence_send_cycle,
+        sequence_send_cycle_at,
+    )
 
     digits = "".join(ch for ch in str(to_digits or "") if ch.isdigit())
     cid = int(campaign_id or getattr(prospect, "campaign_id", 0) or 0)
     cycle = sequence_send_cycle(prospect)
+    # Stamp del bump: si reinician a n1 tras wipe de OM, no reusar filas Meow viejas.
+    stamp = "".join(c for c in sequence_send_cycle_at(prospect) if c.isalnum())[-8:]
+    if stamp:
+        return f"seq-{int(prospect.id)}-c{cid}-d{int(day)}-{digits}-n{cycle}-t{stamp}"
     return f"seq-{int(prospect.id)}-c{cid}-d{int(day)}-{digits}-n{cycle}"
+
+
+def _force_fresh_idempotency_key(base_key: str) -> str:
+    """Nueva clave cuando Meow tiene el envío viejo pero Nexus ya no (retest / wipe)."""
+    return f"{(base_key or 'seq').strip()}-r{uuid.uuid4().hex[:10]}"
+
+
+def _outreach_for_meow_wamid(
+    db: Session, *, prospect_id: int, whatsapp_msg_id: str | None
+) -> OutreachMessage | None:
+    wamid = (whatsapp_msg_id or "").strip()
+    if not wamid:
+        return None
+    return db.scalars(
+        select(OutreachMessage)
+        .where(
+            OutreachMessage.prospect_id == int(prospect_id),
+            OutreachMessage.whatsapp_message_id == wamid,
+        )
+        .limit(1)
+    ).first()
+
+
+def _can_legitimately_reuse_meow_row(
+    db: Session,
+    *,
+    prospect_id: int,
+    meow_row: WhatsappMeowMessage | None,
+    expected_body: str,
+) -> OutreachMessage | None:
+    """
+    Reuso OK solo si Meow está sent + mismo body + ya hay OutreachMessage de ESTE prospecto.
+    Si wipearon historial Nexus pero quedó la fila Meow → NO reusar (evita fantasma + typing vacío).
+    """
+    if meow_row is None:
+        return None
+    if (meow_row.status or "").strip().lower() != "sent":
+        return None
+    if (meow_row.body or "").strip() != (expected_body or "").strip():
+        return None
+    return _outreach_for_meow_wamid(
+        db, prospect_id=prospect_id, whatsapp_msg_id=meow_row.whatsapp_msg_id
+    )
 
 
 def _digits_to_jid(digits: str) -> str:
@@ -303,38 +621,74 @@ def _deliver_one_sequence_bubble(
     gate: dict[str, Any],
     bubble: str,
     idempotency_key: str,
+    record_outreach: bool = True,
 ) -> dict[str, Any]:
+    """
+    Envía una burbuja Meow. Con record_outreach=False solo entrega (multi-burbuja);
+    el historial Nexus se escribe una sola vez con el texto completo del toque.
+    """
     from app.services.whatsapp_meow_service import _find_outbound_by_idempotency
 
     already = _find_outbound_by_idempotency(
         db, session_uuid=session.session_uuid, idempotency_key=idempotency_key
     )
-    if already is not None and (already.status or "").strip().lower() == "sent":
-        recorded = _record_sequence_outbound_history(
-            db,
-            prospect=prospect,
-            campaign=campaign,
-            text=bubble,
-            whatsapp_message_id=already.whatsapp_msg_id or idempotency_key,
-        )
+    # Reuso legítimo: mismo texto + OutreachMessage todavía presente para este prospecto.
+    # Si wipearon OM (retest) pero Meow conserva la fila → forzar envío real (anti-fantasma).
+    existing_om = _can_legitimately_reuse_meow_row(
+        db, prospect_id=int(prospect.id), meow_row=already, expected_body=bubble
+    )
+    if existing_om is not None and already is not None:
+        if not record_outreach:
+            return {
+                "message_id": existing_om.id,
+                "whatsapp_message_id": already.whatsapp_msg_id,
+                "dispatch_id": 0,
+                "reused": True,
+            }
         return {
-            "message_id": recorded.id,
+            "message_id": existing_om.id,
             "whatsapp_message_id": already.whatsapp_msg_id,
             "dispatch_id": 0,
             "reused": True,
         }
+
+    effective_key = idempotency_key
+    if (
+        already is not None
+        and (already.status or "").strip().lower() == "sent"
+        and (already.body or "").strip() == (bubble or "").strip()
+        and existing_om is None
+    ):
+        effective_key = _force_fresh_idempotency_key(idempotency_key)
+        logger.warning(
+            "meow ghost reuse blocked prospect_id=%s key=%s → fresh=%s",
+            prospect.id,
+            idempotency_key,
+            effective_key,
+        )
 
     meow_msg = send_text_message(
         db,
         row=session,
         to=_digits_to_jid(to_digits),
         body=bubble,
-        idempotency_key=idempotency_key,
+        idempotency_key=effective_key,
     )
     if meow_msg.status != "sent":
+        err = meow_msg.error or "WhatsApp nativo no confirmó el envío."
+        from app.services.whatsapp_meow_reconcile import (
+            meow_needs_qr_reconnect,
+            reconnect_detail_for_engine_error,
+        )
+
+        if meow_needs_qr_reconnect(err):
+            raise HTTPException(
+                status_code=409,
+                detail=reconnect_detail_for_engine_error(err),
+            )
         raise HTTPException(
             status_code=502,
-            detail=meow_msg.error or "WhatsApp nativo no confirmó el envío.",
+            detail=err,
         )
     expected_peer = _digits_to_jid(to_digits)
     if _normalize_meow_peer(meow_msg.peer) != _normalize_meow_peer(expected_peer):
@@ -342,6 +696,14 @@ def _deliver_one_sequence_bubble(
             status_code=502,
             detail="WhatsApp nativo no confirmó el envío al número del prospecto.",
         )
+
+    if not record_outreach:
+        return {
+            "message_id": None,
+            "whatsapp_message_id": meow_msg.whatsapp_msg_id,
+            "dispatch_id": 0,
+            "reused": False,
+        }
 
     hist_text = f"{MEOW_OUTBOUND_NOTE}\n{bubble}"
     msg = make_message(
@@ -401,19 +763,40 @@ def _deliver_sequence_whatsapp_bubbles(
     )
     from app.services.whatsapp_humanize import (
         note_person_sent,
-        pace_outbound_bubbles,
+        pacing_enabled,
+        perform_send_ritual,
         wait_before_other_person,
     )
-    from app.services.whatsapp_meow_service import set_chat_presence
+    from app.services.whatsapp_meow_service import _find_outbound_by_idempotency, set_chat_presence
 
     last: dict[str, Any] | None = None
     all_reused = True
     to_jid = _digits_to_jid(to_digits)
     wait_before_other_person(int(campaign.seller_id or 0), int(prospect.id))
+    set_typing = lambda state: set_chat_presence(row=session, to=to_jid, state=state)
 
-    def _send_part(idx: int, bubble: str) -> dict[str, Any]:
-        nonlocal all_reused
+    # Ritual solo si hay envío real. Reuso legítimo → sin «escribiendo…» de 1 min fantasma.
+    for idx, bubble in enumerate(bubbles):
         part_key = f"{base_key}-p{idx + 1}"
+        already = _find_outbound_by_idempotency(
+            db, session_uuid=session.session_uuid, idempotency_key=part_key
+        )
+        will_reuse = (
+            _can_legitimately_reuse_meow_row(
+                db,
+                prospect_id=int(prospect.id),
+                meow_row=already,
+                expected_body=bubble,
+            )
+            is not None
+        )
+        if not will_reuse and pacing_enabled():
+            perform_send_ritual(
+                bubble,
+                think=idx == 0,
+                set_typing=set_typing,
+                cold=True,
+            )
         out = _deliver_one_sequence_bubble(
             db,
             campaign=campaign,
@@ -424,18 +807,72 @@ def _deliver_sequence_whatsapp_bubbles(
             gate=gate,
             bubble=bubble,
             idempotency_key=part_key,
+            # Una sola fila OutreachMessage por toque (no 1 por burbuja).
+            record_outreach=False,
         )
         if not out.get("reused"):
             all_reused = False
-        return out
+        last = out
 
-    last = pace_outbound_bubbles(
-        bubbles,
-        send_fn=_send_part,
-        set_typing=lambda state: set_chat_presence(row=session, to=to_jid, state=state),
-    )
     if last is not None and not all_reused:
         note_person_sent(int(campaign.seller_id or 0), int(prospect.id))
+
+    assert last is not None
+
+    # Todo reusado: devolver el OM existente. NUNCA fabricar otro «Mensaje saliente».
+    if all_reused:
+        existing = _outreach_for_meow_wamid(
+            db,
+            prospect_id=int(prospect.id),
+            whatsapp_msg_id=last.get("whatsapp_message_id"),
+        )
+        if existing is None and last.get("message_id"):
+            existing = db.get(OutreachMessage, int(last["message_id"]))
+        if existing is not None:
+            logger.info(
+                "sequence_touch_whatsapp_meow_bubbles reuse_only prospect_id=%s day=%s "
+                "parts=%s outreach_msg=%s (no ghost OM)",
+                prospect.id,
+                day,
+                len(bubbles),
+                existing.id,
+            )
+            return {
+                "message_id": existing.id,
+                "whatsapp_message_id": last.get("whatsapp_message_id"),
+                "dispatch_id": 0,
+                "native_meow": True,
+                "reused": True,
+                "bubble_count": len(bubbles),
+            }
+
+    # Historial Nexus: 1 mensaje = 1 toque de secuencia (aunque Meow mande 2–3 burbujas).
+    recorded = _record_sequence_outbound_history(
+        db,
+        prospect=prospect,
+        campaign=campaign,
+        text=full_text,
+        whatsapp_message_id=(last.get("whatsapp_message_id") or base_key),
+    )
+    dispatch = WhatsAppDispatch(
+        company_id=int(company.id),
+        prospect_id=int(prospect.id),
+        campaign_id=int(campaign.id),
+        outreach_message_id=int(recorded.id),
+        destination_digits=to_digits,
+        dest_country=str(gate.get("country") or "")[:2] or None,
+        category="marketing",
+        provider="meow",
+        whatsapp_message_id=last.get("whatsapp_message_id"),
+        submit_status="submitted",
+        last_event="submitted",
+        billed_units=0,
+        reserved_units=1,
+        estimated_cost_usd=float(gate.get("estimated_cost_usd") or 0),
+        dry_run=False,
+    )
+    db.add(dispatch)
+    db.flush()
 
     followup_engine.record_ai_outbound(
         db,
@@ -454,17 +891,17 @@ def _deliver_sequence_whatsapp_bubbles(
         prospect.preferred_channel = "whatsapp"
 
     logger.info(
-        "sequence_touch_whatsapp_meow_bubbles prospect_id=%s day=%s parts=%s reused=%s",
+        "sequence_touch_whatsapp_meow_bubbles prospect_id=%s day=%s parts=%s reused=%s outreach_msg=%s",
         prospect.id,
         day,
         len(bubbles),
         all_reused,
+        recorded.id,
     )
-    assert last is not None
     return {
-        "message_id": last["message_id"],
+        "message_id": recorded.id,
         "whatsapp_message_id": last.get("whatsapp_message_id"),
-        "dispatch_id": last.get("dispatch_id") or 0,
+        "dispatch_id": dispatch.id,
         "native_meow": True,
         "reused": all_reused,
         "bubble_count": len(bubbles),
@@ -492,6 +929,43 @@ def deliver_sequence_whatsapp_touch_native(
     seller_id, session = resolved
     if int(campaign.seller_id or 0) != seller_id:
         campaign.seller_id = seller_id
+        db.flush()
+
+    # Revalidar contra el motor: DB "connected" no alcanza si el store perdió el device JID.
+    try:
+        from app.services.whatsapp_meow_service import _engine_get_session, _sync_row
+
+        view = _engine_get_session(session)
+        _sync_row(session, view)
+        db.flush()
+        if (session.status or "").strip().lower() != "connected":
+            from app.services.whatsapp_meow_reconcile import reconnect_detail_for_engine_error
+
+            raise HTTPException(
+                status_code=409,
+                detail=reconnect_detail_for_engine_error(
+                    session.last_error or "session not connected"
+                ),
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        from app.services.whatsapp_meow_reconcile import (
+            apply_sync_failure,
+            meow_needs_qr_reconnect,
+            reconnect_detail_for_engine_error,
+        )
+
+        if meow_needs_qr_reconnect(exc):
+            from app.services.whatsapp_meow_reconcile import mark_session_needs_qr_reconnect
+
+            mark_session_needs_qr_reconnect(session, exc)
+            db.flush()
+            raise HTTPException(
+                status_code=409,
+                detail=reconnect_detail_for_engine_error(exc),
+            ) from exc
+        apply_sync_failure(session, exc)
         db.flush()
 
     if int(user.id) != seller_id and int(prospect.owner_user_id or 0) != int(user.id):
@@ -541,6 +1015,7 @@ def deliver_sequence_whatsapp_touch_native(
 
     from app.services.whatsapp_humanize import prepare_outbound_text, perform_send_ritual, pacing_enabled
     from app.services.whatsapp_meow_service import set_chat_presence
+    from app.services.campaign_outreach_context import company_brand_name
 
     text = prepare_outbound_text((body or "").strip(), prospect=prospect, cold=True)
     if not text:
@@ -551,6 +1026,24 @@ def deliver_sequence_whatsapp_touch_native(
     company = db.get(Company, campaign.company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Empresa no encontrada.")
+
+    brand = company_brand_name(campaign) or (getattr(company, "name", None) or "").strip()
+    sdr_first = (
+        (getattr(user, "first_name", None) or "").strip()
+        or ((getattr(user, "name", None) or "").strip().split() or [""])[0]
+    )
+    text = ensure_sdr_brand_presentation(text, sdr_first=sdr_first, brand=brand)
+    if not text:
+        raise HTTPException(status_code=400, detail="Mensaje vacío.")
+    try:
+        from app.services.outreach_display_names import scrub_piped_product_title_in_body
+
+        prod = getattr(campaign, "product", None)
+        pname = (getattr(prod, "name", None) or "").strip()
+        if pname:
+            text = scrub_piped_product_title_in_body(text, product_name=pname)
+    except Exception:
+        pass
 
     try:
         gate = assert_can_send_whatsapp_meow(db, company, digits=to_digits)
@@ -580,30 +1073,39 @@ def deliver_sequence_whatsapp_touch_native(
     already = _find_outbound_by_idempotency(
         db, session_uuid=session.session_uuid, idempotency_key=idempotency_key
     )
-    reuse = None
-    if already is not None and (already.status or "").strip().lower() == "sent":
-        reuse = already
-    if reuse is not None:
+    existing_om = _can_legitimately_reuse_meow_row(
+        db, prospect_id=int(prospect.id), meow_row=already, expected_body=text
+    )
+    if existing_om is not None and already is not None:
         logger.info(
-            "sequence_touch_whatsapp_meow reuse prospect_id=%s day=%s wa_msg_id=%s",
+            "sequence_touch_whatsapp_meow reuse prospect_id=%s day=%s wa_msg_id=%s outreach=%s",
             prospect.id,
             day,
-            (reuse.whatsapp_msg_id or "")[:24],
-        )
-        recorded = _record_sequence_outbound_history(
-            db,
-            prospect=prospect,
-            campaign=campaign,
-            text=text,
-            whatsapp_message_id=reuse.whatsapp_msg_id or idempotency_key,
+            (already.whatsapp_msg_id or "")[:24],
+            existing_om.id,
         )
         return {
-            "message_id": recorded.id,
-            "whatsapp_message_id": reuse.whatsapp_msg_id,
+            "message_id": existing_om.id,
+            "whatsapp_message_id": already.whatsapp_msg_id,
             "dispatch_id": 0,
             "native_meow": True,
             "reused": True,
         }
+
+    effective_key = idempotency_key
+    if (
+        already is not None
+        and (already.status or "").strip().lower() == "sent"
+        and (already.body or "").strip() == (text or "").strip()
+        and existing_om is None
+    ):
+        effective_key = _force_fresh_idempotency_key(idempotency_key)
+        logger.warning(
+            "meow ghost reuse blocked (single) prospect_id=%s key=%s → fresh=%s",
+            prospect.id,
+            idempotency_key,
+            effective_key,
+        )
 
     to_jid = _digits_to_jid(to_digits)
     from app.services.whatsapp_humanize import note_person_sent, wait_before_other_person
@@ -619,12 +1121,23 @@ def deliver_sequence_whatsapp_touch_native(
         row=session,
         to=to_jid,
         body=text,
-        idempotency_key=idempotency_key,
+        idempotency_key=effective_key,
     )
     if meow_msg.status != "sent":
+        err = meow_msg.error or "WhatsApp nativo no confirmó el envío."
+        from app.services.whatsapp_meow_reconcile import (
+            meow_needs_qr_reconnect,
+            reconnect_detail_for_engine_error,
+        )
+
+        if meow_needs_qr_reconnect(err):
+            raise HTTPException(
+                status_code=409,
+                detail=reconnect_detail_for_engine_error(err),
+            )
         raise HTTPException(
             status_code=502,
-            detail=meow_msg.error or "WhatsApp nativo no confirmó el envío.",
+            detail=err,
         )
     expected_peer = _digits_to_jid(to_digits)
     if _normalize_meow_peer(meow_msg.peer) != _normalize_meow_peer(expected_peer):

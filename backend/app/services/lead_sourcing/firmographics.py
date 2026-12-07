@@ -533,13 +533,64 @@ _SIZE_RANGES: list[tuple[re.Pattern[str], tuple[int, int]]] = [
 ]
 
 
+def _parse_one_size_token(token: str) -> tuple[int, int] | None:
+    """Una sola banda (ej. ``51-100`` / ``1000+``). Primer match, sin falsos positivos cruzados."""
+    blob = (token or "").strip()
+    if not blob:
+        return None
+    for pattern, bounds in _SIZE_LABELS:
+        if pattern.search(blob):
+            return bounds
+    for pattern, bounds in _SIZE_RANGES:
+        if pattern.search(blob):
+            return bounds
+    nums = [int(x) for x in re.findall(r"\d+", blob.replace(",", ""))]
+    if len(nums) >= 2:
+        lo, hi = min(nums[0], nums[1]), max(nums[0], nums[1])
+        if lo > 0:
+            return (lo, hi)
+    elif len(nums) == 1 and nums[0] > 0:
+        n = nums[0]
+        if re.search(r"\+", blob):
+            return (n, _UNBOUNDED)
+        return (n, n)
+    return None
+
+
+def parse_all_size_bounds(company_size: str | None = None) -> list[tuple[int, int]]:
+    """Todas las bandas de un ICP multi-tamaño (ej. ``11–50, 51–200, 201–1000, 1000+``).
+
+    Parte por coma/separadores y parsea cada token: evita que ``51-100``
+    dispare el patrón ``1-10`` por substring.
+    """
+    blob = (company_size or "").strip()
+    if not blob:
+        return []
+    parts = [p.strip() for p in re.split(r"[,;/|]+", blob) if p.strip()]
+    if not parts:
+        return []
+    found: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for part in parts:
+        one = _parse_one_size_token(part)
+        if one is None or one in seen:
+            continue
+        seen.add(one)
+        found.append(one)
+    return found
+
+
 def parse_size_bounds(
     company_size: str | None = None,
     employee_count: int | None = None,
     *,
     prefer_count: bool = False,
 ) -> tuple[int, int] | None:
-    """Interpreta rangos UI / Explorar / labels. ``1000+`` es intervalo, no 1000 exacto."""
+    """Interpreta rangos UI / Explorar / labels. ``1000+`` es intervalo, no 1000 exacto.
+
+    Si el blob trae varias bandas ICP, unifica min–max (para overlap). Preferí
+    ``parse_all_size_bounds`` cuando hay que evaluar banda por banda.
+    """
     blob = (company_size or "").strip()
     count_bounds: tuple[int, int] | None = None
     if employee_count is not None:
@@ -551,27 +602,13 @@ def parse_size_bounds(
             count_bounds = None
     text_bounds: tuple[int, int] | None = None
     if blob:
-        for pattern, bounds in _SIZE_LABELS:
-            if pattern.search(blob):
-                text_bounds = bounds
-                break
-        if text_bounds is None:
-            for pattern, bounds in _SIZE_RANGES:
-                if pattern.search(blob):
-                    text_bounds = bounds
-                    break
-        if text_bounds is None:
-            nums = [int(x) for x in re.findall(r"\d+", blob.replace(",", ""))]
-            if len(nums) >= 2:
-                lo, hi = min(nums[0], nums[1]), max(nums[0], nums[1])
-                if lo > 0:
-                    text_bounds = (lo, hi)
-            elif len(nums) == 1 and nums[0] > 0:
-                n = nums[0]
-                if re.search(r"\+", blob):
-                    text_bounds = (n, _UNBOUNDED)
-                else:
-                    text_bounds = (n, n)
+        multi = parse_all_size_bounds(blob)
+        if len(multi) > 1:
+            lo = min(b[0] for b in multi)
+            hi = max(b[1] for b in multi)
+            text_bounds = (lo, hi)
+        elif len(multi) == 1:
+            text_bounds = multi[0]
     if prefer_count:
         return count_bounds or text_bounds
     return text_bounds or count_bounds
@@ -702,7 +739,24 @@ def _assess_industry(
     )
 
 
-def _industry_relation(campaign_industry: str, observed: str) -> DimAssessment:
+def _campaign_industry_labels(campaign_industry: str) -> list[str]:
+    """Labels individuales de un ICP multi-industria (coma / taxonomía Prospeo)."""
+    raw = (campaign_industry or "").strip()
+    if not raw:
+        return []
+    try:
+        from app.services.lead_sourcing.industry_aliases import parse_prospeo_industry_labels
+
+        labels = parse_prospeo_industry_labels(raw, limit=12)
+    except Exception:  # noqa: BLE001
+        labels = []
+    if labels:
+        return labels
+    parts = [p.strip() for p in re.split(r"[,;/|]+", raw) if p.strip()]
+    return parts or [raw]
+
+
+def _industry_relation_one(campaign_industry: str, observed: str) -> DimAssessment:
     icp_canon = resolve_industry_canon(campaign_industry)
     obs_canon = resolve_industry_canon(observed)
     if _norm(observed) == _norm(campaign_industry):
@@ -734,6 +788,35 @@ def _industry_relation(campaign_industry: str, observed: str) -> DimAssessment:
             observed=observed,
         )
     return DimAssessment(
+        status="contradictory",
+        reason="industria no alineada con el ICP",
+        observed=observed,
+    )
+
+
+def _industry_relation(campaign_industry: str, observed: str) -> DimAssessment:
+    """Compara industria observada vs ICP (soporta varias industrias en el ICP)."""
+    labels = _campaign_industry_labels(campaign_industry)
+    if len(labels) <= 1:
+        return _industry_relation_one(labels[0] if labels else campaign_industry, observed)
+
+    # Multi-ICP: quedarse con la mejor coincidencia (exact > equivalent > similar > contradict).
+    rank = {
+        "exact": 0,
+        "equivalent": 1,
+        "similar": 2,
+        "contradictory": 3,
+        "incomplete": 4,
+        "review": 5,
+    }
+    best: DimAssessment | None = None
+    for lab in labels:
+        rel = _industry_relation_one(lab, observed)
+        if rel.status == "exact":
+            return rel
+        if best is None or rank.get(rel.status or "", 9) < rank.get(best.status or "", 9):
+            best = rel
+    return best or DimAssessment(
         status="contradictory",
         reason="industria no alineada con el ICP",
         observed=observed,

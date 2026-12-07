@@ -148,6 +148,26 @@ def deliver_sequence_email_touch_via_gmail(
             existing = find_confirmed_sequence_gmail_message(
                 db, prospect_id=int(prospect.id), campaign_id=int(campaign.id), day=int(day)
             )
+            # Día 1: también cuenta el blast «primer contacto automático Nexus»
+            # (otro prefijo de historial) para no mandar dos veces el primer toque.
+            if existing is None and int(day) == 1:
+                from app.services.operational_safety import prospect_has_confirmed_gmail_outbound
+                from app.models.outreach import OutreachMessage
+                from sqlalchemy import select
+
+                if prospect_has_confirmed_gmail_outbound(db, int(prospect.id)):
+                    existing = db.scalars(
+                        select(OutreachMessage)
+                        .where(
+                            OutreachMessage.prospect_id == int(prospect.id),
+                            OutreachMessage.campaign_id == int(campaign.id),
+                            OutreachMessage.direction == "outbound",
+                            OutreachMessage.channel == "email",
+                            OutreachMessage.gmail_message_id.isnot(None),
+                            OutreachMessage.gmail_message_id != "",
+                        )
+                        .order_by(OutreachMessage.id.desc())
+                    ).first()
             if existing is not None:
                 gid = (existing.gmail_message_id or "").strip()
                 return {

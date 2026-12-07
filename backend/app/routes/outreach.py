@@ -403,7 +403,9 @@ def get_campaign_outreach(
                 progress_note = msg
                 break
 
-    activity_log = log if isinstance(log, list) else None
+    from app.services.multichannel_sequence import dedupe_outreach_activity_log
+
+    activity_log = dedupe_outreach_activity_log(log) if isinstance(log, list) else None
     return OutreachCampaignRead(
         sequence=_sequence_read_for_campaign(db, campaign_id),
         stats=_stats_for_campaign(db, campaign_id),

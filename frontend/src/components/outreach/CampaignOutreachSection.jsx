@@ -330,9 +330,23 @@ function buildUnifiedFeed(campaign, outreach, prospects, liveActivityLog = null)
   }
   items.sort((a, b) => new Date(b.at) - new Date(a.at))
   const seen = new Set()
+  const singletonKinds = new Set([
+    'linkedin_suggested',
+    'linkedin_connect_suggested',
+    'whatsapp_draft',
+    'whatsapp_suggested',
+  ])
   const deduped = []
   for (const it of items) {
-    const k = `${String(it.at).slice(0, 19)}|${(it.text || '').slice(0, 100)}`
+    const textKey = String(it.text || '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 160)
+    // Un solo aviso “sugerido/listo” por prospecto (re-generaciones no spamean el live).
+    const k = singletonKinds.has(it.kind)
+      ? `${it.kind}|${textKey}`
+      : `${String(it.at).slice(0, 19)}|${textKey.slice(0, 100)}`
     if (seen.has(k)) {
       continue
     }
@@ -1035,8 +1049,7 @@ export function CampaignOutreachSection({
           ? {
               channel: 'email',
               code: 'gmail_disconnected',
-              error:
-                'Gmail del vendedor no está conectado. Andá a Integraciones y reconectá tu cuenta Google.',
+              error: 'Google está desconectado. Conectalo de nuevo en Integraciones.',
               action: 'reconnect_gmail',
             }
           : linkedinStallLocal
@@ -1121,6 +1134,33 @@ export function CampaignOutreachSection({
     }, 8_000)
     return () => clearInterval(id)
   }, [running, freeze, campaignId, activationNote, load])
+
+  // Si el día 1 ya arrancó (secuencia / mail / cola), no dejar el aviso «Preparando…» pegado.
+  useEffect(() => {
+    if (!activationNote || !/segundo plano|preparando outreach/i.test(activationNote)) {
+      return
+    }
+    const anyStarted = list.some(
+      (p) =>
+        p?.sequence_started_at ||
+        p?.linkedin_assisted_draft ||
+        p?.whatsapp_assisted_draft ||
+        ['contactado', 'en_curso', 'respondieron'].includes(
+          String(p?.sequence_group || p?.status || '').toLowerCase(),
+        ),
+    )
+    const liveDone = (outreach?.outreach_activity_log || []).some((row) => {
+      const msg = String(row?.message || '')
+      const kind = String(row?.kind || '')
+      return (
+        /día 1 listo|en cola|contactado|enviado|gmail|outreach día 1/i.test(msg) ||
+        ['linkedin_suggested', 'whatsapp_draft', 'linkedin_sent'].includes(kind)
+      )
+    })
+    if (anyStarted || liveDone) {
+      setActivationNote(null)
+    }
+  }, [activationNote, list, outreach?.outreach_activity_log])
 
   function formatActivationResult(res) {
     const drafts = Number(res?.drafts) || 0
@@ -2409,6 +2449,19 @@ async function handleAbrirWhatsAppWeb(task) {
             {(() => {
               const ch = String(effectiveSequenceBlock.channel || '')
               const code = String(effectiveSequenceBlock.code || '')
+              {
+                const err = String(effectiveSequenceBlock.error || '').toLowerCase()
+                if (
+                  code === 'gmail_disconnected' ||
+                  err.includes('invalid_grant') ||
+                  (err.includes('google') &&
+                    (err.includes('desconect') ||
+                      err.includes('revoc') ||
+                      err.includes('conect')))
+                ) {
+                  return 'Google desconectado'
+                }
+              }
               if (code === 'extension_not_installed' && ch === 'whatsapp') {
                 return 'WhatsApp: falta la extensión'
               }
@@ -2434,21 +2487,45 @@ async function handleAbrirWhatsAppWeb(task) {
               return label ? `Secuencia en espera · ${label}` : 'Secuencia en espera'
             })()}
           </p>
-          <p className="mt-1 leading-relaxed">{effectiveSequenceBlock.error}</p>
+          <p className="mt-1 leading-relaxed">
+            {(() => {
+              const code = String(effectiveSequenceBlock.code || '')
+              const err = String(effectiveSequenceBlock.error || '')
+              const low = err.toLowerCase()
+              if (
+                code === 'gmail_disconnected' ||
+                low.includes('invalid_grant') ||
+                low.includes('revoc') ||
+                (low.includes('google') && low.includes('conect'))
+              ) {
+                return 'Google está desconectado. Conectalo de nuevo en Integraciones.'
+              }
+              return err
+            })()}
+          </p>
           {liProbeHint && effectiveSequenceBlock.channel === 'linkedin' ? (
             <p className="mt-1 text-xs text-amber-900/90">{liProbeHint}</p>
           ) : null}
           <p className="mt-1 text-xs text-amber-900/80">
-            {String(effectiveSequenceBlock.code || '') === 'extension_not_installed' &&
-            effectiveSequenceBlock.channel === 'whatsapp'
-              ? 'Instalá o reactivá la extensión Nexus (Chrome Web Store) y recargá esta página.'
-              : String(effectiveSequenceBlock.code || '').includes('extension') &&
-                  effectiveSequenceBlock.channel === 'linkedin' &&
-                  !LI_SAFE_NO_PROFILE_PROBE
-                ? 'Dejá LinkedIn abierto en la misma Chrome con la extensión Nexus.'
-                : String(effectiveSequenceBlock.code || '').includes('extension')
-                  ? 'Instalá o reactivá la extensión Nexus y recargá esta página.'
-                  : 'Reconectá la integración/extensión para continuar.'}
+            {String(effectiveSequenceBlock.code || '') === 'gmail_disconnected' ||
+            String(effectiveSequenceBlock.error || '')
+              .toLowerCase()
+              .includes('invalid_grant') ||
+            (String(effectiveSequenceBlock.channel || '') === 'email' &&
+              /google|gmail|revoc/.test(
+                String(effectiveSequenceBlock.error || '').toLowerCase(),
+              ))
+              ? 'Sin Google conectado no se pueden enviar emails de la secuencia.'
+              : String(effectiveSequenceBlock.code || '') === 'extension_not_installed' &&
+                  effectiveSequenceBlock.channel === 'whatsapp'
+                ? 'Instalá o reactivá la extensión Nexus (Chrome Web Store) y recargá esta página.'
+                : String(effectiveSequenceBlock.code || '').includes('extension') &&
+                    effectiveSequenceBlock.channel === 'linkedin' &&
+                    !LI_SAFE_NO_PROFILE_PROBE
+                  ? 'Dejá LinkedIn abierto en la misma Chrome con la extensión Nexus.'
+                  : String(effectiveSequenceBlock.code || '').includes('extension')
+                    ? 'Instalá o reactivá la extensión Nexus y recargá esta página.'
+                    : 'Reconectá la integración/extensión para continuar.'}
           </p>
           {liVerifying > 0 ? (
             <p className="mt-2 text-xs font-medium text-amber-950">

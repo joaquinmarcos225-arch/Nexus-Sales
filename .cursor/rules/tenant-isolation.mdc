@@ -8,9 +8,11 @@ Cada `company_id` es un mundo cerrado. **Nunca** mezclar datos entre clientes (C
 - “Clonar y olvidar”: si se mueve un usuario/campaña a otra empresa, el original en la empresa vieja se desactiva o se borra; no quedar huérfano visible.
 - Top-ups / créditos inventados sin sustento de proveedores o sin descontar de quien fondea.
 - Listar o mutar por `seller_id` / email sin chequear `company_id` del actor.
+- **Pitch cruzado:** vender Nexus (u otro producto) en mensajes de un cliente que no lo tiene en su **Producto**. El copy outbound solo puede usar `name` / `description` / `value_proposition` del producto de esa campaña. Si no está en esa ficha, el sistema lo desconoce.
 
 ## Qué es obligatorio
 
 - Toda query de producto / campaña / prospecto / créditos filtra por `company_id` del usuario autenticado (o path `/companies/{id}/…` autorizado).
 - Tras migrar tenant: verificar productos, campañas, prospectos, allocations y que no queden cruces (`product.company_id == campaign.company_id == prospect.company_id`).
 - Tests o script de sanity si se toca alta/migración de cliente.
+- Generación de mensajes: anclar valor al Producto de la campaña; nunca plantillas genéricas de Nexus sobre otro producto.

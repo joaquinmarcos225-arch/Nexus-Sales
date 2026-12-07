@@ -124,10 +124,14 @@ def _mark_provider_token_invalid(
     company_id: int,
     user_id: int,
     provider: IntegrationProvider,
+    force: bool = False,
 ) -> None:
     """
-    Solo marcar error cuando el refresh está realmente muerto (invalid_grant).
-    Si todavía hay refresh, NO desconectar: la automatización puede recuperarse.
+    Marca la cuenta en error.
+
+    Por defecto, si todavía hay refresh_token, no desconecta (401 temporal
+    suele recuperarse). Con force=True (invalid_grant / revocado) sí marca
+    error aunque quede el blob de refresh muerto.
     """
     row = db.scalars(
         select(ConnectedAccount).where(
@@ -138,7 +142,7 @@ def _mark_provider_token_invalid(
     ).first()
     if row is None:
         return
-    if _has_refresh(row):
+    if _has_refresh(row) and not force:
         logger.warning(
             "Google %s HTTP invalid pero hay refresh_token — no se marca error "
             "(company_id=%s user_id=%s)",
@@ -147,15 +151,23 @@ def _mark_provider_token_invalid(
             user_id,
         )
         return
-    if row.status == IntegrationStatus.connected.value:
+    if row.status != IntegrationStatus.error.value:
         row.status = IntegrationStatus.error.value
 
 
 def _is_hard_revoke_error(err: str | None) -> bool:
+    """True si el refresh está muerto (no alcanza reintentar: hay que OAuth de nuevo)."""
     if not err:
         return False
     low = err.lower()
-    return "invalid_grant" in low or "revoc" in low
+    return bool(
+        "invalid_grant" in low
+        or "revoc" in low
+        or "expired or revoked" in low
+        or "token has been expired" in low
+        or ("google" in low and "desconect" in low)
+        or ("gmail" in low and "desconect" in low)
+    )
 
 
 def _get_access_with_refresh(
@@ -271,32 +283,39 @@ def verify_google_integrations(
         err = token_err or "No se pudo obtener un token válido de Google."
         hard_revoke = _is_hard_revoke_error(err)
         has_refresh = bool(_get_refresh_token(db, company_id, user_id))
-        # Solo "reconnect" si Google revocó el refresh de verdad.
+        # Refresh blob presente ≠ usable: invalid_grant exige OAuth de nuevo.
         needs_reconnect = hard_revoke or not has_refresh
-        if gmail["connected"]:
+        if gmail["connected"] or hard_revoke:
             gmail["api_error"] = err
             gmail["requires_reconnect"] = needs_reconnect
+            gmail["connected"] = False if needs_reconnect else gmail["connected"]
             gmail["effective_status"] = (
                 STATUS_RECONNECT_REQUIRED if needs_reconnect else STATUS_ERROR
             )
-            if hard_revoke and not has_refresh:
+            if hard_revoke:
                 _mark_provider_token_invalid(
-                    db, company_id=company_id, user_id=user_id, provider=IntegrationProvider.gmail
+                    db,
+                    company_id=company_id,
+                    user_id=user_id,
+                    provider=IntegrationProvider.gmail,
+                    force=True,
                 )
-        if calendar["connected"]:
+        if calendar["connected"] or hard_revoke:
             calendar["api_error"] = err
             calendar["requires_reconnect"] = needs_reconnect
+            calendar["connected"] = False if needs_reconnect else calendar["connected"]
             calendar["effective_status"] = (
                 STATUS_RECONNECT_REQUIRED if needs_reconnect else STATUS_ERROR
             )
-            if hard_revoke and not has_refresh:
+            if hard_revoke:
                 _mark_provider_token_invalid(
                     db,
                     company_id=company_id,
                     user_id=user_id,
                     provider=IntegrationProvider.google_calendar,
+                    force=True,
                 )
-        if hard_revoke and not has_refresh:
+        if hard_revoke or needs_reconnect:
             db.commit()
         return {
             "oauth_configured": oauth_configured,

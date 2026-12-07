@@ -1,10 +1,22 @@
 """Meow inbound → auto-reply nativo (sin Cloud API)."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from app.models.enums import InboundReplyMode
 from app.services.whatsapp_inbound_auto_reply import deliver_whatsapp_auto_reply_for_inbound
+
+
+def _brain_reply(body: str = "Gracias, te cuento en breve."):
+    return SimpleNamespace(
+        action="reply",
+        reply_body=body,
+        should_skip=False,
+        skip_reason=None,
+        used_agent=False,
+        agent_trace=[],
+    )
 
 
 def _campaign(**kwargs):
@@ -34,6 +46,8 @@ def _prospect(**kwargs):
         interest_level="high",
         whatsapp_assisted_draft=None,
         sequence_paused=True,
+        sequence_started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        meeting_scheduling_state=None,
     )
     base.update(kwargs)
     return SimpleNamespace(**base)
@@ -210,8 +224,17 @@ def test_meow_auto_reply_schedules_human_wait(monkeypatch):
         "app.services.whatsapp_inbound_auto_reply.iar.get_auto_reply_receipt",
         return_value=None,
     ), patch(
-        "app.services.whatsapp_inbound_auto_reply._compose_reply",
-        return_value="Gracias, te cuento en breve.",
+        "app.services.whatsapp_inbound_auto_reply._outbound_auto_reply_exists",
+        return_value=False,
+    ), patch(
+        "app.services.whatsapp_inbound_auto_reply.load_whatsapp_inbound_window",
+        return_value="",
+    ), patch(
+        "app.services.inbound_reply_limits.sequence_ai_reply_cap_reached",
+        return_value=(False, 0, 10),
+    ), patch(
+        "app.services.nexus_brain.run_inbound_brain_turn",
+        return_value=_brain_reply(),
     ), patch(
         "app.services.whatsapp_inbound_auto_reply.iar.should_force_draft_only",
         return_value=False,
@@ -257,8 +280,17 @@ def test_meow_auto_reply_sends_when_worker_due(monkeypatch):
         "app.services.whatsapp_inbound_auto_reply.iar.get_auto_reply_receipt",
         return_value=None,
     ), patch(
-        "app.services.whatsapp_inbound_auto_reply._compose_reply",
-        return_value="Gracias, te cuento en breve.",
+        "app.services.whatsapp_inbound_auto_reply._outbound_auto_reply_exists",
+        return_value=False,
+    ), patch(
+        "app.services.whatsapp_inbound_auto_reply.load_whatsapp_inbound_window",
+        return_value="",
+    ), patch(
+        "app.services.inbound_reply_limits.sequence_ai_reply_cap_reached",
+        return_value=(False, 0, 10),
+    ), patch(
+        "app.services.nexus_brain.run_inbound_brain_turn",
+        return_value=_brain_reply(),
     ), patch(
         "app.services.whatsapp_inbound_auto_reply.iar.should_force_draft_only",
         return_value=False,
@@ -346,8 +378,17 @@ def test_meow_inbound_default_enqueues_draft_not_auto_send(monkeypatch):
         "app.services.whatsapp_inbound_auto_reply.iar.get_auto_reply_receipt",
         return_value=None,
     ), patch(
-        "app.services.whatsapp_inbound_auto_reply._compose_reply",
-        return_value="Gracias, te cuento en breve.",
+        "app.services.whatsapp_inbound_auto_reply._outbound_auto_reply_exists",
+        return_value=False,
+    ), patch(
+        "app.services.whatsapp_inbound_auto_reply.load_whatsapp_inbound_window",
+        return_value="",
+    ), patch(
+        "app.services.inbound_reply_limits.sequence_ai_reply_cap_reached",
+        return_value=(False, 0, 10),
+    ), patch(
+        "app.services.nexus_brain.run_inbound_brain_turn",
+        return_value=_brain_reply(),
     ), patch(
         "app.services.whatsapp_inbound_auto_reply.iar.should_force_draft_only",
         return_value=False,

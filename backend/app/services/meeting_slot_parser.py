@@ -80,6 +80,45 @@ _DAY_NUMBER_RE = re.compile(
 )
 
 
+_TIME_ANCHOR_RE = re.compile(
+    r"\ba\s+las\b"
+    r"|\b(?:[01]?\d|2[0-3])\s*(?:[:.]\d{2})\b"
+    r"|\b(?:[01]?\d|2[0-3])\s*(?:hs|hrs|h|am|pm)\b"
+    r"|\b(?:[01]?\d|2[0-3])(?:hs|hrs|h|am|pm)\b",
+    re.I,
+)
+
+
+def _has_explicit_time_anchor(norm: str) -> bool:
+    """Hora de reunión con marcador claro (no un dígito suelto tipo teléfono o CUIT)."""
+    return bool(_TIME_ANCHOR_RE.search(norm))
+
+
+def inbound_is_contact_or_data_only(text: str | None) -> bool:
+    """Teléfono, CUIT u otro dato: solo dígitos y separadores."""
+    source = strip_email_reply_quotes(text or "").strip()
+    if not source:
+        return False
+    compact = re.sub(r"[\s\-\+\.\,\;\(\)]+", "", source)
+    if not compact.isdigit():
+        return False
+    return len(compact) >= 6
+
+
+def inbound_lacks_scheduling_content(text: str | None) -> bool:
+    """Mensaje sin evidencia de coordinar reunión (números sueltos o datos de contacto)."""
+    source = strip_email_reply_quotes(text or "").strip()
+    if not source:
+        return True
+    if inbound_is_contact_or_data_only(source):
+        return True
+    folded = fold_accents(normalize_inbound_text_for_classification(source))
+    compact = re.sub(r"[\s\-\+\.\,\;\(\)]+", "", folded)
+    if compact.isdigit() and len(compact) <= 3:
+        return True
+    return False
+
+
 def _parse_hour(norm: str) -> int | None:
     # «a 15 minutos» es una duración, no las 15:00.
     norm = _DURATION_MENTION_RE.sub(" ", norm)
@@ -92,14 +131,15 @@ def _parse_hour(norm: str) -> int | None:
         (2, r"\b(\d{1,2})\s*(?:[:.]\s*(\d{2}))?\s*(hs|hrs|h|am|pm)\b"),
         (2, r"\b(\d{1,2})(hs|hrs|h)\b"),
         (3, r"\ba las\s+(\d{1,2})(?:\s*(?:[:.]\s*(\d{2}))?\s*(hs|hrs|h|am|pm)?)?\b"),
-        (1, r"\b(\d{1,2})\s*(?:[:.]\s*(\d{2}))?\s*(hs|hrs|h|am|pm)?\b"),
+        (1, r"\b(\d{1,2})\s*(?:[:.]\s*(\d{2}))\s*(?:hs|hrs|h|am|pm)?\b"),
     )
     best: tuple[int, int, re.Match[str]] | None = None
     for priority, pattern in patterns:
         for m in re.finditer(pattern, norm):
             pos = m.start()
-            if best is None or priority > best[0] or (priority == best[0] and pos < best[1]):
-                best = (priority, pos, m)
+            end = m.end()
+            if best is None or end > best[0] or (end == best[0] and priority > best[1]):
+                best = (end, priority, m)
     if best is None:
         return None
     m = best[2]
@@ -130,6 +170,74 @@ def prospect_proposed_meeting_slot(text: str | None) -> bool:
     return parse_meeting_slot(text) is not None
 
 
+_MONTH_NAMES = {
+    "enero": 1,
+    "febrero": 2,
+    "marzo": 3,
+    "abril": 4,
+    "mayo": 5,
+    "junio": 6,
+    "julio": 7,
+    "agosto": 8,
+    "septiembre": 9,
+    "setiembre": 9,
+    "octubre": 10,
+    "noviembre": 11,
+    "diciembre": 12,
+}
+
+
+def _parse_explicit_calendar_date(norm: str, base: datetime) -> datetime | None:
+    """
+    Fecha absoluta: «2/12», «02/12/2026», «2 de diciembre».
+    Prioridad sobre weekday suelto («miércoles 2/12» → 2 de diciembre, no el miércoles próximo).
+    """
+    m = re.search(
+        r"\b(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?\b",
+        norm,
+    )
+    if m:
+        day_n = int(m.group(1))
+        month_n = int(m.group(2))
+        year_n = int(m.group(3)) if m.group(3) else None
+        if year_n is not None and year_n < 100:
+            year_n += 2000
+        return _calendar_date_on_or_after(base, day=day_n, month=month_n, year=year_n)
+
+    m = re.search(
+        r"\b(\d{1,2})\s+de\s+("
+        + "|".join(_MONTH_NAMES.keys())
+        + r")(?:\s+de\s+(\d{4}))?\b",
+        norm,
+    )
+    if m:
+        day_n = int(m.group(1))
+        month_n = _MONTH_NAMES[m.group(2)]
+        year_n = int(m.group(3)) if m.group(3) else None
+        return _calendar_date_on_or_after(base, day=day_n, month=month_n, year=year_n)
+    return None
+
+
+def _calendar_date_on_or_after(
+    base: datetime, *, day: int, month: int, year: int | None
+) -> datetime | None:
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    years: list[int]
+    if year is not None:
+        years = [year]
+    else:
+        years = [base.year, base.year + 1]
+    for y in years:
+        try:
+            candidate = base.replace(year=y, month=month, day=day, hour=0, minute=0)
+        except ValueError:
+            continue
+        if year is not None or candidate.date() >= base.date():
+            return candidate
+    return None
+
+
 def _has_explicit_day(norm: str, text: str | None) -> bool:
     if "pasado manana" in norm or "pasado mañana" in (text or "").lower():
         return True
@@ -139,7 +247,32 @@ def _has_explicit_day(norm: str, text: str | None) -> bool:
         return True
     if "proxima semana" in norm or "semana que viene" in norm:
         return True
+    if re.search(r"\b\d{1,2}\s*/\s*\d{1,2}(?:\s*/\s*\d{2,4})?\b", norm):
+        return True
+    if re.search(
+        r"\b\d{1,2}\s+de\s+(?:" + "|".join(_MONTH_NAMES.keys()) + r")\b",
+        norm,
+    ):
+        return True
     return any(re.search(rf"\b{name}\b", norm) for name in _WEEKDAYS)
+
+
+def _explicit_next_occurrence_marker(norm: str) -> bool:
+    """«martes que viene», «próximo jueves», «la semana que viene»."""
+    if "proxima semana" in norm or "semana que viene" in norm:
+        return True
+    if re.search(
+        r"\b(?:proxima|proximo|siguiente)\s+(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b",
+        norm,
+    ):
+        return True
+    if re.search(
+        r"\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)\s+"
+        r"(?:que\s+viene|proximo|proxima|siguiente)\b",
+        norm,
+    ):
+        return True
+    return False
 
 
 def _resolve_day_anchor(norm: str, text: str | None, base: datetime) -> datetime:
@@ -149,9 +282,17 @@ def _resolve_day_anchor(norm: str, text: str | None, base: datetime) -> datetime
         return base
     if "manana" in norm or "mañana" in (text or "").lower():
         return base + timedelta(days=1)
+    # Fecha calendario antes que weekday: «miércoles 2/12» ≠ próximo miércoles.
+    dated = _parse_explicit_calendar_date(norm, base)
+    if dated is not None:
+        return dated
     for name, wd in _WEEKDAYS.items():
         if re.search(rf"\b{name}\b", norm):
-            return _next_weekday(base, wd)
+            day = _next_weekday(base, wd)
+            # Hoy es martes y dice «martes que viene» → próxima semana, no hoy.
+            if day.date() == base.date() and _explicit_next_occurrence_marker(norm):
+                day = day + timedelta(days=7)
+            return day
     return base
 
 
@@ -549,6 +690,12 @@ def parse_meeting_slot(
 
     hour, minute = divmod(minutes, 60)
     explicit_day = _has_explicit_day(norm, text)
+    if (
+        not explicit_day
+        and not _has_explicit_time_anchor(norm)
+        and not (context_meeting_at is not None and _inherits_context_day(norm))
+    ):
+        return None
 
     if not explicit_day and context_meeting_at is not None and _inherits_context_day(norm):
         ctx = context_meeting_at.astimezone(tz)
@@ -559,11 +706,16 @@ def parse_meeting_slot(
 
     candidate = target.replace(hour=hour, minute=minute)
     min_notice = base + timedelta(hours=1)
+    weekday_named = any(re.search(rf"\b{name}\b", norm) for name in _WEEKDAYS)
     if candidate <= base:
         if "proxima semana" in norm or "semana que viene" in norm:
             candidate += timedelta(days=7)
         elif re.search(r"\bhoy\b", norm) or "dia de hoy" in norm:
+            # «Hoy a las 10» con la hora ya pasada: no inventar otro día.
             return None
+        elif target.date() == base.date() and weekday_named:
+            # «Martes a las 10» un martes a la tarde → próximo martes (no fallar en silencio).
+            candidate += timedelta(days=7)
         elif target.date() == base.date():
             return None
         else:

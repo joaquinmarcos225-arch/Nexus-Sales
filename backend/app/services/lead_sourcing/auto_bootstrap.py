@@ -41,14 +41,15 @@ def _persist_prospect(db: Session, campaign: Campaign, payload):
     return prospect
 
 
-def _importable_external_ids(db: Session, campaign: Campaign) -> list[str]:
+def _importable_external_ids(db: Session, campaign: Campaign, *, max_slots: int | None = None) -> list[str]:
     from app.services.lead_sourcing.contact_identity import (
         is_pipeline_contact,
         is_pipeline_generic_contact,
     )
     from app.services.lead_sourcing.icp_import_gate import icp_lead_rank_key
     from app.services.lead_sourcing.prospecting_lead import (
-        is_prospecting_importable_for_campaign,
+        is_prospecting_importable_for_touch,
+        ordered_sequence_touch_channels,
     )
     from app.services.prospect_ingestion import (
         find_duplicate_in_company,
@@ -70,27 +71,22 @@ def _importable_external_ids(db: Session, campaign: Campaign) -> list[str]:
     from app.services.prospect_in_use import build_in_use_index
 
     in_use = build_in_use_index(db, int(campaign.company_id), exclude_campaign_id=campaign.id)
-    ranked: list[tuple[tuple[int, int, int, int], str]] = []
-    for person in people:
+    touches = ordered_sequence_touch_channels(campaign)
+    if not touches:
+        touches = [(1, "email")]
+
+    def _base_ok(person: Any) -> bool:
         eid = (person.external_id or "").strip()
         if not eid or eid in existing:
-            continue
-        # Otra campaña corriendo de la empresa ya le escribe a alguien de esa empresa prospecto.
+            return False
         if in_use.company_match(
             company_domain=getattr(person, "company_domain", None) or getattr(person, "company_website", None),
             company_name=getattr(person, "company_name", None),
             email=getattr(person, "email", None),
         ) is not None:
-            continue
+            return False
         if not is_pipeline_contact(person) and not is_pipeline_generic_contact(person):
-            continue
-        if not is_prospecting_importable_for_campaign(
-            person, campaign, fit_threshold=row.fit_threshold
-        ):
-            continue
-        if not (person.linkedin_url or person.email):
-            continue
-        # Ya está en otra campaña de la misma empresa → no cuenta como importable.
+            return False
         if find_duplicate_in_company(
             db,
             company_id=int(campaign.company_id),
@@ -99,17 +95,37 @@ def _importable_external_ids(db: Session, campaign: Campaign) -> list[str]:
             phone=getattr(person, "phone", None),
             whatsapp=getattr(person, "whatsapp", None),
         ) is not None:
-            continue
-        ranked.append((icp_lead_rank_key(person, campaign), eid))
-    # Mail+celular verificados → uno solo → ninguno; dentro de cada grupo, mejor ICP.
-    ranked.sort(key=lambda x: x[0])
-    return [eid for _, eid in ranked]
+            return False
+        return True
+
+    picked: list[str] = []
+    used: set[str] = set()
+    limit = int(max_slots) if max_slots is not None and int(max_slots) > 0 else None
+
+    for _day, channel in touches:
+        ranked: list[tuple[tuple[int, ...], str]] = []
+        for person in people:
+            eid = (person.external_id or "").strip()
+            if eid in used or not _base_ok(person):
+                continue
+            if not is_prospecting_importable_for_touch(
+                person, campaign, channel, fit_threshold=row.fit_threshold
+            ):
+                continue
+            ranked.append((icp_lead_rank_key(person, campaign), eid))
+        ranked.sort(key=lambda x: x[0])
+        for _, eid in ranked:
+            picked.append(eid)
+            used.add(eid)
+            if limit is not None and len(picked) >= limit:
+                return picked
+    return picked
 
 
 def _import_batch(db: Session, campaign: Campaign, max_slots: int) -> dict[str, Any]:
     if max_slots <= 0:
         return {"imported": 0, "skipped_duplicates": 0, "errors": [], "prospect_ids": []}
-    external_ids = _importable_external_ids(db, campaign)[:max_slots]
+    external_ids = _importable_external_ids(db, campaign, max_slots=max_slots)
     if not external_ids:
         return {"imported": 0, "skipped_duplicates": 0, "errors": [], "prospect_ids": []}
     import_result = ls_service.import_people(
@@ -278,8 +294,28 @@ def _run_mvp_pipeline(db: Session, campaign: Campaign, *, remaining_slots: int =
             n_companies = _pipeline_company_count(db, int(campaign.id))
             row = store.get_or_create(db, int(campaign.id))
             meta = store.load_meta(row)
+            importable = len(_importable_external_ids(db, campaign))
             force_full = bool(meta.get("quota_force_full"))
-            if force_full and not brave_quota_exhausted():
+            # Sin empresas / sin importables cerca del cupo: full vacío no completa (29/30).
+            if (
+                campaign_has_role
+                and importable == 0
+                and need > 0
+                and (n_companies <= 0 or need <= 3)
+            ):
+                if need <= 5:
+                    meta["near_quota_role_fallback"] = True
+                    store.save_meta(row, meta)
+                    db.flush()
+                step = "people_direct"
+                _logger.info(
+                    "[auto-bootstrap] campaign=%s no importables "
+                    "(companies=%s need=%s) → people_direct",
+                    campaign.id,
+                    n_companies,
+                    need,
+                )
+            elif force_full and not brave_quota_exhausted():
                 step = "full"
             elif force_full and brave_quota_exhausted() and campaign_has_role:
                 step = "people_direct"
@@ -292,7 +328,6 @@ def _run_mvp_pipeline(db: Session, campaign: Campaign, *, remaining_slots: int =
                             searchable += 1
                 except Exception:  # noqa: BLE001
                     searchable = 0
-                importable = len(_importable_external_ids(db, campaign))
                 # Pool muerto: sin importables y pocas empresas con dominio → buscar más empresas.
                 pool_dead = importable == 0 and (
                     searchable < max(3, need) or snap.get("lote_done") or not snap.get("has_more")
@@ -302,6 +337,8 @@ def _run_mvp_pipeline(db: Session, campaign: Campaign, *, remaining_slots: int =
                         step = "people_direct"
                     elif should_block_quota_force_full(db, int(campaign.id)):
                         step = "people_direct" if campaign_has_role else "enrich"
+                    elif need <= 3 and campaign_has_role:
+                        step = "people_direct"
                     else:
                         step = "full"
                         meta["quota_force_full"] = True
@@ -566,8 +603,16 @@ def auto_source_and_import_until_quota(
         people_grew = after_people > before_people
         if imported_now <= 0 and not grew and not enrich_moved and not people_grew:
             empty_streak += 1
-            # Bajo cupo: seguir más rondas antes de ceder (el tick/background reintenta).
-            streak_cap = 3 if _remaining_slots() > 0 else 2
+            # Cerca del cupo: más rondas (1 restante ≠ rendirse tras 3 pases vacíos).
+            rem = _remaining_slots()
+            if rem <= 0:
+                streak_cap = 2
+            elif rem <= 2:
+                streak_cap = max(5, passes_limit)
+            elif rem <= 5:
+                streak_cap = 4
+            else:
+                streak_cap = 3
             if empty_streak >= streak_cap:
                 break
         else:
@@ -605,6 +650,7 @@ def auto_source_and_import_until_quota(
         campaign.id,
         imported=total_imported,
         pipeline_runs=pipeline_runs,
+        remaining_slots=max(0, target - found_after),
     )
     try:
         db.commit()
@@ -623,6 +669,7 @@ def auto_source_and_import_until_quota(
     elif found_after < target:
         # Distinguir: sin candidatos vs todos ya estánen en otra campaña de la empresa.
         company_dupes = 0
+        already_here = 0
         try:
             from app.services.prospect_ingestion import (
                 find_duplicate_in_company,
@@ -631,28 +678,74 @@ def auto_source_and_import_until_quota(
 
             row = store.get_or_create(db, campaign.id)
             for person in store.load_people(row) or []:
-                if find_duplicate_in_company(
+                dup = find_duplicate_in_company(
                     db,
                     company_id=int(campaign.company_id),
                     linkedin_url=normalize_linkedin_url(person.linkedin_url),
                     email=person.email,
                     phone=getattr(person, "phone", None),
                     whatsapp=getattr(person, "whatsapp", None),
-                ) is not None:
+                )
+                if dup is None:
+                    continue
+                if int(getattr(dup, "campaign_id", 0) or 0) == int(campaign.id):
+                    already_here += 1
+                else:
                     company_dupes += 1
         except Exception:  # noqa: BLE001
             company_dupes = 0
+            already_here = 0
         if company_dupes > 0:
             msg = (
                 f"Búsqueda ICP hecha; {found_after} de {target} encontrados. "
-                f"{company_dupes} contacto(s) del pipeline ya estánen en otra campaña "
+                f"{company_dupes} contacto(s) del pipeline ya están en otra campaña "
                 "de la empresa — Nexus sigue buscando personas nuevas."
             )
-        else:
+        elif already_here > 0 and found_after < target:
             msg = (
                 f"Búsqueda ICP hecha; {found_after} de {target} encontrados. "
-                "No hay más contactos con email o LinkedIn listos para importar."
+                "Nexus sigue buscando personas nuevas para completar el cupo."
             )
+        else:
+            # No mentir con «email o LinkedIn»: a menudo search dio 0 hits (ICP/región).
+            raw_hits = None
+            last_err = None
+            try:
+                row = store.get_or_create(db, campaign.id)
+                meta = row.meta_json if isinstance(row.meta_json, dict) else {}
+                last_err = (meta.get("last_error") or "").strip() or None
+                diag = meta.get("role_first_search_diag")
+                if isinstance(diag, dict):
+                    raw_hits = diag.get("raw_hits")
+                    if raw_hits is None:
+                        exact = diag.get("exact_search") if isinstance(diag.get("exact_search"), dict) else {}
+                        equiv = (
+                            diag.get("equivalent_search")
+                            if isinstance(diag.get("equivalent_search"), dict)
+                            else {}
+                        )
+                        parts = [exact.get("raw_hits"), equiv.get("raw_hits")]
+                        nums = [int(x) for x in parts if x is not None]
+                        raw_hits = sum(nums) if nums else None
+            except Exception:  # noqa: BLE001
+                raw_hits = None
+                last_err = None
+            if raw_hits == 0:
+                msg = (
+                    f"Búsqueda ICP hecha; {found_after} de {target} encontrados. "
+                    "Nexus no halló contactos con ese ICP (rol / industria / región). "
+                    "Ampliá el ICP, usá Explorar o cargá contactos a mano."
+                )
+            elif last_err:
+                msg = (
+                    f"Búsqueda ICP hecha; {found_after} de {target} encontrados. "
+                    f"{last_err}"
+                )
+            else:
+                msg = (
+                    f"Búsqueda ICP hecha; {found_after} de {target} encontrados. "
+                    "Todavía no hay contactos listos para importar; Nexus sigue buscando."
+                )
         # Si Prospeo estaba en rate limit, el mensaje genérico engaña.
         try:
             row = store.get_or_create(db, campaign.id)
@@ -809,11 +902,17 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
 
             # Seguir buscando mientras no se cumpla el cupo (varias rondas en un solo arranque).
             if target > 0 and found_now < target:
-                max_rounds = max(1, min(3, int(os.getenv("NEXUS_SOURCING_BG_MAX_ROUNDS", "2"))))
+                # Cerca del cupo: más rondas (evitar 29/30 trabado por 1 duplicado).
+                default_rounds = "4" if (target - found_now) <= 3 else "3"
+                max_rounds = max(
+                    1,
+                    min(6, int(os.getenv("NEXUS_SOURCING_BG_MAX_ROUNDS", default_rounds))),
+                )
                 round_num = 0
+                zero_rounds = 0
                 while found_now < target and round_num < max_rounds:
                     remaining = target - found_now
-                    passes = _passes_for_remaining(remaining, hard_cap=5)
+                    passes = _passes_for_remaining(remaining, hard_cap=8)
                     sourcing = auto_source_and_import_until_quota(
                         db, campaign, max_pipeline_passes=passes
                     )
@@ -825,9 +924,17 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                     if found_now >= target:
                         break
                     round_num += 1
-                    if int(sourcing.get("imported") or 0) <= 0 and int(
-                        sourcing.get("pipeline_runs") or 0
-                    ) <= 0:
+                    if int(sourcing.get("imported") or 0) <= 0:
+                        zero_rounds += 1
+                    else:
+                        zero_rounds = 0
+                    # Solo cortar si no hubo pases o stall duro; si hubo pases vacíos, seguir.
+                    if int(sourcing.get("pipeline_runs") or 0) <= 0:
+                        break
+                    if sourcing.get("sourcing_stalled") and remaining <= 2 and zero_rounds >= 2:
+                        break
+                    if zero_rounds >= (3 if remaining <= 2 else 2) and round_num >= 2:
+                        # Dejar que el refill/scheduler retome; no spamear el mismo tick.
                         break
                 if found_now < target and not sourcing.get("message"):
                     sourcing = {
@@ -878,6 +985,8 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                 db.rollback()
 
         # Día 1 en transacción aparte: nunca puede descartar prospectos ya importados.
+        # bootstrap y kickoff van separados: si bootstrap falla, igual intentamos kickoff
+        # (si no, la UI queda colgada en «Preparando en segundo plano»).
         try:
             campaign = db.get(Campaign, campaign_id)
             if (
@@ -887,26 +996,100 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
             ):
                 education = campaign_education_blob(db, campaign)
                 channels = coerce_allowed_channels(getattr(campaign, "allowed_channels", None))
-                mseq.bootstrap_on_start(
-                    db,
-                    campaign,
-                    channels_allowed=channels,
-                    education_blob=education,
-                )
-                seller = db.get(User, int(campaign.seller_id)) if campaign.seller_id else None
-                assisted = kickoff_assisted_day1_for_campaign(db, campaign, actor=seller)
-                if int(assisted.get("queued_linkedin") or 0) > 0:
-                    mseq._append_log(
+                try:
+                    mseq.bootstrap_on_start(
+                        db,
                         campaign,
-                        f"LinkedIn día 1 en cola: {assisted['queued_linkedin']} prospecto(s).",
-                        kind="linkedin_suggested",
+                        channels_allowed=channels,
+                        education_blob=education,
                     )
-                db.commit()
+                    db.commit()
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                    _logger.exception(
+                        "[auto-bootstrap] background bootstrap_on_start failed campaign=%s",
+                        campaign_id,
+                    )
+                    campaign = db.get(Campaign, campaign_id)
+                    if campaign is not None:
+                        mseq._append_log(
+                            campaign,
+                            "Aviso: bootstrap inicial con error; reintentando toques día 1…",
+                            kind="sequence",
+                        )
+                        db.commit()
+
+                campaign = db.get(Campaign, campaign_id)
+                if (
+                    campaign is not None
+                    and (campaign.status or "") == "running"
+                    and not campaign.automation_paused
+                ):
+                    seller = (
+                        db.get(User, int(campaign.seller_id)) if campaign.seller_id else None
+                    )
+                    assisted = kickoff_assisted_day1_for_campaign(
+                        db, campaign, actor=seller
+                    )
+                    started = int(assisted.get("started") or 0)
+                    queued_li = int(assisted.get("queued_linkedin") or 0)
+                    queued_wa = int(assisted.get("queued_whatsapp") or 0)
+                    held = int(assisted.get("held") or 0)
+                    errors = list(assisted.get("errors") or [])
+                    if queued_li > 0:
+                        mseq._append_log(
+                            campaign,
+                            f"LinkedIn día 1 en cola: {queued_li} prospecto(s).",
+                            kind="linkedin_suggested",
+                        )
+                    if queued_wa > 0:
+                        mseq._append_log(
+                            campaign,
+                            f"WhatsApp día 1 en cola: {queued_wa} prospecto(s).",
+                            kind="whatsapp_draft",
+                        )
+                    if started > 0 and queued_li == 0 and queued_wa == 0:
+                        mseq._append_log(
+                            campaign,
+                            f"Outreach día 1 listo: {started} prospecto(s) contactado(s) o en curso.",
+                            kind="sequence",
+                        )
+                    if held > 0:
+                        hold_msg = (
+                            assisted.get("hold_message")
+                            or "Secuencia en espera de integración (Gmail / WhatsApp / extensión)."
+                        )
+                        mseq._append_log(campaign, str(hold_msg), kind="sequence")
+                    if errors:
+                        detail = str((errors[0] or {}).get("detail") or errors[0])[:220]
+                        mseq._append_log(
+                            campaign,
+                            f"No se pudo completar el día 1 de algunos prospectos: {detail}",
+                            kind="sequence",
+                        )
+                    if started == 0 and queued_li == 0 and queued_wa == 0 and held == 0:
+                        mseq._append_log(
+                            campaign,
+                            "Cupo listo pero el día 1 no arrancó. Revisá Gmail/WhatsApp en Integraciones o reintentá Iniciar.",
+                            kind="sequence",
+                        )
+                    db.commit()
         except Exception:  # noqa: BLE001
             db.rollback()
             _logger.exception(
                 "[auto-bootstrap] background day1 kickoff failed campaign=%s", campaign_id
             )
+            try:
+                campaign = db.get(Campaign, campaign_id)
+                if campaign is not None:
+                    mseq._append_log(
+                        campaign,
+                        "Error preparando outreach día 1. Revisá Integraciones (Gmail) o reintentá Iniciar la campaña.",
+                        kind="sequence",
+                    )
+                    db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
         finally:
             db.close()
             with lock:

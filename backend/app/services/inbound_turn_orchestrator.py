@@ -40,10 +40,12 @@ InboundAction = Literal[
 
 _HOURS_ASK_RE = re.compile(
     r"\b("
-    r"que\s+horarios?|cuales?\s+horarios?|horarios?\s+(tenes|tienes|tenés|disponibles?)|"
+    r"que\s+horarios?|cuales?\s+horarios?|horarios?\s+(tenes|tienes|tenés|disponibles?|libres?)|"
     r"cuando\s+(podes|puedes|podés|te\s+queda|estas\s+libre|estás\s+libre)|"
     r"disponibilidad|huecos?|slots?|"
-    r"que\s+dias?\s+(tenes|tienes|tenés)|"
+    r"que\s+dias?\s+(tenes|tienes|tenés|y\s+horarios?)|"
+    r"(?:tenes|tienes|tenés)\s+(?:libres?|disponibles?)|"
+    r"(?:tenes|tienes|tenés|estas|estás|hay)\s+disponibles?|"
     r"mandame\s+horarios?|pasame\s+horarios?"
     r")\b",
     re.IGNORECASE,
@@ -242,14 +244,76 @@ def _scheduling_extras_turn(
     if waiting is not None:
         from app.services.meeting_slot_parser import parse_meeting_slots
         from app.services.whatsapp_reply_compose import inbound_is_product_aside
+        from app.services.commercial_conversation_state import (
+            build_ask_slot_for_meeting_intent,
+        )
+        from app.services.conversation_intelligence import fold_accents as _fold_accents
 
         if inbound_is_product_aside(body):
             return None
         proposed_again = parse_meeting_slots(body, timezone=tz)
+        # «De la semana próxima» sin día/hora: no reusar el pending viejo ni bookear.
+        if (
+            not proposed_again
+            and not extras.extract_email(body)
+            and not extras.inbound_confirms_proposed_email(prospect, body)
+            and not extras.inbound_confirms_email(body)
+        ):
+            folded_wait = _fold_accents((body or "").strip().lower())
+            if re.search(
+                r"\b(semana\s+que\s+viene|proxima\s+semana|semana\s+proxima|"
+                r"la\s+otra\s+semana|otro\s+dia|otro\s+horario)\b",
+                folded_wait,
+            ):
+                extras.clear_pending_slot(prospect)
+                return InboundTurnDecision(
+                    action="ask_slot",
+                    reply_objective="agendar",
+                    response_class="interesado",
+                    reply_body=build_ask_slot_for_meeting_intent(
+                        prospect_name=prospect.name
+                    ),
+                    notes="Corrigió a semana próxima sin día/hora: pedir concreto",
+                )
         if proposed_again:
-            extras.clear_pending_slot(prospect)
-            waiting = None
-        elif extras.offered_slots(prospect) and extras.pick_offered_slot(
+            # Corrigió el horario: actualizar slot. El mail YA se pidió — no repetir la pregunta.
+            new_slot = proposed_again[0]
+            duration = int(waiting.get("duration") or 30)
+            is_reschedule = bool(waiting.get("is_reschedule"))
+            booking = _book_with_calendar_availability(
+                db,
+                campaign=campaign,
+                prospect=prospect,
+                slot=new_slot,
+                tz=tz,
+                cal_link=cal_link,
+                testing=testing,
+                is_reschedule=is_reschedule,
+                duration_minutes=duration,
+            )
+            if booking.get("ask_email_reply") or booking.get("needs_email"):
+                known = (getattr(prospect, "email", None) or "").strip() or None
+                return InboundTurnDecision(
+                    action="ask_email",
+                    reply_objective="agendar",
+                    response_class="interesado",
+                    reply_body=extras.build_ask_email_reply(
+                        prospect_name=prospect.name,
+                        slot=new_slot,
+                        timezone=tz,
+                        known_email=known,
+                        already_asked=True,
+                    ),
+                    meeting_booking=booking,
+                    notes="Actualizó horario; mail ya pedido — sin repetir la pregunta",
+                )
+            return _booking_decision(
+                booking,
+                objective="agendar",
+                response_class="interesado",
+                notes="Actualizó horario con pending de mail",
+            )
+        if extras.offered_slots(prospect) and extras.pick_offered_slot(
             body, extras.offered_slots(prospect), timezone=tz
         ) is not None:
             extras.clear_pending_slot(prospect)
@@ -264,8 +328,6 @@ def _scheduling_extras_turn(
         if invite_to:
             apply_stated_email(prospect, invite_to)
             extras.mark_chat_email_confirmed(prospect)
-            extras.clear_pending_slot(prospect)
-            extras.clear_proposed_invite_email(prospect)
             booking = _book_with_calendar_availability(
                 db,
                 campaign=campaign,
@@ -278,6 +340,17 @@ def _scheduling_extras_turn(
                 duration_minutes=waiting["duration"],
                 invite_just_given=True,
             )
+            # Solo borrar pending si Calendar creó el evento (si falla, «si a ese» puede reintentar).
+            if booking.get("calendar_created"):
+                extras.clear_pending_slot(prospect)
+                extras.clear_proposed_invite_email(prospect)
+            else:
+                extras.remember_pending_slot(
+                    prospect,
+                    waiting["at"],
+                    duration=int(waiting["duration"] or 30),
+                    is_reschedule=bool(waiting["is_reschedule"]),
+                )
             return _booking_decision(
                 booking,
                 objective="agendar",
@@ -296,22 +369,14 @@ def _scheduling_extras_turn(
                 ),
                 notes="Sin mail no se crea reunión en Calendar",
             )
-        booking = _book_with_calendar_availability(
-            db,
-            campaign=campaign,
-            prospect=prospect,
-            slot=waiting["at"],
-            tz=tz,
-            cal_link=cal_link,
-            testing=testing,
-            is_reschedule=waiting["is_reschedule"],
-            duration_minutes=waiting["duration"],
-        )
-        return _booking_decision(
-            booking,
-            objective="agendar",
+        # Ya pedimos el mail: no re-enviar la misma pregunta en cada ack vago.
+        return InboundTurnDecision(
+            action="skip_autoresponder",
+            reply_objective="agendar",
             response_class="interesado",
-            notes="Horario pendiente: Calendar decide si sigue libre",
+            reply_body=None,
+            skip_reason="waiting_for_email",
+            notes="Horario pendiente de mail: sin re-pedir el mail",
         )
 
     pending_id = extras.invite_pending_meeting_id(prospect)
@@ -369,8 +434,6 @@ def _scheduling_extras_turn(
             meeting is not None and bool(getattr(meeting, "google_calendar_event_id", None))
         )
         if slot_ctx is not None and not has_calendar_meeting:
-            extras.clear_pending_slot(prospect)
-            extras.clear_proposed_invite_email(prospect)
             booking = _book_with_calendar_availability(
                 db,
                 campaign=campaign,
@@ -383,6 +446,16 @@ def _scheduling_extras_turn(
                 duration_minutes=slot_ctx["duration"],
                 invite_just_given=True,
             )
+            if booking.get("calendar_created"):
+                extras.clear_pending_slot(prospect)
+                extras.clear_proposed_invite_email(prospect)
+            else:
+                extras.remember_pending_slot(
+                    prospect,
+                    slot_ctx["at"],
+                    duration=int(slot_ctx["duration"] or 30),
+                    is_reschedule=bool(slot_ctx["is_reschedule"]),
+                )
             decision = _booking_decision(
                 booking,
                 objective="agendar",
@@ -690,6 +763,47 @@ def inbound_asks_for_available_hours(text: str | None) -> bool:
     return bool(_HOURS_ASK_RE.search(folded))
 
 
+def prefer_explicit_day_hours_over_stale_alternatives(
+    text: str | None,
+    *,
+    timezone: str,
+) -> bool:
+    """
+    True si pide horarios de un día concreto (o rechaza uno y pide otro).
+    En ese caso no re-pegar alternativas del día viejo (ej. lunes tras «el lunes no»).
+    También True si propone día+hora concretos («martes a las 10 esta bien»).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    from app.services.meeting_slot_parser import (
+        inbound_has_explicit_day_anchor,
+        parse_meeting_day_preference,
+    )
+
+    day_pref = parse_meeting_day_preference(raw, timezone=timezone)
+    folded = ci.fold_accents(ci.normalize_inbound_text_for_classification(raw))
+    if day_pref is None:
+        # day_pref es None si hay clock time; igual no hay que re-pegar el día viejo.
+        if inbound_has_explicit_day_anchor(raw) and re.search(
+            r"\ba\s+las\b|\b\d{1,2}\s*(?:[:.]\d{2})?\s*(?:hs|hrs|h|am|pm)\b",
+            folded,
+            re.I,
+        ):
+            return True
+        return False
+    if inbound_asks_for_available_hours(raw):
+        return True
+    # «el lunes no … el martes…» sin la palabra «horarios».
+    if re.search(
+        r"\b(?:lunes|martes|miercoles|miércoles|jueves|viernes|sabado|sábado|domingo)\s+no\b",
+        folded,
+        re.I,
+    ):
+        return True
+    return False
+
+
 _ALREADY_BOOKED_ACK_RE = re.compile(
     r"\b("
     r"ya\s+agend[eéó]|ya\s+reserv[eéó]|ya\s+lo\s+agend|"
@@ -737,6 +851,7 @@ _SCHEDULING_WORDS_RE = re.compile(
     r"\b(?:reunion\w*|llamada\w*|call|meet|zoom|videollamada|agend\w*|agenda|horario\w*|"
     r"a\s+que\s+hora|que\s+hora|"
     r"dia|dias|fecha|lunes|martes|miercoles|jueves|viernes|sabado|domingo|manana|hoy|"
+    r"semana\s+que\s+viene|semana\s+proxima|la\s+semana\s+proxima|proxima\s+semana|"
     r"invitacion|calendario|confirm\w*|quedamos|nos\s+vemos)\b"
     r"|\b(?:[01]?\d|2[0-3])(?::\d{2})?\s*(?:hs?|am|pm)\b"
     r"|\ba\s+las?\s+(?:[01]?\d|2[0-3])\b"
@@ -755,6 +870,26 @@ _CLEAR_MEETING_INTENT_RE = re.compile(
 )
 
 
+def inbound_text_supports_scheduling_turn(text: str | None) -> bool:
+    """
+    El mensaje actual justifica ofrecer horarios o pedir franja.
+    No basta interés del clasificador/hilo si el inbound es solo números (tel/CUIT/15 suelto).
+    """
+    from app.services.meeting_slot_parser import (
+        inbound_lacks_scheduling_content,
+        strip_email_reply_quotes,
+    )
+
+    raw = strip_email_reply_quotes(text or "").strip()
+    if not raw or inbound_lacks_scheduling_content(raw):
+        return False
+    return bool(
+        inbound_mentions_scheduling(raw)
+        or ci.inbound_has_explicit_meeting_slot(raw)
+        or ci.inbound_requests_meeting_or_demo(raw)
+    )
+
+
 def inbound_mentions_scheduling(text: str | None) -> bool:
     """El mensaje habla de la reunión, días u horarios (no es solo una pregunta sobre el producto)."""
     raw = (text or "").strip()
@@ -765,6 +900,21 @@ def inbound_mentions_scheduling(text: str | None) -> bool:
     if ("?" in raw or "¿" in raw) and _PRODUCT_CAPABILITY_Q_RE.search(folded):
         if not _CLEAR_MEETING_INTENT_RE.search(folded):
             return False
+    # «Explícame más antes de la reunión» = info de producto, no pedir día/hora.
+    if re.search(
+        r"\b(antes|previo|previa)\b.{0,40}\b(reunion|llamada|call|demo|charla)\b",
+        folded,
+    ):
+        try:
+            from app.services.whatsapp_reply_compose import (
+                inbound_is_info_question,
+                inbound_is_open_ended_more_info,
+            )
+
+            if inbound_is_open_ended_more_info(raw) or inbound_is_info_question(raw):
+                return False
+        except Exception:
+            pass
     return bool(_SCHEDULING_WORDS_RE.search(folded))
 
 
@@ -942,6 +1092,11 @@ def _resolve_scheduling_core(
             notes="Pregunta de producto; no re-pedir mail ni slot",
         )
 
+    tz_name_early = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
+    skip_stale_day_alts = prefer_explicit_day_hours_over_stale_alternatives(
+        body, timezone=tz_name_early
+    )
+
     meeting_booking = attempt_auto_book_from_message(
         db,
         campaign=campaign,
@@ -963,7 +1118,7 @@ def _resolve_scheduling_core(
                 reply_body=str(meeting_booking["confirmation_reply"]),
                 meeting_booking=meeting_booking,
             )
-        if meeting_booking.get("alternatives_reply"):
+        if meeting_booking.get("alternatives_reply") and not skip_stale_day_alts:
             return InboundTurnDecision(
                 action="alternatives",
                 reply_objective=objective,
@@ -971,13 +1126,14 @@ def _resolve_scheduling_core(
                 reply_body=str(meeting_booking["alternatives_reply"]),
                 meeting_booking=meeting_booking,
             )
-        fail = _booking_failure_decision(
-            booking=meeting_booking,
-            objective=objective,
-            response_class=response_class,
-        )
-        if fail is not None:
-            return fail
+        if not (meeting_booking.get("alternatives_reply") and skip_stale_day_alts):
+            fail = _booking_failure_decision(
+                booking=meeting_booking,
+                objective=objective,
+                response_class=response_class,
+            )
+            if fail is not None:
+                return fail
 
     refers_prior = inbound_refers_to_prior_schedule(body)
     if (
@@ -1034,7 +1190,7 @@ def _resolve_scheduling_core(
                     meeting_booking=context_booking,
                     notes="Cumplió agenda desde contexto del hilo / reunión activa",
                 )
-            if context_booking.get("alternatives_reply"):
+            if context_booking.get("alternatives_reply") and not skip_stale_day_alts:
                 return InboundTurnDecision(
                     action="alternatives",
                     reply_objective=objective or "agendar",
@@ -1042,13 +1198,14 @@ def _resolve_scheduling_core(
                     reply_body=str(context_booking["alternatives_reply"]),
                     meeting_booking=context_booking,
                 )
-            fail = _booking_failure_decision(
-                booking=context_booking,
-                objective=objective or "agendar",
-                response_class=response_class,
-            )
-            if fail is not None:
-                return fail
+            if not (context_booking.get("alternatives_reply") and skip_stale_day_alts):
+                fail = _booking_failure_decision(
+                    booking=context_booking,
+                    objective=objective or "agendar",
+                    response_class=response_class,
+                )
+                if fail is not None:
+                    return fail
 
     if inbound_acknowledges_existing_booking(body) or refers_prior:
         verified = False
@@ -1071,9 +1228,23 @@ def _resolve_scheduling_core(
             # Sin evento real: no fingir agendado; seguir al flujo de horarios/auto-book.
 
     from app.services.meeting_slot_parser import parse_meeting_day_preference
+    from app.services.meeting_scheduling_extras import inbound_is_short_yes
 
     tz_name = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
     day_pref = parse_meeting_day_preference(body, timezone=tz_name)
+    scheduling_in_body = inbound_text_supports_scheduling_turn(body)
+
+    # «Dale» / «ok» / «sí» a un CTA de reunión → negociar horario ya.
+    # No openear pitch: si no pide info, el objetivo es agendar.
+    asks_info = bool(sig is not None and getattr(sig, "asks_concrete_questions", False))
+    if not asks_info:
+        try:
+            from app.services.whatsapp_reply_compose import inbound_is_info_question
+
+            asks_info = inbound_is_info_question(body)
+        except Exception:
+            asks_info = False
+    short_yes_to_meet = bool(inbound_is_short_yes(body) and not asks_info)
 
     wants_meeting = bool(
         objective == "agendar"
@@ -1082,8 +1253,21 @@ def _resolve_scheduling_core(
         or inbound_acknowledges_existing_booking(body)
         or refers_prior
         or day_pref is not None
+        or short_yes_to_meet
     )
-    asks_hours = inbound_asks_for_available_hours(body)
+    if short_yes_to_meet and wants_meeting:
+        scheduling_in_body = True
+    from app.services.inbound_slot_understanding import understand_inbound_slot
+    from app.services import meeting_scheduling_extras as _extras_for_slots
+
+    _understood = understand_inbound_slot(
+        body,
+        timezone=tz_name,
+        offered=_extras_for_slots.offered_slots(prospect),
+    )
+    asks_hours = bool(_understood.asks_our_availability) or inbound_asks_for_available_hours(
+        body
+    )
     asks_link = prospect_requests_calendar_link(body)
     cal_link = usable_calendar_booking_link(getattr(campaign, "calendar_link", None))
 
@@ -1171,9 +1355,9 @@ def _resolve_scheduling_core(
                 notes=f"Horarios libres para preferencia «{day_pref.label or 'día'}» (freeBusy)",
             )
 
-    # Horarios libres: si los pide, o quiere agendar sin contexto previo recuperable.
+    # Horarios libres: si los pide, o quiere agendar con evidencia en este mensaje.
     prefer_hours = bool(live_calendar and asks_hours)
-    if live_calendar and wants_meeting and not asks_link and not asks_hours:
+    if live_calendar and wants_meeting and not asks_link and not asks_hours and scheduling_in_body:
         prefer_hours = True
 
     if prefer_hours:
@@ -1195,7 +1379,7 @@ def _resolve_scheduling_core(
                 notes="Horarios libres desde Google Calendar freeBusy (sin link)",
             )
 
-    if cal_link and (objective == "agendar" or wants_meeting or asks_link):
+    if cal_link and (asks_link or scheduling_in_body):
         reply = build_calendar_link_reply(
             prospect_name=prospect.name,
             calendar_link=cal_link,
@@ -1224,7 +1408,7 @@ def _resolve_scheduling_core(
                 reply_body=reply,
             )
 
-    if wants_meeting or asks_hours:
+    if asks_hours or (wants_meeting and scheduling_in_body):
         reply = build_proactive_availability_reply(
             prospect_name=prospect.name,
             alternatives=[],
@@ -1238,6 +1422,26 @@ def _resolve_scheduling_core(
             response_class=response_class,
             reply_body=reply,
             notes="Sin freeBusy ni link usable: pedir franja al prospecto",
+        )
+
+    if wants_meeting and not scheduling_in_body:
+        # Pregunta de producto/info: responder. Sin pregunta: no soltar pitch; pedir horario.
+        if asks_info:
+            return InboundTurnDecision(
+                action="normal_reply",
+                reply_objective=objective if objective != "agendar" else "informar",
+                response_class=response_class,
+                reply_body=suggested_reply or None,
+                notes="Interés de agenda + pregunta de info: priorizar respuesta",
+            )
+        from app.services.commercial_conversation_state import build_ask_slot_for_meeting_intent
+
+        return InboundTurnDecision(
+            action="ask_slot",
+            reply_objective=objective or "agendar",
+            response_class=response_class,
+            reply_body=build_ask_slot_for_meeting_intent(prospect_name=prospect.name),
+            notes="Interés de agenda sin franja ni pregunta: pedir día/hora (sin pitch)",
         )
 
     return InboundTurnDecision(

@@ -88,7 +88,19 @@ def test_crm_floor_has_human_structure():
     assert draft.startswith("Hola Ada,")
     assert "joaquin" in low
     assert "costguard" in low
-    assert "cómo estás" in low or "como estas" in low
+    assert "soy joaquin de costguard" in low
+    assert "me presento" not in low
+    assert "te escribo yo" not in low
+    assert "por acá" not in low
+    assert (
+        "cómo estás" in low
+        or "como estas" in low
+        or "cómo va" in low
+        or "como va" in low
+        or "todo bien" in low
+        or "cómo andás" in low
+        or "como andas" in low
+    )
     assert "cto" in low
     assert "analytical engines" in low
     from app.services.outreach_human_anchor import has_outreach_human_anchor
@@ -202,3 +214,65 @@ def test_queue_ready_plants_crm_floor(monkeypatch):
     )
 
     assert "Hola" in las._crm_only_linkedin_draft(p, campaign)
+
+
+def test_stale_draft_not_cleared_by_queue_ready(monkeypatch):
+    """Regresión: drafts stale no se borran ni re-encolan OpenAI en cada poll."""
+    campaign = MagicMock()
+    campaign.id = 1
+    campaign.product_id = None
+    campaign.product = None
+    p = _prospect(
+        id=65,
+        linkedin_assisted_draft=(
+            "Hola Manuel,\n\nSoy Joaquin de CostGuard.\n\n"
+            "Vi que sos CEO de Codee.\n\n"
+            "En ventas outbound, las tareas manuales se acumulan. "
+            "Con Nexus Sales, plataforma multicanal de outreach, "
+            "esto les permite reducir el trabajo manual de prospección.\n\n"
+            "¿Te queda bien una llamada?"
+        ),
+    )
+    assert las._is_stale_linkedin_crm_floor(p.linkedin_assisted_draft)
+    assert las._is_interim_linkedin_draft(p.linkedin_assisted_draft, p)
+
+    scheduled = []
+    monkeypatch.setattr(las, "schedule_linkedin_quality_draft", lambda pid: scheduled.append(pid))
+    out = las._queue_ready_linkedin_draft(MagicMock(), p, campaign, existing=None)
+    assert "Manuel" in out or "Hola" in out
+    assert p.linkedin_assisted_draft  # no se vació
+    assert scheduled == []
+
+
+def test_ensure_keeps_stale_draft_without_openai(monkeypatch):
+    campaign = MagicMock()
+    campaign.id = 1
+    campaign.product_id = None
+    p = _prospect(
+        id=65,
+        linkedin_assisted_draft=(
+            "Hola Manuel,\n\nSoy Joaquin de CostGuard.\n\n"
+            "Lo hacemos mediante Nexus Sales, que plataforma multicanal de outreach "
+            "comercial. Esto les permite reducir el trabajo manual de prospección.\n\n"
+            "¿Te queda bien una llamada?"
+        ),
+    )
+    called = {"n": 0}
+
+    def _boom(*a, **k):
+        called["n"] += 1
+        raise AssertionError("no debe llamar generate")
+
+    monkeypatch.setattr(las, "generate_playbook_touch_for_prospect", _boom)
+    monkeypatch.setattr(
+        "app.services.linkedin_assisted_service.generate_playbook_touch_for_prospect",
+        _boom,
+        raising=False,
+    )
+    # patch where ensure imports from
+    import app.services.sdr_outreach_compose as compose
+
+    monkeypatch.setattr(compose, "generate_playbook_touch_for_prospect", _boom)
+    out = las.ensure_linkedin_draft(MagicMock(), p, campaign)
+    assert out == p.linkedin_assisted_draft
+    assert called["n"] == 0

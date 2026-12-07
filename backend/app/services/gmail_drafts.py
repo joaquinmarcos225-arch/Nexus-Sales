@@ -115,7 +115,7 @@ def _refresh_access_token(db: Session, company_id: int, user_id: int, refresh_pl
         )
         if revoked:
             raise RuntimeError(
-                "Google revocó el acceso (invalid_grant). Hay que volver a conectar Google."
+                "Google está desconectado. Conectalo de nuevo en Integraciones."
             ) from exc
         raise RuntimeError(
             f"Google OAuth refresh falló temporalmente (HTTP {status}). Reintentá más tarde."

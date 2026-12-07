@@ -12,10 +12,9 @@ from app.models.outreach_task import OutreachTask
 from app.models.product import Product
 from app.models.prospect import Prospect
 from app.models.user import User
-from app.services.manual_sequence_kickoff import (
-    find_sequence_operator,
-    get_or_create_individual_container,
-)
+from app.models.whatsapp_dispatch import WhatsAppDispatch
+from app.services.manual_sequence_kickoff import find_sequence_operator
+from app.services.prospect_base_campaign import get_or_create_prospect_base_container
 
 
 class CampaignDeleteError(Exception):
@@ -23,7 +22,7 @@ class CampaignDeleteError(Exception):
 
 
 def relocate_prospects_when_campaign_deleted(db: Session, campaign: Campaign) -> int:
-    """Mueve prospectos a «Secuencias individuales»; conserva mail, historial y ownership."""
+    """Mueve prospectos a «Base de prospectos»; pausa secuencia; conserva historial."""
     prospects = list(
         db.scalars(select(Prospect).where(Prospect.campaign_id == campaign.id)).all()
     )
@@ -48,7 +47,7 @@ def relocate_prospects_when_campaign_deleted(db: Session, campaign: Campaign) ->
     operator = find_sequence_operator(
         db, company_id=int(campaign.company_id), preferred=preferred
     )
-    container = get_or_create_individual_container(
+    container = get_or_create_prospect_base_container(
         db,
         company_id=int(campaign.company_id),
         product=product,
@@ -61,9 +60,10 @@ def relocate_prospects_when_campaign_deleted(db: Session, campaign: Campaign) ->
     new_id = int(container.id)
     pids = [int(p.id) for p in prospects]
     for p in prospects:
-        if p.origin_campaign_id is None:
+        if getattr(p, "origin_campaign_id", None) is None:
             p.origin_campaign_id = old_id
         p.campaign_id = new_id
+        p.sequence_paused = True
 
     db.execute(
         update(OutreachMessage)
@@ -78,6 +78,11 @@ def relocate_prospects_when_campaign_deleted(db: Session, campaign: Campaign) ->
     db.execute(
         update(Meeting)
         .where(Meeting.campaign_id == old_id, Meeting.prospect_id.in_(pids))
+        .values(campaign_id=new_id)
+    )
+    db.execute(
+        update(WhatsAppDispatch)
+        .where(WhatsAppDispatch.campaign_id == old_id, WhatsAppDispatch.prospect_id.in_(pids))
         .values(campaign_id=new_id)
     )
     db.flush()

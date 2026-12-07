@@ -79,6 +79,19 @@ def test_industry_search_terms_saas():
     assert terms[0] == "B2B SaaS — Sales Enablement"
 
 
+def test_uber_retail_blob_does_not_emit_retail_technology():
+    """Regresión Uber: 'Retail Pharmacies' no debe envenenar Brave con SaaS retail."""
+    blob = (
+        "Restaurants, Retail Pharmacies, Retail Groceries, "
+        "Food and Beverage Retail, General Retail, Food and Beverage Services"
+    )
+    terms = industry_search_terms(blob)
+    joined = " ".join(terms).lower()
+    assert "retail technology" not in joined
+    assert "retail software" not in joined
+    assert any("restaurant" in t.lower() or "farmacia" in t.lower() or "food" in t.lower() for t in terms)
+
+
 def test_company_queries_use_search_phrase_not_raw_region_label():
     campaign = Campaign(
         name="Test",

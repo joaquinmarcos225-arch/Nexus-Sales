@@ -75,9 +75,31 @@ _INDUSTRY_SEARCH_MAP: dict[str, list[str]] = {
         "EdTech company",
         "online learning platform",
     ],
+    # Retail físico (no SaaS): "Retail Pharmacies" no debe disparar "retail technology".
     "retail": [
-        "retail technology",
-        "retail software startup",
+        "retail chain",
+        "comercio minorista",
+        "tienda retail",
+    ],
+    "restaurants": [
+        "restaurantes",
+        "restaurant chain",
+        "foodservice",
+    ],
+    "food and beverage": [
+        "food and beverage",
+        "foodservice distributor",
+        "gastronomía",
+    ],
+    "pharmac": [
+        "farmacia",
+        "pharmacy retail",
+        "drugstore chain",
+    ],
+    "grocer": [
+        "supermarket",
+        "grocery retail",
+        "supermercado",
     ],
     "manufactura": [
         "manufacturing software",
@@ -88,6 +110,23 @@ _INDUSTRY_SEARCH_MAP: dict[str, list[str]] = {
     ],
 }
 
+# Solo si el label es tech retail (no farmacia/resto/supermercado).
+_RETAIL_TECH_EXTRAS = [
+    "retail technology",
+    "retail software startup",
+]
+
+_PHYSICAL_RETAIL_MARKERS = (
+    "pharmac",
+    "grocer",
+    "restaurant",
+    "food and beverage",
+    "food & beverage",
+    "supermercado",
+    "farmacia",
+    "gastronom",
+)
+
 
 def _is_empty_industry(value: str | None) -> bool:
     if not value or not value.strip():
@@ -95,25 +134,79 @@ def _is_empty_industry(value: str | None) -> bool:
     return value.strip().lower() in {"no importante", "no_importante", "any"}
 
 
+def _is_physical_retail_label(low: str) -> bool:
+    return any(m in low for m in _PHYSICAL_RETAIL_MARKERS)
+
+
+def _is_retail_tech_label(low: str) -> bool:
+    if _is_physical_retail_label(low):
+        return False
+    return bool(
+        re.search(r"\bretail\s+(tech|technology|software|saas)\b", low)
+        or low.strip() in {"retail", "retail tech", "retail technology"}
+    )
+
+
+def _extras_for_label(low: str) -> list[str]:
+    for key, extras in _INDUSTRY_SEARCH_MAP.items():
+        if key not in low:
+            continue
+        if key == "retail":
+            if _is_retail_tech_label(low):
+                return list(_RETAIL_TECH_EXTRAS)
+            if _is_physical_retail_label(low):
+                # Farmacia/resto: ya matchean keys más específicas; no sumar SaaS retail.
+                continue
+            return list(extras)
+        return list(extras)
+    if _is_retail_tech_label(low):
+        return list(_RETAIL_TECH_EXTRAS)
+    return []
+
+
 def industry_search_terms(industry: str | None) -> list[str]:
-    """Devuelve 1–4 frases para queries web, priorizando el label ICP de ventas."""
+    """Devuelve 1–4 frases para queries web, priorizando el label ICP de ventas.
+
+    Multi-industria: parte labels (Restaurants, Retail Pharmacies, …) para no
+    mandar un blob + «retail technology» a Brave.
+    """
     if _is_empty_industry(industry):
         return ["B2B software companies"]
 
-    label = industry.strip()
-    low = label.lower()
-    out: list[str] = [label]
+    raw = industry.strip()
+    # Solo partir multi-industria (coma). Un alias corto («B2B SaaS») no se
+    # reescribe a taxonomía Prospeo: Brave necesita la frase de ventas.
+    if re.search(r"[,;/|]", raw):
+        try:
+            from app.services.lead_sourcing.industry_aliases import (
+                parse_prospeo_industry_labels,
+            )
 
-    for key, extras in _INDUSTRY_SEARCH_MAP.items():
-        if key in low:
-            for term in extras:
-                if term.lower() not in {t.lower() for t in out}:
-                    out.append(term)
+            labels = parse_prospeo_industry_labels(raw, limit=6)
+        except Exception:  # noqa: BLE001
+            labels = []
+        if not labels:
+            labels = [p.strip() for p in re.split(r"[,;/|]+", raw) if p.strip()]
+    else:
+        labels = [raw]
+    if not labels:
+        labels = [raw]
+
+    out: list[str] = []
+    for label in labels:
+        if label.lower() not in {t.lower() for t in out}:
+            out.append(label)
+        for term in _extras_for_label(label.lower()):
+            if term.lower() not in {t.lower() for t in out}:
+                out.append(term)
+        if len(out) >= 4:
             break
 
     if len(out) == 1:
+        label = out[0]
         tokens = [t for t in re.split(r"[\s,/\-—]+", label) if len(t) > 2]
-        if tokens:
+        # No empujar «… software» en retail físico / restaurants.
+        if tokens and not _is_physical_retail_label(label.lower()):
             out.append(f"{' '.join(tokens[:3])} software")
         out.append(f"{label} companies")
 

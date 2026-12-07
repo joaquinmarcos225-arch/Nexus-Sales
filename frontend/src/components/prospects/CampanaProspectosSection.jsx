@@ -21,7 +21,6 @@ import {
 } from '../../utils/api.js'
 import { notifyMeetingsChanged } from '../../hooks/useMeetingsPending.js'
 import { clearProspectExtensionWatch } from '../../utils/clearProspectExtensionWatch.js'
-import { ProspectStoredChannels } from './ProspectStoredChannels.jsx'
 import { ProspectMemoryPanel } from './ProspectMemoryPanel.jsx'
 import { IntentSignals } from './IntentSignals.jsx'
 
@@ -488,7 +487,6 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
             <thead className="bg-nx-card-muted text-left text-[11px] font-semibold uppercase tracking-wide text-nx-muted">
               <tr>
                 <th className="px-4 py-2">Nombre</th>
-                <th className="min-w-[10rem] px-4 py-2">Canales</th>
                 <th className="px-4 py-2">Empresa</th>
                 <th className="px-4 py-2">Rol</th>
                 <th className="px-4 py-2">País</th>
@@ -517,9 +515,6 @@ export function CampanaProspectosSection({ campaignId, freeze = false, reloadKey
                     >
                       {p.name || 'Sin nombre'}
                     </button>
-                  </td>
-                  <td className="px-4 py-2">
-                    <ProspectStoredChannels prospect={p} />
                   </td>
                   <td className="px-4 py-2 text-nx-muted max-w-[10rem] truncate">
                     {p.company_name}

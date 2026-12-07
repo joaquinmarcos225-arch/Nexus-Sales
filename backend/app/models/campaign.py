@@ -42,6 +42,8 @@ class Campaign(Base):
     target_company_size: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_industry: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_country: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Sede / HQ de la empresa (opcional). Distinto de target_country (= ubicación del contacto).
+    target_company_hq: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_language: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_role: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_area: Mapped[str | None] = mapped_column(String(255), nullable=True)

@@ -302,9 +302,18 @@ def build_b2c_filter_variants(
     variants: list[tuple[str, dict[str, Any]]] = []
 
     def _base_loc() -> dict[str, Any]:
+        from app.services.lead_sourcing.location_check import company_hq_search_filter
+
+        out: dict[str, Any] = {}
         if locations:
-            return {"person_location_search": {"include": locations[:5]}}
-        return {}
+            out["person_location_search"] = {"include": locations[:5]}
+        out.update(
+            company_hq_search_filter(
+                getattr(campaign, "target_company_hq", None),
+                max_locations=5,
+            )
+        )
+        return out
 
     contact = contact_details_filter(require_mobile=False, require_email=True)
     # No filtrar mobile VERIFIED en search: el móvil se compra en channel enrich.
@@ -570,6 +579,23 @@ def person_dict_to_lead(
     )
     if geo.status == "contradictory":
         return None
+    hq_raw = getattr(campaign, "target_company_hq", None) if campaign is not None else None
+    if hq_raw:
+        from app.services.campaign_icp import is_icp_token_empty
+        from app.services.lead_sourcing.location_check import (
+            company_country_from_org,
+            company_hq_matches,
+        )
+
+        domain_for_hq = domain
+        if not domain_for_hq and email and "@" in str(email):
+            domain_for_hq = str(email).rsplit("@", 1)[-1].strip().lower() or None
+        if not is_icp_token_empty(hq_raw) and not company_hq_matches(
+            company_country=company_country_from_org(org if isinstance(org, dict) else None),
+            campaign_hq=hq_raw,
+            company_domain=domain_for_hq,
+        ):
+            return None
     country = geo.resolved_country
     city = person_city(person)
     observed_industry = (org.get("industry") if isinstance(org, dict) else None)

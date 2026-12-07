@@ -153,6 +153,49 @@ def test_first_touch_on_channel_ignores_other_channels():
     assert first_touch_on_channel(prior, "email") is False
 
 
+def test_linkedin_after_email_uses_fu_bank_not_cold():
+    """Regla 11: 2º toque LI tras mail → FU, nunca linkedin-cold."""
+    prior = [{"channel": "email", "body": "mail day1 previo con suficiente texto"}]
+    r = render_cold_bank_touch(
+        channel="linkedin",
+        prospect={
+            "id": 12,
+            "name": "Carla",
+            "company_name": "Gamma SA",
+            "role": "Compras",
+        },
+        campaign={
+            "id": 5,
+            "sender_name": "Joaquin",
+            "brand_name": "AutoParts",
+            "outreach_mode": "b2b",
+        },
+        product=_product_autoparts(),
+        prior_touches=prior,
+        # Sin first_touch: debe resolverse por secuencia, no por canal.
+    )
+    assert r.kind == "fu"
+    assert "cold" not in r.template_id.lower()
+    assert "fu" in r.template_id.lower()
+
+    # Aunque el caller pida cold a la fuerza, con historial gana FU.
+    forced = render_cold_bank_touch(
+        channel="linkedin",
+        prospect={"id": 12, "name": "Carla", "company_name": "Gamma SA", "role": "Compras"},
+        campaign={
+            "id": 5,
+            "sender_name": "Joaquin",
+            "brand_name": "AutoParts",
+            "outreach_mode": "b2b",
+        },
+        product=_product_autoparts(),
+        prior_touches=prior,
+        first_touch=True,
+    )
+    assert forced.kind == "fu"
+    assert "cold" not in forced.template_id.lower()
+
+
 def test_generate_sdr_playbook_touch_uses_bank():
     subject, body, reason = generate_sdr_playbook_touch(
         channel="linkedin",
@@ -176,9 +219,11 @@ def test_generate_sdr_playbook_touch_uses_bank():
     )
     assert subject is None
     assert "Carla" in body
-    assert "pastillas" in body.lower()
     assert "Saludos," not in body
     assert reason.hypothesis
+    tid = (reason.bank_template_id or "").lower()
+    assert "cold" not in tid
+    assert "fu" in tid or tid.startswith("seller")
 
 
 def test_valor_molded_for_automatiza_vp():

@@ -22,6 +22,7 @@ import ExtensionPrivacyPage from './pages/ExtensionPrivacyPage.jsx'
 import PrivacyPage from './pages/PrivacyPage.jsx'
 import TermsPage from './pages/TermsPage.jsx'
 import ProductHomePage from './pages/ProductHomePage.jsx'
+import MarketingBuscaShotPage from './pages/marketing/MarketingBuscaShotPage.jsx'
 import MiPerfilPage from './pages/MiPerfilPage.jsx'
 import SoportePage from './pages/SoportePage.jsx'
 import ProductosPage from './pages/ProductosPage.jsx'
@@ -68,6 +69,7 @@ export default function App() {
           <Route path="/terminos" element={<TermsPage />} />
           <Route path="/terms" element={<TermsPage />} />
           <Route path="/privacidad-extension" element={<ExtensionPrivacyPage />} />
+          <Route path="/marketing-shot/busca" element={<MarketingBuscaShotPage />} />
           <Route
             path="/"
             element={

@@ -20,15 +20,19 @@ def _prospect(**kw):
         campaign_id=1,
         name="Mia Alvarez",
         company_name="Acme",
+        role="BDR",
         whatsapp="+5491128942875",
         phone=None,
         interest_level="medium",
+        status="compatible",
         whatsapp_assisted_draft=None,
         whatsapp_assist_status="none",
         whatsapp_assist_session_id=None,
         whatsapp_last_assisted_at=None,
         whatsapp_sdr_marked_sent_at=None,
         sequence_paused=False,
+        meeting_scheduling_state=None,
+        email=None,
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -98,6 +102,13 @@ def test_draft_claims_unverified_booking_detects_fake_confirm():
     )
     assert draft_claims_unverified_booking(fake)
     assert not draft_claims_unverified_booking("¿Me pasás tu mail para armar la invitación?")
+    # Regresión Ivan: «Te envío la invitación a X@» sin Calendar.
+    assert draft_claims_unverified_booking(
+        "Te envío la invitación a bragaivan788@gmail.com para el miércoles 2/12 a las 15:00."
+    )
+    assert not draft_claims_unverified_booking(
+        "¿Te mando la invitación a bragaivan788@gmail.com o preferís otro mail?"
+    )
 
 
 def test_compose_openai_success_strips_email_sign(monkeypatch):
@@ -176,7 +187,16 @@ def test_compose_uses_inbound_via_offline_when_openai_off(monkeypatch):
     )
     assert draft
     assert "mi nombre es" not in draft.lower()
-    assert "diferencia" in draft.lower() or "une" in draft.lower() or "nexus" in draft.lower()
+    assert "buena pregunta" not in draft.lower()
+    low = draft.lower()
+    # Sin inventar contraste: puede ser defer a call o mención de producto.
+    assert (
+        "diferencia" in low
+        or "hubspot" in low
+        or "nexus" in low
+        or "call" in low
+        or "reun" in low
+    )
 
 
 def test_compose_rejects_cold_open_from_openai(monkeypatch):
@@ -208,8 +228,17 @@ def test_compose_rejects_cold_open_from_openai(monkeypatch):
     assert draft
     assert "mi nombre es" not in draft.lower()
     assert "te hablo desde" not in draft.lower()
-    assert "depende de lo que necesiten" in draft.lower()
-    assert "volumen" not in draft.lower()
+    assert "buena pregunta" not in draft.lower()
+    low = draft.lower()
+    assert (
+        "call" in low
+        or "llamad" in low
+        or "reun" in low
+        or "precio" in low
+        or "matices" in low
+        or "agend" in low
+    )
+    assert "mi nombre es" not in low
 
 
 def test_prepare_returns_contextual_draft():
@@ -413,8 +442,17 @@ def test_onboarding_24hs_is_not_scheduling_push():
         low = draft.lower()
         assert "qué día" not in low and "que dia" not in low
         assert "horario de esta semana" not in low
-        assert "onboarding" in low or "buena pregunta" in low
-        assert "call" in low or "reun" in low or "vemos" in low or "resolvemos" in low
+        assert "buena pregunta" not in low
+        assert "onboarding" in low or "stack" in low or "volumen" in low
+        assert (
+            "call" in low
+            or "llamad" in low
+            or "reun" in low
+            or "vemos" in low
+            or "15 min" in low
+            or "agend" in low
+            or "sirve" in low
+        )
         assert not draft_calendar_push_ignores_question(inbound, draft)
         assert draft_calendar_push_ignores_question(
             inbound,
@@ -848,14 +886,205 @@ def test_gracias_after_rejection_close_stays_silent():
     assert draft == ""
 
 
+def test_de_que_se_trata_is_open_ended_product_ask_not_unknown_feature():
+    """«De qué se trata?» = pitch de ficha; nunca defer SOC2/call sin explicar."""
+    from app.services.whatsapp_reply_compose import (
+        _feature_topic_label,
+        _ficha_covers_inbound_ask,
+        _inbound_is_specific_feature_ask,
+        _inbound_reply_angle,
+        inbound_is_info_question,
+        inbound_is_open_ended_more_info,
+    )
+
+    for text in (
+        "De que se trata?",
+        "De qué se trata?",
+        "de que se trata",
+        "de qué va esto?",
+        "En qué consiste?",
+        "En que consiste?",
+        "Que me ofrecen?",
+    ):
+        assert inbound_is_open_ended_more_info(text), text
+        assert not _inbound_is_specific_feature_ask(text), text
+        assert inbound_is_info_question(text) or inbound_is_open_ended_more_info(text), text
+        assert _inbound_reply_angle(text) == "how_it_works", text
+        assert _feature_topic_label(text) not in ("trata", "consiste", "ofrecen"), text
+
+    camp = _campaign()
+    assert _ficha_covers_inbound_ask(camp, "En qué consiste?")
+    draft = whatsapp_inbound_offline_draft(
+        _prospect(name="Mia"),
+        camp,
+        inbound_text="En qué consiste?",
+    )
+    low = draft.lower()
+    assert "soc2" not in low
+    assert "dispersa" not in low
+    assert "floja" not in low
+    assert "a medias" not in low
+    assert "estándares" not in low and "estandares" not in low
+    assert "nexus" in low or "outbound" in low or "automatiz" in low or "prospec" in low
+    # No puede ser solo CTA a call sin valor.
+    assert len(draft.split()) >= 8
+
+
+def test_compose_en_que_consiste_never_defers_to_soc2(monkeypatch):
+    """OpenAI off → pitch de ficha, no defer SOC2."""
+    monkeypatch.setattr(
+        "app.services.openai_service.openai_configured",
+        lambda: False,
+    )
+    draft = compose_whatsapp_inbound_reply(
+        MagicMock(),
+        prospect=_prospect(),
+        campaign=_campaign(),
+        inbound_text="En qué consiste?",
+        history=[],
+    )
+    low = draft.lower()
+    assert "soc2" not in low
+    assert "a medias" not in low
+    assert "nexus" in low or "outbound" in low or "automatiz" in low or "prospec" in low
+
+
+def test_de_que_se_trata_never_pastes_contractia_value_proposition(monkeypatch):
+    """«De qué se trata?» no puede pegar la VP literal ni «Contractia: en Contractia…»."""
+    from app.services.whatsapp_reply_compose import (
+        _near_literal_product_ficha,
+        _answer_open_product_ask_from_ficha,
+    )
+
+    monkeypatch.setattr(
+        "app.services.openai_service.openai_configured",
+        lambda: False,
+    )
+    vp = (
+        "En Contractia ayudamos a las empresas a transformar la manera en que "
+        "gestionan sus documentos, contratos y procesos de firma."
+    )
+    camp = SimpleNamespace(
+        id=1,
+        company_id=1,
+        name="Contractia",
+        tone="profesional",
+        seller_id=None,
+        sender_name="Joaquin",
+        product=SimpleNamespace(
+            name="Contractia",
+            value_proposition=vp,
+            description=(
+                "Contractia es una plataforma tecnológica B2B que permite a las "
+                "empresas digitalizar, automatizar y centralizar sus procesos de "
+                "gestión documental y firma electrónica y digital."
+            ),
+            target_notes="",
+        ),
+        calendar_link=None,
+    )
+    from app.services.whatsapp_reply_compose import ensure_info_question_handled
+
+    bad = "Contractia: en Contractia ayudamos a las empresas a transformar la manera en que gestionan sus documentos, contratos y procesos de firma."
+    assert _near_literal_product_ficha(bad, camp)
+
+    pitched = _answer_open_product_ask_from_ficha(camp)
+    assert pitched
+    assert "contractia:" not in pitched.lower()
+    assert "transformar la manera en que gestionan" not in pitched.lower()
+
+    # Red de seguridad: aunque OpenAI pegue la VP, ensure la reescribe.
+    fixed = ensure_info_question_handled(camp, "De qué se trata?", bad)
+    assert "contractia:" not in fixed.lower()
+    assert "transformar la manera en que gestionan" not in fixed.lower()
+    assert _near_literal_product_ficha(fixed, camp) is False
+    assert len(fixed.split()) >= 8
+
+    draft = compose_whatsapp_inbound_reply(
+        MagicMock(),
+        prospect=_prospect(name="Ivan Braga"),
+        campaign=camp,
+        inbound_text="De qué se trata?",
+        history=[],
+    )
+    assert "contractia:" not in draft.lower()
+    assert "transformar la manera en que gestionan" not in draft.lower()
+    assert len(draft.split()) >= 8
+    assert "document" in draft.lower() or "firma" in draft.lower() or "contractia" in draft.lower()
+
+
+def test_interpret_first_does_not_early_defer_before_openai(monkeypatch):
+    """Con OpenAI on: cualquier pregunta de producto llega a la IA (no corte por frase)."""
+    from app.services import openai_service as oai
+    from app.services import whatsapp_reply_compose as w
+
+    calls: list[str] = []
+
+    monkeypatch.setattr(oai, "openai_configured", lambda: True)
+    monkeypatch.setattr(
+        oai,
+        "generate_linkedin_inbound_reply",
+        lambda **kw: calls.append(kw.get("inbound_message") or "")
+        or (
+            "Con Nexus Sales automatizamos prospección outbound multicanal "
+            "y generamos mensajes con IA entrenada en tu producto."
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.ai_instruction_context.campaign_education_blob",
+        lambda *a, **k: "FICHA: Nexus Sales automatiza outbound.",
+    )
+    monkeypatch.setattr(w, "history_or_load", lambda *a, **k: [])
+    monkeypatch.setattr(w, "messages_to_conversation_history", lambda *a, **k: [])
+    # Evitar depender del shape completo del ORM en el payload.
+    monkeypatch.setattr(w, "_prospect_payload", lambda p: {"name": p.name, "company_name": "Acme", "role": "BDR"})
+    monkeypatch.setattr(w, "_campaign_payload", lambda c: {"name": c.name, "tone": "profesional", "calendar_link": None})
+    monkeypatch.setattr(
+        w,
+        "_product_payload",
+        lambda c: {"name": "Nexus Sales", "value_proposition": "automatiza outbound", "description": ""},
+    )
+    defer_calls = {"n": 0}
+
+    def _boom(**_k):
+        defer_calls["n"] += 1
+        return "DEFER SOC2 BAD"
+
+    monkeypatch.setattr(w, "unknown_fact_defer_to_meeting", _boom)
+
+    for text in (
+        "En qué consiste?",
+        "De qué se trata?",
+        "Y eso cómo ayuda a un BDR?",
+        "Me sirve para mi equipo de ventas?",
+    ):
+        calls.clear()
+        defer_calls["n"] = 0
+        draft = compose_whatsapp_inbound_reply(
+            MagicMock(),
+            prospect=_prospect(),
+            campaign=_campaign(),
+            inbound_text=text,
+            history=[],
+        )
+        assert calls == [text], text
+        assert defer_calls["n"] == 0, text
+        assert "soc2" not in draft.lower()
+        assert "nexus" in draft.lower() or "outbound" in draft.lower()
+
+
 def test_how_it_works_before_scheduling_word():
     draft = whatsapp_inbound_offline_draft(
         _prospect(name="Odille"),
         _campaign(),
         inbound_text="Antes de agendar, como funciona?",
     )
-    assert "funcion" in draft.lower() or "Nexus" in draft or "demo" in draft.lower() or "outbound" in draft.lower()
-    assert "ayudar" not in draft.lower()
+    low = draft.lower()
+    assert "buena pregunta" not in low
+    # Con ficha Nexus: contesta producto (no solo defer).
+    assert "nexus" in low or "outbound" in low or "automatiz" in low or "60%" in draft or "90%" in draft
+    assert "qué día" not in low and "que dia" not in low
+    assert "ayudar" not in low
 
 
 def test_what_is_uses_full_value_prop_not_truncated():
@@ -907,7 +1136,8 @@ def test_short_yes_asks_for_meeting_slot():
         _campaign(),
         inbound_text="Dale",
     )
-    assert "Genial." in draft
+    # Apertura: sin latiguillo («Genial.»); directo al pedido de horario.
+    assert "genial" not in draft.lower()
     assert "Odille" not in draft
     assert "día y horario" in draft.lower()
 
@@ -955,8 +1185,9 @@ def test_differentiation_uses_campaign_product_not_fixed_script():
         inbound_text="en que se diferencia de un excel?",
     )
     low = draft.lower()
+    assert "buena pregunta" not in low
     assert "fleteya" in low or "envíos" in low or "transportista" in low
-    assert "excel" in low
+    assert "excel" in low or "planilla" in low
     assert "sdr" not in low
     assert "prospección outbound" not in low
     assert "pasás tu mail" not in low

@@ -144,6 +144,31 @@ def load_whatsapp_inbound_window(db: Session, *, prospect_id: int) -> str:
     return "\n".join(p for p in parts if p).strip()
 
 
+def prefer_latest_slot_inbound(window_or_body: str) -> str:
+    """Si el bloque tiene varias líneas y la última trae horario, priorizar esa.
+
+    Evita que «10am no podés?» + «sí, a las 10:30» se parseé como 10:00 otra vez.
+    """
+    raw = (window_or_body or "").strip()
+    if not raw:
+        return raw
+    lines = [ln.strip() for ln in re.split(r"[\n\r]+", raw) if ln.strip()]
+    if len(lines) <= 1:
+        return raw
+    last = lines[-1]
+    try:
+        from app.services.meeting_slot_parser import (
+            parse_meeting_slot,
+            prospect_proposed_meeting_slot,
+        )
+
+        if prospect_proposed_meeting_slot(last) and parse_meeting_slot(last) is not None:
+            return last
+    except Exception:
+        pass
+    return raw
+
+
 def last_substantial_whatsapp_inbound_plain(
     db: Session, *, prospect_id: int
 ) -> str:
@@ -662,21 +687,34 @@ def _execute_meow_auto_reply_delivery(
 
     mid = iar._norm_gmail_mid(inbound_id)
     silence = auto_reply_silenced(prospect)
+    # Mismo contrato que mail: el «te agendé» debe salir aunque el status ya
+    # sea meeting_booked (se setea en el mismo turno al confirmar el slot).
     if silence:
+        from app.services.meeting_scheduling_extras import looks_like_booking_closing_reply
+
+        allow_closing = silence in ("meeting_booked", "meeting_done") and looks_like_booking_closing_reply(
+            reply_body
+        )
+        if not allow_closing:
+            logger.info(
+                "[wa_meow_auto_reply] aborted before send prospect_id=%s silence=%s",
+                prospect.id,
+                silence,
+            )
+            iar.record_auto_reply_receipt(
+                db,
+                company_id=int(campaign.company_id),
+                campaign_id=int(campaign.id),
+                prospect_id=int(prospect.id),
+                inbound_gmail_message_id=mid,
+                outcome="skipped",
+            )
+            return "skipped"
         logger.info(
-            "[wa_meow_auto_reply] aborted before send prospect_id=%s silence=%s",
-            prospect.id,
+            "[wa_meow_auto_reply] allowing booking confirmation despite silence=%s prospect_id=%s",
             silence,
+            prospect.id,
         )
-        iar.record_auto_reply_receipt(
-            db,
-            company_id=int(campaign.company_id),
-            campaign_id=int(campaign.id),
-            prospect_id=int(prospect.id),
-            inbound_gmail_message_id=mid,
-            outcome="skipped",
-        )
-        return "skipped"
 
     if not _meow_inbound_auto_send_enabled():
         return _execute_whatsapp_delivery(
@@ -712,16 +750,16 @@ def _execute_meow_auto_reply_delivery(
         )
         return "skipped_already"
 
-    burst, _detail = _wa_auto_send_burst_blocked(db, prospect=prospect, inbound_id=inbound_id)
+    burst, detail = _wa_auto_send_burst_blocked(db, prospect=prospect, inbound_id=inbound_id)
     if burst:
-        return _execute_whatsapp_delivery(
-            db,
-            campaign=campaign,
-            prospect=prospect,
-            inbound_id=mid,
-            reply_body=text,
-            delivery="draft",
+        # Sin inbound nuevo en DB: no quemar draft (worker lo completa y nunca manda).
+        logger.warning(
+            "[wa_meow_auto_reply] burst skip prospect_id=%s inbound=%s detail=%s",
+            prospect.id,
+            mid[:48],
+            detail,
         )
+        return "skipped_burst"
 
     to_digits = prospect_whatsapp_digits(prospect)
     if not to_digits:
@@ -776,12 +814,91 @@ def _execute_meow_auto_reply_delivery(
     from app.services.whatsapp_meow_service import set_chat_presence
 
     text = prepare_outbound_text(text, prospect=prospect, cold=False)
+    # Nombre comercial corto (nunca «Contractia | Plataforma…»).
+    try:
+        from app.services.outreach_display_names import scrub_piped_product_title_in_body
+
+        prod = getattr(getattr(prospect, "campaign", None), "product", None)
+        pname = (getattr(prod, "name", None) or "").strip()
+        if pname:
+            text = scrub_piped_product_title_in_body(text, product_name=pname)
+    except Exception:
+        pass
     # Réplicas: 2–3 burbujas con sentido (mismo split que secuencia), no un choclo.
     from app.services.whatsapp_meow_sequence import split_whatsapp_default_bubbles
 
-    bubbles = split_whatsapp_default_bubbles(text) if text.strip() else []
-    if len(bubbles) > 3:
-        bubbles = [*bubbles[:2], "\n\n".join(bubbles[2:])]
+    from app.services.whatsapp_meow_sequence import _WA_BUBBLE_MAX_INBOUND
+
+    bubbles = (
+        split_whatsapp_default_bubbles(
+            text,
+            max_bubbles=_WA_BUBBLE_MAX_INBOUND,
+            pack_cold=False,
+        )
+        if text.strip()
+        else []
+    )
+    # Anti-spam: no reenviar la PREGUNTA «¿Me pasás tu mail…?» si ya salió.
+    # No tocar «Cuando me pases el mail…» (confirmación suave de horario).
+    if bubbles:
+        ask_q_re = re.compile(
+            r"(?i)^\s*¿?\s*(?:me\s+)?pas[aá]s?\s+tu\s+mail|"
+            r"^\s*¿?\s*pasame\s+tu\s+mail|"
+            r"pas[aá]s?\s+tu\s+mail\s+(?:as[ií]|para)"
+        )
+        # Dedupe dentro del mismo envío (misma pregunta 2 veces en el body).
+        seen_ask = False
+        deduped_bubbles: list[str] = []
+        for b in bubbles:
+            if ask_q_re.search((b or "").strip()):
+                if seen_ask:
+                    continue
+                seen_ask = True
+            deduped_bubbles.append(b)
+        bubbles = deduped_bubbles
+        last_plain = ""
+        try:
+            from app.services.whatsapp_reply_compose import _last_whatsapp_outbound_plain
+
+            last_plain = (_last_whatsapp_outbound_plain(prospect, db) or "").strip().lower()
+        except Exception:
+            last_plain = ""
+        if last_plain and ask_q_re.search(last_plain):
+            filtered = [b for b in bubbles if not ask_q_re.search((b or "").strip())]
+            if filtered:
+                bubbles = filtered
+            elif bubbles and all(ask_q_re.search((b or "").strip()) for b in bubbles):
+                logger.info(
+                    "[wa_meow_auto_reply] skip duplicate ask-email prospect_id=%s",
+                    prospect.id,
+                )
+                iar.record_auto_reply_receipt(
+                    db,
+                    company_id=cid,
+                    campaign_id=int(campaign.id),
+                    prospect_id=int(prospect.id),
+                    inbound_gmail_message_id=mid,
+                    outcome="skipped",
+                )
+                return "skipped"
+        # Tras sacar el ask-mail: no reenviar el mismo «Genial, el martes…» del mensaje anterior.
+        if last_plain and bubbles:
+            rem = re.sub(r"\s+", " ", "\n".join(bubbles)).strip().lower()
+            last_n = re.sub(r"\s+", " ", last_plain).strip().lower()
+            if rem and last_n and (rem == last_n or rem in last_n or last_n.startswith(rem[:48])):
+                logger.info(
+                    "[wa_meow_auto_reply] skip duplicate outbound fragment prospect_id=%s",
+                    prospect.id,
+                )
+                iar.record_auto_reply_receipt(
+                    db,
+                    company_id=cid,
+                    campaign_id=int(campaign.id),
+                    prospect_id=int(prospect.id),
+                    inbound_gmail_message_id=mid,
+                    outcome="skipped",
+                )
+                return "skipped"
     base_key = f"inbound-reply-{prospect.id}-{mid[:48]}"
     meow_msg = None
     to_jid = _digits_to_jid(to_digits)
@@ -874,41 +991,61 @@ def _execute_meow_auto_reply_delivery(
         return "failed"
 
     text = "\n\n".join(sent_bubbles)
-    note_person_sent(int(campaign.seller_id or 0), int(prospect.id))
-    hist_text = f"{marker}\n[WhatsApp · respuesta automática Nexus · nativo]\n\n{text}"
-    db.add(
-        make_message(
-            prospect_id=prospect.id,
-            campaign_id=campaign.id,
-            sender_type="ai",
-            message=hist_text,
-            channel="whatsapp",
-            direction="outbound",
-            whatsapp_message_id=meow_msg.whatsapp_msg_id or base_key,
+    # Meow ya entregó: el bookkeeping NO puede dejar receipt en «sending»
+    # (si falla, igual marcamos sent — idempotency evita re-enviar burbujas).
+    try:
+        note_person_sent(int(campaign.seller_id or 0), int(prospect.id))
+        hist_text = f"{marker}\n[WhatsApp · respuesta automática Nexus · nativo]\n\n{text}"
+        db.add(
+            make_message(
+                prospect_id=prospect.id,
+                campaign_id=campaign.id,
+                sender_type="ai",
+                message=hist_text,
+                channel="whatsapp",
+                direction="outbound",
+                whatsapp_message_id=meow_msg.whatsapp_msg_id or base_key,
+            )
         )
-    )
-    followup_engine.record_ai_outbound(
-        db,
-        prospect,
-        campaign_calendar_link=campaign.calendar_link or "",
-        outbound_text=text,
-        closes_inbound_review=True,
-    )
-    from app.services import whatsapp_assisted_service as was
+        try:
+            followup_engine.record_ai_outbound(
+                db,
+                prospect,
+                campaign_calendar_link=campaign.calendar_link or "",
+                outbound_text=text,
+                closes_inbound_review=True,
+            )
+        except TypeError:
+            followup_engine.record_ai_outbound(
+                db,
+                prospect,
+                campaign_calendar_link=campaign.calendar_link or "",
+                outbound_text=text,
+            )
+        from app.services import whatsapp_assisted_service as was
 
-    prospect.whatsapp_assisted_draft = None
-    prospect.whatsapp_assist_session_id = None
-    was._set_assist_status(prospect, was.STATUS_SENT)
-    if prospect.status not in (
-        ProspectStatus.meeting_booked.value,
-        ProspectStatus.not_interested.value,
-    ):
-        prospect.status = ProspectStatus.replied.value
-    mseq._append_log(
-        campaign,
-        f"Nexus envió respuesta automática por WhatsApp nativo · {prospect.name or prospect.id}",
-        kind="outbound",
-    )
+        prospect.whatsapp_assisted_draft = None
+        prospect.whatsapp_assist_session_id = None
+        was._set_assist_status(prospect, was.STATUS_SENT)
+        if prospect.status not in (
+            ProspectStatus.meeting_booked.value,
+            ProspectStatus.not_interested.value,
+        ):
+            prospect.status = ProspectStatus.replied.value
+        mseq._append_log(
+            campaign,
+            f"Nexus envió respuesta automática por WhatsApp nativo · {prospect.name or prospect.id}",
+            kind="outbound",
+        )
+        _close_chat_after_booking_closing_sent(
+            db, prospect=prospect, reply_body=text, campaign=campaign
+        )
+    except Exception:
+        logger.exception(
+            "[wa_meow_auto_reply] post-send bookkeeping failed prospect_id=%s "
+            "(mensaje ya salió por Meow — forzamos receipt sent)",
+            prospect.id,
+        )
     iar.record_auto_reply_receipt(
         db,
         company_id=cid,
@@ -916,9 +1053,6 @@ def _execute_meow_auto_reply_delivery(
         prospect_id=int(prospect.id),
         inbound_gmail_message_id=mid,
         outcome="sent",
-    )
-    _close_chat_after_booking_closing_sent(
-        db, prospect=prospect, reply_body=text, campaign=campaign
     )
     return "sent"
 
@@ -957,6 +1091,7 @@ def deliver_whatsapp_auto_reply_for_inbound(
     allow_meta_send: bool = False,
     allow_meow_send: bool = False,
     meow_session_row: WhatsappMeowSession | None = None,
+    allow_meeting_confirmation: bool = False,
 ) -> str:
     """
     Tras inbound WhatsApp persistido.
@@ -993,17 +1128,34 @@ def deliver_whatsapp_auto_reply_for_inbound(
     if company and getattr(company, "global_automation_stop", False):
         return _skip("skipped_disabled", "parada global")
 
-    from app.services.meeting_scheduling_extras import auto_reply_silenced
+    from app.services.meeting_scheduling_extras import (
+        auto_reply_silenced,
+        looks_like_booking_closing_reply,
+    )
 
     silence = auto_reply_silenced(prospect)
     if silence:
-        labels = {
-            "ai_paused": "IA pausada para prospecto",
-            "manual_pause": "secuencia pausada por el SDR: no auto-contestar",
-            "meeting_booked": "reunión ya agendada: no contestar",
-            "meeting_done": "reunión cerrada: no contestar",
-        }
-        return _skip("skipped", labels.get(silence, silence))
+        parked = (getattr(prospect, "whatsapp_assisted_draft", None) or "").strip()
+        allow_closing = (
+            silence in ("meeting_booked", "meeting_done")
+            and (
+                allow_meeting_confirmation
+                or looks_like_booking_closing_reply(parked)
+            )
+        )
+        if not allow_closing:
+            labels = {
+                "ai_paused": "IA pausada para prospecto",
+                "manual_pause": "secuencia pausada por el SDR: no auto-contestar",
+                "meeting_booked": "reunión ya agendada: no contestar",
+                "meeting_done": "reunión cerrada: no contestar",
+            }
+            return _skip("skipped", labels.get(silence, silence))
+        logger.info(
+            "[wa_auto_reply] allowing booking confirmation despite silence=%s prospect_id=%s",
+            silence,
+            prospect.id,
+        )
 
     from app.services.inbound_reply_limits import leftover_qa_inbound_id, leftover_qa_whatsapp_prospect
 
@@ -1063,22 +1215,31 @@ def deliver_whatsapp_auto_reply_for_inbound(
         body = load_whatsapp_inbound_plain(db, prospect_id=int(prospect.id), inbound_id=mid)
     window = load_whatsapp_inbound_window(db, prospect_id=int(prospect.id))
     if window:
-        body = window
+        body = prefer_latest_slot_inbound(window)
     from app.services.whatsapp_reply_compose import inbound_is_thin, merge_quoted_inbound
 
     if inbound_is_thin(body):
         prev = last_substantial_whatsapp_inbound_plain(db, prospect_id=int(prospect.id))
         body = merge_quoted_inbound(body, prev)
-    # El hilo puede haber crecido durante la espera: no reusar un lock viejo.
-    locked_early = ""
-    if not window:
-        locked_early = _locked_reply_body_for_worker(
-            db,
-            prospect=prospect,
-            inbound_id=mid,
-            force_immediate=force_immediate,
-            inbound_plain=body,
+    # Lock del worker / borrador parkado. Si hay window de FU normal, no reusar
+    # un lock viejo. Excepción: confirmación de agenda («te agendé») — el window
+    # suele ser solo el mail; sin esto el brain skipea por meeting_booked.
+    locked_early = _locked_reply_body_for_worker(
+        db,
+        prospect=prospect,
+        inbound_id=mid,
+        force_immediate=force_immediate,
+        inbound_plain=body,
+    )
+    if (
+        window
+        and locked_early
+        and not (
+            allow_meeting_confirmation
+            or looks_like_booking_closing_reply(locked_early)
         )
+    ):
+        locked_early = ""
     if len(body) < 2 and not (locked_early or "").strip():
         return _skip("skipped", "cuerpo inbound vacío")
     if len(body) < 2:
@@ -1127,15 +1288,8 @@ def deliver_whatsapp_auto_reply_for_inbound(
             cap_skip_detail(prospect, ai_count, ai_cap),
         )
 
-    reply_body = ""
-    if not window:
-        reply_body = _locked_reply_body_for_worker(
-            db,
-            prospect=prospect,
-            inbound_id=mid,
-            force_immediate=force_immediate,
-            inbound_plain=body,
-        )
+    reply_body = (locked_early or "").strip()
+    brain = None
 
     from app.services.commercial_conversation_state import inbound_requires_orchestrator
 
@@ -1153,61 +1307,70 @@ def deliver_whatsapp_auto_reply_for_inbound(
 
     if not (reply_body or "").strip():
         from app.services.inbound_reply_limits import prospect_commercial_testing
-        from app.services.nexus_brain import run_inbound_brain_turn
 
-        brain = run_inbound_brain_turn(
-            db,
-            campaign=campaign,
-            prospect=prospect,
-            inbound_text=body,
-            channel="whatsapp",
-            sig=sig,
-            reply_objective=None,
-            testing=prospect_commercial_testing(prospect),
-        )
-        # Persistir pending_slot / commercial.slot_at antes del humanize/schedule
-        # (el commit temprano de «sending» deja el prospect expirado).
         try:
-            db.flush()
-        except Exception:
-            logger.debug("flush after brain turn failed prospect_id=%s", prospect.id, exc_info=True)
-        try:
-            from app.services.ai_decision_log import record_ai_decision
+            from app.services.nexus_brain import run_inbound_brain_turn
 
-            record_ai_decision(
+            brain = run_inbound_brain_turn(
                 db,
-                company_id=int(campaign.company_id),
-                campaign_id=int(campaign.id),
-                prospect_id=int(prospect.id),
-                event_type="brain_turn",
-                decision=f"brain_{brain.action}",
-                summary=(
-                    f"Brain WA {'agente' if brain.used_agent else 'especialistas'} · "
-                    f"{brain.action}"
-                ),
-                payload={
-                    "used_agent": brain.used_agent,
-                    "action": brain.action,
-                    "channel": "whatsapp",
-                    "trace": brain.agent_trace[-12:],
-                },
-                confidence=0.8 if brain.used_agent else 0.7,
+                campaign=campaign,
+                prospect=prospect,
+                inbound_text=body,
+                channel="whatsapp",
+                sig=sig,
+                reply_objective=None,
+                testing=prospect_commercial_testing(prospect),
             )
         except Exception:
-            logger.debug("brain_turn log skipped", exc_info=True)
-
-        if brain.action == "skip_autoresponder":
-            return _skip("skipped", brain.skip_reason or "respuesta automática")
-        if brain.should_skip and brain.action == "skip":
-            return _skip("skipped", brain.skip_reason or "policy")
-
-        reply_body = (brain.reply_body or "").strip()
-        if not reply_body and inbound_requires_orchestrator(prospect, body):
-            from app.services.whatsapp_reply_compose import whatsapp_inbound_offline_draft
-
-            reply_body = whatsapp_inbound_offline_draft(
-                prospect, campaign, inbound_text=body, db=db
+            logger.exception(
+                "[wa_auto_reply] brain turn failed prospect_id=%s — fallback offline",
+                prospect.id,
             )
+            brain = None
+        if brain is not None:
+            # Persistir pending_slot / commercial.slot_at antes del humanize/schedule
+            # (el commit temprano de «sending» deja el prospect expirado).
+            try:
+                db.flush()
+            except Exception:
+                logger.debug("flush after brain turn failed prospect_id=%s", prospect.id, exc_info=True)
+            try:
+                from app.services.ai_decision_log import record_ai_decision
+
+                record_ai_decision(
+                    db,
+                    company_id=int(campaign.company_id),
+                    campaign_id=int(campaign.id),
+                    prospect_id=int(prospect.id),
+                    event_type="brain_turn",
+                    decision=f"brain_{brain.action}",
+                    summary=(
+                        f"Brain WA {'agente' if brain.used_agent else 'especialistas'} · "
+                        f"{brain.action}"
+                    ),
+                    payload={
+                        "used_agent": brain.used_agent,
+                        "action": brain.action,
+                        "channel": "whatsapp",
+                        "trace": brain.agent_trace[-12:],
+                    },
+                    confidence=0.8 if brain.used_agent else 0.7,
+                )
+            except Exception:
+                logger.debug("brain_turn log skipped", exc_info=True)
+
+            if brain.action == "skip_autoresponder":
+                return _skip("skipped", brain.skip_reason or "respuesta automática")
+            if brain.should_skip and brain.action == "skip":
+                return _skip("skipped", brain.skip_reason or "policy")
+
+            reply_body = (brain.reply_body or "").strip()
+            if not reply_body and inbound_requires_orchestrator(prospect, body):
+                from app.services.whatsapp_reply_compose import whatsapp_inbound_offline_draft
+
+                reply_body = whatsapp_inbound_offline_draft(
+                    prospect, campaign, inbound_text=body, db=db
+                )
     if not reply_body:
         from app.services.whatsapp_reply_compose import (
             continue_outbound_thread,
@@ -1237,6 +1400,32 @@ def deliver_whatsapp_auto_reply_for_inbound(
             prospect, campaign, inbound_text=body, db=db
         )
         reply_body = strip_whatsapp_email_signature(reply_body or "")
+    # Sin Calendar real: jamás mandar «Te envío la invitación…» inventado (regresión Ivan).
+    try:
+        from app.services.meeting_scheduling_extras import looks_like_booking_closing_reply
+        from app.services.outbound_text_normalize import strip_unverified_meeting_claims
+        from app.services.whatsapp_reply_compose import draft_claims_unverified_booking
+
+        brain_action = getattr(brain, "action", None) if brain is not None else None
+        real_confirm = brain_action == "booked" or looks_like_booking_closing_reply(reply_body)
+        if not real_confirm and (
+            draft_claims_unverified_booking(reply_body)
+            or strip_unverified_meeting_claims(reply_body) != (reply_body or "").strip()
+        ):
+            cleaned = strip_unverified_meeting_claims(reply_body)
+            if cleaned != (reply_body or "").strip():
+                logger.warning(
+                    "[wa_auto_reply] stripped unverified booking claim prospect_id=%s",
+                    prospect.id,
+                )
+            reply_body = cleaned
+            if not (reply_body or "").strip():
+                reply_body = whatsapp_inbound_offline_draft(
+                    prospect, campaign, inbound_text=body, db=db
+                )
+                reply_body = strip_whatsapp_email_signature(reply_body or "")
+    except Exception:
+        logger.debug("wa strip unverified booking failed", exc_info=True)
     from app.services.whatsapp_reply_compose import (
         _last_whatsapp_outbound_plain,
         ensure_info_question_handled,
@@ -1256,6 +1445,53 @@ def deliver_whatsapp_auto_reply_for_inbound(
             "[wa_auto_reply] info-question gate rewrote reply prospect_id=%s",
             prospect.id,
         )
+    # Slot concreto / eligió alternativa: nunca re-preguntar ni re-pegar el mismo menú.
+    try:
+        from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+        from app.services.inbound_turn_orchestrator import resolve_inbound_scheduling_reply
+
+        low_reply = (reply_body or "").lower()
+        last_out = (_last_whatsapp_outbound_plain(prospect, db) or "").strip().lower()
+        asks_slot_again = bool(
+            re.search(
+                r"qu[eé]\s+d[ií]a\s+y\s+horario|qu[eé]\s+d[ií]a\s+te\s+queda|"
+                r"horario\s+te\s+queda\s+bien|coordinamos\s+una\s+(llamada|charla)|"
+                r"te\s+sirve\s+alguno|no\s+tengo\s+a\s+las",
+                low_reply,
+            )
+        )
+        repeats_alternatives = bool(
+            last_out
+            and low_reply
+            and ("te sirve alguno" in last_out or "no tengo a las" in last_out)
+            and (
+                low_reply[:80] in last_out
+                or last_out[:80] in low_reply
+                or ("te sirve alguno" in low_reply and "te sirve alguno" in last_out)
+            )
+        )
+        if prospect_proposed_meeting_slot(body) and (asks_slot_again or repeats_alternatives):
+            booking_text = prefer_latest_slot_inbound(body)
+            dec = resolve_inbound_scheduling_reply(
+                db,
+                campaign=campaign,
+                prospect=prospect,
+                inbound_text=booking_text,
+                reply_objective="agendar",
+                sig=sig,
+                suggested_reply=reply_body or "",
+                testing=False,
+            )
+            fixed = (getattr(dec, "reply_body", None) or "").strip()
+            if fixed and fixed.lower() != low_reply:
+                logger.warning(
+                    "[wa_auto_reply] slot gate replaced ask-again prospect_id=%s action=%s",
+                    prospect.id,
+                    getattr(dec, "action", None),
+                )
+                reply_body = fixed
+    except Exception:
+        logger.debug("slot ask-again gate failed", exc_info=True)
     if not (reply_body or "").strip():
         return _skip("skipped", "sin texto de réplica")
 
@@ -1346,13 +1582,18 @@ def deliver_whatsapp_auto_reply_for_inbound(
         )
 
     if want_auto_send and can_deliver and not force_draft and not send_now:
+        from app.services.meeting_scheduling_extras import looks_like_booking_closing_reply as _closing
+
         task_id = iar.schedule_inbound_auto_send(
             db,
             campaign=campaign,
             prospect=prospect,
             inbound_gmail_message_id=mid,
             channel="whatsapp",
-            planned={"body": reply_body},
+            planned={
+                "body": reply_body,
+                "is_meeting_confirmation": _closing(reply_body),
+            },
         )
         if task_id is not None:
             park_draft_for_auto_send(prospect, reply_body)

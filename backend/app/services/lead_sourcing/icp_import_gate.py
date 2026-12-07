@@ -300,14 +300,11 @@ def assess_icp_identity(
             "ubicación desconocida (ICP región e industria configuradas)",
         )
 
-    # Región: si es la única dim firmográfica y falta el país → rechazo.
-    # Si hay industria/tamaño verificable, desconocido → casi (Prospeo a menudo no manda país).
+    # Región sola + país ausente: Prospeo search ya filtró person_location_search,
+    # pero a menudo no manda country en el hit. No hard-reject → casi (cupo vía rol).
+    # Si el país viene contradictorio, ya se rechazó arriba.
     if geo_unknown and not industry_active and not size_active:
-        return (
-            ICP_TIER_REJECT,
-            0,
-            "ubicación desconocida (ICP región configurada)",
-        )
+        return ICP_TIER_NEAR, 40, None
 
     # Tamaño desconocido: no hard-reject si hay otra evidencia (rol+geo/industria).
     # Prospeo suele omitir headcount; rechazar a ciegas deja campañas en 0.
@@ -401,11 +398,12 @@ def contact_quality_rank(lead: Any) -> int:
     return 2 - verified
 
 
-def icp_lead_rank_key(lead: Any, campaign: Any) -> tuple[int, int, int, int]:
+def icp_lead_rank_key(lead: Any, campaign: Any) -> tuple[int, int, int, int, int]:
     """
     Clave de ordenamiento para llenar cupo (solo ordena, no descarta a nadie):
-    1) grupo de contacto: mail+celular verificados → uno solo → ninguno (último recurso)
-    2) dentro del grupo, mejor ICP: tier (perfecto → casi), identity y compatibility_score
+    1) más canales de la secuencia cubiertos (día 1 ya es hard-gate en importable)
+    2) grupo de contacto: mail+celular verificados → uno solo → ninguno
+    3) dentro del grupo, mejor ICP: tier (perfecto → casi), identity y compatibility_score
     """
     emp = getattr(lead, "employee_count", None)
     try:
@@ -424,7 +422,15 @@ def icp_lead_rank_key(lead: Any, campaign: Any) -> tuple[int, int, int, int]:
         size_origin=getattr(lead, "size_origin", None),
     )
     compat = int(getattr(lead, "compatibility_score", None) or 0)
-    return (contact_quality_rank(lead), tier, -identity, -compat)
+    try:
+        from app.services.lead_sourcing.prospecting_lead import (
+            sequence_channel_coverage_count,
+        )
+
+        coverage = int(sequence_channel_coverage_count(lead, campaign) or 0)
+    except Exception:  # noqa: BLE001
+        coverage = 0
+    return (-coverage, contact_quality_rank(lead), tier, -identity, -compat)
 
 
 def icp_import_gate_reason(

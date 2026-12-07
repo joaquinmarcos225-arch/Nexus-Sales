@@ -438,3 +438,72 @@ def test_sequence_gmail_does_not_resend_if_id_already_saved(
     assert out["already_sent"] is True
     assert out["gmail_message_id"] == "gm-saved"
     mock_send.assert_not_called()
+
+
+@patch("app.services.daily_send_limits.can_send", return_value=True)
+@patch("app.services.daily_send_limits.email_address_bounced", return_value=False)
+@patch("app.services.sequence_touch_gmail.send_email_for_user")
+@patch("app.services.sequence_touch_gmail.get_valid_gmail_connection")
+@patch("app.services.sequence_touch_gmail.om.is_real_mode", return_value=True)
+def test_sequence_gmail_day1_skips_if_initial_blast_already_sent(
+    _real, mock_conn, mock_send, _bounced, _can, monkeypatch
+):
+    """Kickoff no re-manda Día 1 si el blast 'primer contacto automático' ya salió."""
+    from app.models.outreach import OutreachMessage
+    from app.models.user import User
+    from app.services.sequence_touch_gmail import deliver_sequence_email_touch_via_gmail
+    from tests.test_explorar import _campaign, _prospect, _session, _setup
+
+    monkeypatch.setenv("NEXUS_AUTO_SEND_ENABLED", "1")
+    db = _session()
+    cid, uid = _setup(db)
+    user = db.get(User, uid)
+    camp = _campaign(db, cid, uid, prospect_count=1)
+    camp.outreach_email_mode = "auto_send"
+    p = _prospect(
+        db,
+        camp,
+        name="Eduardo",
+        email="fernandezjoaquinjose@gmail.com",
+        owner_user_id=uid,
+    )
+    db.add(
+        OutreachMessage(
+            prospect_id=p.id,
+            campaign_id=camp.id,
+            sender_type="ai",
+            message="[Gmail · primer contacto automático Nexus]\nAsunto: Hola\n\nCuerpo",
+            channel="email",
+            direction="outbound",
+            gmail_message_id="gm-initial-blast",
+        )
+    )
+    db.commit()
+
+    out = deliver_sequence_email_touch_via_gmail(
+        db,
+        user=user,
+        campaign=camp,
+        prospect=p,
+        day=1,
+        subject="Hola otra vez",
+        body="No debería salir",
+    )
+    assert out["already_sent"] is True
+    assert out["gmail_message_id"] == "gm-initial-blast"
+    mock_send.assert_not_called()
+
+
+def test_initial_outreach_skips_when_sequence_already_claimed(monkeypatch):
+    from app.services.real_initial_outreach import deliver_initial_outreach_via_gmail
+
+    monkeypatch.setenv("NEXUS_REAL_MODE", "1")
+    db = MagicMock()
+    db.get.return_value = SimpleNamespace(global_automation_stop=False)
+    campaign = SimpleNamespace(automation_paused=False, company_id=1)
+    prospect = SimpleNamespace(
+        id=1,
+        email="ana@acme.com",
+        sequence_started_at=datetime.now(UTC),
+    )
+    assert deliver_initial_outreach_via_gmail(db, campaign=campaign, prospect=prospect, education="") == "skipped"

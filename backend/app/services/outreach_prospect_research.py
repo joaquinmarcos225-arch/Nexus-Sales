@@ -361,10 +361,35 @@ def _deterministic_research_brief(
             "Gancho: dato no confirmado (usar rol/empresa CRM).\n"
             "Ángulo producto: anclar al valor del producto sin inventar métricas."
         )
-    body = "\n".join(f"- {s}" for s in snippets[:5])
+    # Directorios (ZoomInfo, etc.) inventan industria/HQ: no van al mensaje si el CRM no lo tiene.
+    usable: list[str] = []
+    for s in snippets[:8]:
+        low = (s or "").lower()
+        if re.search(
+            r"zoominfo|operates in the .+ industry|headquartered in|"
+            r"broadcasting industry|1mto5m of revenue|employs \d",
+            low,
+        ):
+            # Solo conservar si el CRM ya tiene industria alineada.
+            crm_ind = (industry or "").strip().lower()
+            if not crm_ind or crm_ind in {"—", "-"}:
+                continue
+            if crm_ind not in low and not any(t in low for t in crm_ind.split() if len(t) > 3):
+                continue
+        usable.append(s)
+        if len(usable) >= 5:
+            break
+    if not usable:
+        return (
+            f"{head}\n"
+            "Gancho: dato no confirmado (usar rol/empresa CRM; no inventar sector/país de directorios web).\n"
+            "Ángulo producto: anclar al valor del producto sin inventar métricas."
+        )
+    body = "\n".join(f"- {s}" for s in usable)
     return (
         f"{head}\n"
-        "Hallazgos web (usar solo evidencia explícita; si no hay gancho claro: dato no confirmado):\n"
+        "Hallazgos web (NUNCA atribuir industria/país/sede al prospecto si el CRM no lo tiene; "
+        "si no hay gancho claro: dato no confirmado):\n"
         f"{body}"
     )
 

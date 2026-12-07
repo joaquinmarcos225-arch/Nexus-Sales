@@ -242,7 +242,11 @@ def test_cold_bank_crm_hook_passes_validator():
 
 
 @pytest.mark.parametrize("channel", ["email", "linkedin", "whatsapp"])
-def test_generate_first_touch_cold_bank_per_channel(channel):
+def test_generate_first_touch_cold_bank_per_channel(channel, monkeypatch):
+    # Sin OpenAI: ejercita el banco (OpenAI-first se cubre en test_product_first_touch_openai).
+    monkeypatch.setattr(
+        "app.services.openai_service.openai_configured", lambda: False
+    )
     prospect = {
         "id": 901,
         "name": "Ana Lopez",

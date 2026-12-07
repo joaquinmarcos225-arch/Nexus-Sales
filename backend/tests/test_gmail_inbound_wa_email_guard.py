@@ -30,11 +30,14 @@ def test_search_skips_without_email_outbound(monkeypatch):
 
 
 def test_thread_sync_skips_and_clears_orphan_thread(monkeypatch):
+    from datetime import UTC, datetime
+
     db = MagicMock()
     prospect = SimpleNamespace(
         id=69,
         email="equipo@costguard.com.ar",
         status="interested",
+        sequence_started_at=datetime.now(UTC),
         gmail_thread_id="1a1d6d2f98ac7c16",
     )
     campaign = SimpleNamespace(id=5)

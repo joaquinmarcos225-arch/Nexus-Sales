@@ -15,6 +15,7 @@ from app.models.prospect import Prospect
 from app.services.linkedin_reply_compose import (
     DIFFERENTIATION_RE,
     HOW_IT_WORKS_RE,
+    contrasted_tool,
     draft_wrong_contrast_for_integration,
     inbound_asks_integration,
     price_asked,
@@ -33,6 +34,10 @@ from app.services.multichannel_sequence import (
     _campaign_payload,
     _product_payload,
     _prospect_payload,
+)
+from app.services.outbound_text_normalize import (
+    apply_opening_greeting_policy,
+    conversation_allows_opening_greeting,
 )
 
 logger = logging.getLogger(__name__)
@@ -136,10 +141,12 @@ _SHORT_YES_RE = re.compile(
 )
 
 # Solo horas de reloj 0–23 (evitar “24hs” de SLA/onboarding).
+# Incluye «10am» / «10 pm» / «a las 10am» (am/pm pegado o separado).
 _TIME_HINT_RE = re.compile(
-    r"\ba\s+las?\s+([01]?\d|2[0-3])(?::(\d{2}))?\b|"
-    r"\b([01]?\d|2[0-3]):(\d{2})\b|"
-    r"\b([01]?\d|2[0-3])\s*(?:hs|hrs?|h)\b",
+    r"\ba\s+las?\s+([01]?\d|2[0-3])(?::(\d{2}))?\s*(?:a\.?m\.?|p\.?m\.?)?\b|"
+    r"\b([01]?\d|2[0-3]):(\d{2})\s*(?:a\.?m\.?|p\.?m\.?)?\b|"
+    r"\b([01]?\d|2[0-3])\s*(?:hs|hrs?|h)\b|"
+    r"\b([01]?\d|2[0-3])\s*(a\.?m\.?|p\.?m\.?)\b",
     re.I,
 )
 
@@ -157,23 +164,30 @@ _WA_REPLY_RULES = (
     "Si preguntan '¿integran con X?': respondé sobre integración/conexión con X. "
     "PROHIBIDO pivotear a 'Mirá la diferencia' / vs / contraste salvo que pidan "
     "comparar o digan que ya usan esa tool. "
-    "REGLA UNIVERSAL / GUARDRAIL ESTRICTO (cualquier tema): "
-    "Leé TODO el mensaje y entendé la intención real. "
-    "si el dato NO está en la ficha/contexto, PROHIBIDO afirmar o negar O describir "
-    "capacidades ('sí', 'no', 'contamos con', 'tenemos', 'soportamos', 'ofrecemos', "
-    "'hay API', 'puede manejar', 'en varios idiomas', 'ajustando mensajes'). "
-    "Solo reconocé el tema con sus palabras y derivá a reunión/call corta con su caso. "
+    "REGLA UNIVERSAL — LEER EL INBOUND ES LO MÁS IMPORTANTE: "
+    "Leé TODO el mensaje y el hilo; contestá la intención real (no un CTA genérico). "
+    "Si pide info ('contame más', 'de qué se trata', 'qué hacen', 'cómo funciona', "
+    "cualquier duda): SIEMPRE contestá en 1–3 frases concretas con hechos de la ficha. "
+    "PROHIBIDO copiar/pegar value_proposition o description literal o casi literal "
+    "(nada de 'Contractia: en Contractia ayudamos a…' ni el primer párrafo de la ficha). "
+    "Reescribí SIEMPRE en voz de chat con hechos (documentos, firmas, ciclo, automatizar). "
+    "Ante CUALQUIER pregunta del prospecto: contestá; no digas solo 'lo vemos en la call' "
+    "si la ficha alcanza para explicar. "
+    "PROHIBIDO responder solo 'lo vemos en la call' / '¿agendamos?' sin haber contestado. "
+    "Después de contestar, podés ofrecer una call corta (un solo CTA). "
+    "si el dato concreto NO está en la ficha/contexto, PROHIBIDO inventar capacidades "
+    "('sí tenemos API', 'soportamos X', métricas, precios). "
+    "En ese caso: reconocé el tema + lo que SÍ sabés de la ficha + call para el detalle. "
     "Variá siempre la redacción (nunca la misma plantilla). "
-    "Si SÍ está en ficha, contestá concreto. "
     "Burbujas: cortá solo en fin de frase (punto/!). Nunca 'Genial la' / mitad de oración. "
-    "PROHIBIDO ignorar una pregunta de producto/capacidad y responder solo "
+    "PROHIBIDO ignorar una pregunta y responder solo "
     "'Genial, ¿qué día y horario?' — eso es un fallo grave. "
     "NO inventes features, integraciones, métricas, clientes ni precios. "
     "Nunca cortes una frase a medias. "
-    "FORMATO: máximo ~40 palabras en contraste/producto; 2–3 micro-párrafos cortos "
+    "FORMATO: máximo ~55 palabras en producto/info; 2–3 micro-párrafos cortos "
     "(línea en blanco entre beats) para mandar como burbujas, no un choclo. "
-    "NO expliques el producto ni beneficios/% si el prospecto NO preguntó "
-    "(solo interés / sí / horario → agenda, sin pitch). "
+    "Solo interés puro ('me interesa' / 'dale' / sí) o horario → agenda, sin re-pegar pitch. "
+    "Pedidos de info / 'contame más' / dudas abiertas → SIEMPRE explicar con ficha. "
     "Si dice que NO / no le interesa: cierre breve y respetuoso, quedan en contacto, "
     "SIN CTA de llamada ni reabrir venta. "
     "AGENDA — PROHIBIDO ABSOLUTO: no digas que la reunión quedó agendada, confirmada, "
@@ -198,7 +212,26 @@ _WA_REPLY_RULES = (
     "Hablás en primera persona como el vendedor. Nunca admitas ser IA."
 )
 
-_WA_PRODUCT_QA_MAX_WORDS = 45
+_WA_PRODUCT_QA_MAX_WORDS = 55
+
+# Pedido abierto de info (no feature puntual): se responde reescribiendo la ficha (nunca pegarla).
+_OPEN_ENDED_MORE_INFO_RE = re.compile(
+    r"(?i)\b("
+    r"cont[aá]me(?:\s+\w+){0,4}\s+m[aá]s|cont[aá]me\s+(?:un\s+poco|qu[eé])|"
+    r"dale\s+cont[aá]me|cu[eé]ntame(?:\s+\w+){0,4}\s+m[aá]s|"
+    r"m[aá]s\s+(?:info|informaci[oó]n|detalles)|"
+    r"quiero\s+(?:saber|entender)\s+m[aá]s|saber\s+m[aá]s|"
+    r"expl[ií]c(?:ame|á|a)?\w*|decime\s+m[aá]s|me\s+explic[aá]s?|"
+    r"c[oó]mo\s+funciona|c[oó]mo\s+es(?:\s+eso|\s+esto)?|"
+    r"qu[eé]\s+(?:me\s+)?(?:hacen|hace|es|ofrecen|ofrece)|para\s+qu[eé]\s+sirve|"
+    # Variantes naturales de «¿qué es el producto?»
+    r"de\s+qu[eé]\s+se\s+trata|en\s+qu[eé]\s+consiste|"
+    r"de\s+qu[eé]\s+va(?:\s+esto|\s+eso)?|"
+    r"a\s+qu[eé]\s+se\s+dedican?|"
+    r"qu[eé]\s+me\s+(?:est[aá]s|estan|están)\s+ofreciendo|"
+    r"qu[eé]\s+(?:es\s+)?(?:esto|eso)|y\s+eso\s+qu[eé]\s+es"
+    r")\b"
+)
 
 _SLOT_OFFER_RE = re.compile(
     r"(queda\s+bien|te\s+viene\s+bien|te\s+parece|coordinamos|charla\s+breve|"
@@ -288,6 +321,29 @@ def merge_quoted_inbound(text: str, quoted: str | None = None) -> str:
     return body
 
 
+def inbound_is_open_ended_more_info(text: str | None) -> bool:
+    """«Contame más / más info / cómo funciona»: pide explicación, no un feature puntual."""
+    raw = _strip_whatsapp_prefix(text or "")
+    if not raw.strip():
+        return False
+    from app.services.conversation_intelligence import fold_accents
+
+    folded = fold_accents(raw)
+    if _OPEN_ENDED_MORE_INFO_RE.search(raw) or _OPEN_ENDED_MORE_INFO_RE.search(folded):
+        return True
+    angle = _inbound_reply_angle(raw)
+    return angle == "how_it_works" and _feature_topic_label(raw) in (
+        "eso",
+        "contame",
+        "cuentame",
+        "cuéntame",
+        "info",
+        "funciona",
+        "explicame",
+        "explícame",
+    )
+
+
 def inbound_is_product_aside(text: str | None) -> bool:
     """Pregunta de producto/origen: no re-pedir mail ni repetir el slot."""
     raw = _strip_whatsapp_prefix(text or "")
@@ -301,6 +357,8 @@ def inbound_is_product_aside(text: str | None) -> bool:
     if _JUST_CURIOUS_RE.search(raw) and "@" not in raw:
         return True
     if _CRM_INTEGRATION_RE.search(raw):
+        return True
+    if inbound_is_open_ended_more_info(raw):
         return True
     # «¿Nexus ya lo usan / es piloto?» aunque el ángulo caiga en interest.
     if _inbound_asks_about_product(raw) and ("?" in raw or "¿" in raw):
@@ -326,9 +384,12 @@ _FAKE_BOOKED_RE = re.compile(
     r"te\s+mando\s+el\s+link\s+(?:de\s+la\s+reuni[oó]n\s+)?un\s+d[ií]a\s+antes|"
     r"te\s+envio\s+el\s+link\s+un\s+d[ií]a\s+antes|"
     r"perfecto,?\s+te\s+dejo\s+agend|"
-    r"te\s+env[ií]o\s+la\s+invitaci[oó]n\s+al\s+mail|"
+    # Presente/futuro afirmando envío (no la pregunta «¿Te mando la invitación…?»).
+    r"te\s+env[ií]o\s+la\s+invitaci[oó]n|"
+    r"te\s+mando\s+la\s+invitaci[oó]n(?![^\n]*\?)|"
     r"nos\s+vemos\s+el\s+lunes|"
     r"quedo\s+atento\s+por\s+si\s+necesit|"
+    r"quedo\s+atento\s+a\s+la\s+reuni[oó]n|"
     r"s[ií],?\s+(?:puedo|me\s+queda|me\s+viene\s+bien)|"
     r"(?:puedo|me\s+queda\s+bien|me\s+viene\s+bien)\s+(?:a\s+las|ese\s+horario|esa\s+hora|el\s+\w+)|"
     r"dale,?\s+(?:a\s+las|ese\s+horario|esa\s+hora)|"
@@ -535,6 +596,15 @@ _QUESTION_STOPWORDS = frozenset(
         "son",
         "esa",
         "eso",
+        "trata",
+        "consiste",
+        "dedican",
+        "dedica",
+        "ofreciendo",
+        "ofrecen",
+        "ofrece",
+        "explicas",
+        "explica",
         "tambien",
         "también",
         "algo",
@@ -549,6 +619,33 @@ _QUESTION_STOPWORDS = frozenset(
         "hora",
         "dias",
         "días",
+        # Pedidos abiertos de info (no son un feature puntual).
+        "contame",
+        "cuentame",
+        "cuéntame",
+        "explicame",
+        "explícame",
+        "decime",
+        "info",
+        "informacion",
+        "información",
+        "detalles",
+        "poco",
+        # Timing / agenda (no son el tema de producto).
+        "antes",
+        "despues",
+        "después",
+        "agendar",
+        "agenda",
+        "reunion",
+        "reunión",
+        "llamada",
+        "call",
+        "semana",
+        "demo",
+        "charla",
+        "minutos",
+        "minuto",
     }
 )
 
@@ -575,8 +672,19 @@ def inbound_is_info_question(inbound_text: str | None) -> bool:
     low = clean.lower()
     if _NOT_INTERESTED_RE.search(low):
         return False
+    # «¿Sos una IA?» no es duda de producto: no pasar por defer «ángulo IA».
+    try:
+        from app.services.whatsapp_humanize import is_ai_identity_question
+
+        if is_ai_identity_question(clean):
+            return False
+    except Exception:
+        pass
     if _SHORT_YES_RE.match(clean.strip()):
         return False
+    # Contame / explícame / más info: info de producto aunque no haya «?».
+    if inbound_is_open_ended_more_info(clean):
+        return True
     try:
         if price_asked(clean) or inbound_asks_integration(clean):
             return True
@@ -650,12 +758,16 @@ def prefer_offline_whatsapp_reply(inbound_text: str) -> bool:
         return True
     if _SHORT_YES_RE.match(clean.strip()):
         return True
-    # Solo interés sin pregunta → empujar agenda, sin pitch.
-    if angle == "interest" and not _inbound_asks_about_product(clean):
+    # Solo «me interesa» / «nos interesa» cortos → agenda. Charlas abiertas → OpenAI.
+    if re.match(
+        r"^(?:me|nos)\s+interesa(?:\s+mucho)?[\s!.]*$",
+        clean.strip(),
+        re.I,
+    ):
         return True
     if _PAUSE_SEQUENCES_RE.search(low) or ("pausar" in low and "secuenc" in low):
         return True
-    # how_it_works / differentiation / precio / CRM / substantive → LLM + education.
+    # Todo lo demás (contame más, dudas, charla) → OpenAI lee el inbound.
     return False
 
 
@@ -812,21 +924,36 @@ def _looks_like_cold_open(draft: str) -> bool:
 
 def _extract_time_hint(inbound: str) -> str | None:
     """Devuelve hora legible si el prospecto mencionó una (ej. '15hs' → '15:00')."""
-    m = _TIME_HINT_RE.search(inbound or "")
+    raw = inbound or ""
+    m = _TIME_HINT_RE.search(raw)
     if not m:
         return None
-    hour = m.group(1) or m.group(3) or m.group(5)
+    # Grupos: (1,2) a las HH[:MM][am]; (3,4) HH:MM; (5) HHhs; (6,7) HH am/pm
+    hour = m.group(1) or m.group(3) or m.group(5) or m.group(6)
     minute = m.group(2) or m.group(4) or "00"
+    ampm = (m.group(7) or "").lower().replace(".", "")
+    if not ampm:
+        # «a las 10am» / «10:30pm» pueden venir en el match sin grupo 7
+        tail = (m.group(0) or "").lower()
+        if re.search(r"p\.?m\.?\b", tail):
+            ampm = "pm"
+        elif re.search(r"a\.?m\.?\b", tail):
+            ampm = "am"
     if not hour:
         return None
     h = int(hour)
+    if ampm == "pm" and 1 <= h <= 11:
+        h += 12
+    elif ampm == "am" and h == 12:
+        h = 0
     if h > 23:
         return None
     return f"{h}:{minute.zfill(2)}"
 
 
 _WEEKDAY_HINT_RE = re.compile(
-    r"\b(el\s+)?(lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\b",
+    r"\b(el\s+)?(lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\b|"
+    r"\b(hoy|ma[nñ]ana)\b",
     re.I,
 )
 _SLOT_ACCEPT_RE = re.compile(
@@ -844,8 +971,12 @@ def _extract_weekday_hint(inbound: str) -> str | None:
     m = _WEEKDAY_HINT_RE.search(inbound or "")
     if not m:
         return None
-    day = (m.group(2) or "").strip().lower()
-    return f"el {day}" if day else None
+    day = (m.group(2) or m.group(3) or "").strip().lower()
+    if not day:
+        return None
+    if day in ("hoy", "mañana", "manana"):
+        return day.replace("manana", "mañana")
+    return f"el {day}"
 
 
 def _inbound_looks_like_slot_pick(inbound: str) -> bool:
@@ -958,10 +1089,6 @@ def _offline_defer_variants(topic: str, *, booked_when: str | None) -> list[str]
     if booked_when:
         return [
             _wa_beats(
-                f"Buena esa sobre {t}.",
-                f"Lo vemos con precisión en la call del {booked_when}.",
-            ),
-            _wa_beats(
                 f"Sobre {t} prefiero no inventarte un sí/no por acá.",
                 f"En la call del {booked_when} te lo bajo a tu caso.",
             ),
@@ -970,8 +1097,10 @@ def _offline_defer_variants(topic: str, *, booked_when: str | None) -> list[str]
                 f"Lo aclaramos en la reunión del {booked_when}.",
             ),
             _wa_beats(
-                f"Me anoto lo de {t}.",
-                f"Te lo respondo fino en la call del {booked_when}.",
+                f"Lo de {t} lo vemos con precisión en la call del {booked_when}.",
+            ),
+            _wa_beats(
+                f"Sobre {t} te respondo fino en la call del {booked_when}.",
             ),
         ]
     return [
@@ -988,8 +1117,8 @@ def _offline_defer_variants(topic: str, *, booked_when: str | None) -> list[str]
             "Te conviene verlo en 15 min y te digo fino. ¿Te sirve?",
         ),
         _wa_beats(
-            f"Me copó la duda de {t}.",
-            "Preferiría contártelo bien en una llamada corta. ¿Agendamos?",
+            f"Sobre {t} preferiría contártelo bien en una llamada corta.",
+            "¿Agendamos?",
         ),
         _wa_beats(
             f"Para {t} hay matices según cómo lo usen.",
@@ -1004,8 +1133,8 @@ def _offline_defer_variants(topic: str, *, booked_when: str | None) -> list[str]
             "¿Te va una call corta esta semana?",
         ),
         _wa_beats(
-            f"Anotado lo de {t}.",
-            "Lo bajamos en una reun corta y te digo exactamente cómo aplica. ¿Dale?",
+            f"Sobre {t} lo bajamos en una reun corta y te digo exactamente cómo aplica.",
+            "¿Dale?",
         ),
     ]
 
@@ -1104,9 +1233,11 @@ def _openai_defer_unknown_fact(
             "- Inventar clientes/empresas, casos, métricas o "
             "'es clave/relevante para muchos'.\n"
             "- Describir cómo funciona el producto, qué 'se adapta' o 'se ajusta'.\n"
-            "SÍ hacé: mostrar que leíste el mensaje (nombrá el ángulo: japonés, "
-            "white label, SOC2, API…), decir que preferís no tirar data floja por "
-            "chat, e invitar a una call corta para bajarlo a SU caso. "
+            "SÍ hacé: mostrar que leíste SU pregunta (usando el tema detectado, "
+            "sin inventar features ajenos), decir que preferís no tirar data floja "
+            "por chat, e invitar a una call corta para bajarlo a SU caso. "
+            "PROHIBIDO mencionar SOC2, API, white label u otros features si el "
+            "prospecto no los nombró y no están en la ficha.\n"
             "Vendés la conversación, no el feature.\n"
             "ESTILO: 1–2 micro-párrafos (línea en blanco = burbuja). Sin firma. "
             "Sin 'Saludos'. Sin markdown.\n"
@@ -1257,10 +1388,32 @@ def _product_brief_blob(campaign: Campaign) -> str:
             parts.append(val)
     try:
         payload = _product_payload(campaign)
-        for key in ("name", "description", "summary", "value", "notes", "brief"):
+        for key in (
+            "name",
+            "description",
+            "summary",
+            "value",
+            "value_proposition",
+            "notes",
+            "brief",
+            "target_notes",
+        ):
             val = payload.get(key) if isinstance(payload, dict) else None
             if isinstance(val, str) and val.strip():
                 parts.append(val)
+        # Objeto product ORM / SimpleNamespace (tests).
+        prod = getattr(campaign, "product", None)
+        if prod is not None:
+            for attr in (
+                "name",
+                "description",
+                "value_proposition",
+                "target_notes",
+                "notes",
+            ):
+                val = getattr(prod, attr, None)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val)
     except Exception:
         pass
     return " ".join(parts).lower()
@@ -1287,25 +1440,200 @@ def _blob_has_topic_token(blob: str, topic: str) -> bool:
     )
 
 
+def _inbound_is_specific_feature_ask(inbound: str | None) -> bool:
+    """Feature puntual (API/SSO/CRM/precio…): sin dato en ficha → defer. No aplica a «qué es?»."""
+    text = _strip_whatsapp_prefix(inbound or "")
+    if not text.strip():
+        return False
+    try:
+        if price_asked(text) or inbound_asks_integration(text):
+            return True
+    except Exception:
+        pass
+    if _CRM_INTEGRATION_RE.search(text):
+        return True
+    if _FEATURE_TOPIC_RE.search(text):
+        return True
+    return False
+
+
+def _near_literal_product_ficha(text: str, campaign: Campaign) -> bool:
+    """True si el draft pega (casi) literal value_proposition / description."""
+    body = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if len(body) < 28:
+        return False
+    # «Contractia: en Contractia…» = rótulo de ficha pegada.
+    if re.search(
+        r"(?i)^([A-Za-zÁÉÍÓÚÑáéíóúñ][\w-]{2,40})\s*:\s*(?:en|con)\s+\1\b",
+        text or "",
+    ):
+        return True
+    product = _product_payload(campaign)
+    pname = (product.get("name") or "").strip().lower() if isinstance(product.get("name"), str) else ""
+
+    def _core(s: str) -> str:
+        t = re.sub(r"\s+", " ", (s or "").strip().lower()).rstrip(".…")
+        if pname:
+            t = re.sub(rf"^(?:con|en)\s+{re.escape(pname)}\s+", "", t)
+            t = re.sub(rf"^{re.escape(pname)}\s*:\s*", "", t)
+        return t.strip()
+
+    body_core = _core(body)
+    for key in ("value_proposition", "description"):
+        raw = product.get(key)
+        if not isinstance(raw, str) or len(raw.strip()) < 40:
+            continue
+        for sent in re.split(r"(?<=[.!?])\s+", raw.strip()):
+            s = _core(sent)
+            if len(s) < 36:
+                continue
+            if s in body_core or s[:48] in body_core:
+                return True
+            # Overlap alto de tokens (parafraseo mínimo).
+            sw = [w for w in re.findall(r"[a-záéíóúñ]{4,}", s) if w not in {"para", "como", "esta", "este", "estos", "estas", "desde", "sobre"}]
+            if len(sw) >= 6:
+                hit = sum(1 for w in sw if w in body_core)
+                if hit / len(sw) >= 0.72:
+                    return True
+    return False
+
+
+def _conversational_product_pitch_wa(campaign: Campaign) -> str:
+    """Valor de producto en voz chat — hechos de ficha, nunca copy-paste."""
+    product = _product_payload(campaign)
+    name = (product.get("name") or "").strip() if isinstance(product.get("name"), str) else ""
+    name = name or "nuestra solución"
+    blob = " ".join(
+        str(product.get(k) or "")
+        for k in ("description", "value_proposition")
+        if isinstance(product.get(k), str)
+    )
+    blob_l = re.sub(r"\s+", " ", blob).strip().lower()
+
+    grounded: list[str] = []
+    # Hechos concretos de ficha (documental / firma / ciclo / automatizar…).
+    if re.search(r"document|firma\s+electr|gesti[oó]n\s+document", blob_l):
+        grounded.append(
+            f"Con {name} digitalizamos y centralizamos documentos, contratos "
+            "y firmas en un solo flujo."
+        )
+        if re.search(r"ciclo\s+completo|generaci[oó]n|resguardo|seguimiento", blob_l):
+            grounded.append(
+                f"Con {name} cubrimos el ciclo de los documentos: generación, "
+                "firma, seguimiento y resguardo."
+            )
+    if re.search(r"env[ií]o|transportista|cotiz", blob_l):
+        grounded.append(
+            f"Con {name} cotizás envíos al toque y elegís la mejor "
+            "transportista según el pedido."
+        )
+    if re.search(r"automatiz|centraliz|digitaliz", blob_l) and not grounded:
+        grounded.append(
+            f"Con {name} automatizamos y centralizamos el proceso para que "
+            "haya menos ida y vuelta manual."
+        )
+    if re.search(r"integr|sistemas\s+que\s+las\s+empresas|herramientas", blob_l):
+        grounded.append(
+            f"Con {name} nos conectamos a las herramientas que ya usan "
+            "y bajamos el trabajo manual del proceso."
+        )
+
+    pitch = ""
+    try:
+        from app.services.message_structure_variants import _rewrite_product_value
+
+        rewritten = (
+            _rewrite_product_value(
+                product,
+                product_name=name,
+                channel="whatsapp",
+                seed=f"wa-reply:{name}",
+            )
+            or ""
+        ).strip()
+        # Descartar fallback vacío («aportamos valor concreto…»).
+        if rewritten and not re.search(
+            r"(?i)aportamos valor concreto|seg[uú]n lo que necesit",
+            rewritten,
+        ):
+            pitch = rewritten
+    except Exception:
+        pitch = ""
+
+    if not pitch or _near_literal_product_ficha(pitch, campaign):
+        alt = product_value_pitch(campaign, max_chars=180) or ""
+        if alt and not _near_literal_product_ficha(alt, campaign) and not re.search(
+            r"(?i)aportamos valor concreto",
+            alt,
+        ):
+            pitch = alt
+        elif grounded:
+            seed = abs(hash(f"{name}:{blob_l[:40]}")) % len(grounded)
+            pitch = grounded[seed]
+        else:
+            pitch = grounded[0] if grounded else f"Con {name} te lo cuento en 2 minutos con tu caso."
+
+    if pitch and _near_literal_product_ficha(pitch, campaign):
+        pitch = grounded[0] if grounded else f"Con {name} te resumo rápido qué resolvemos y cómo."
+
+    pitch = re.sub(rf"(?i)^{re.escape(name)}\s*:\s*", "", pitch or "").strip()
+    if pitch and not pitch[0].isupper():
+        pitch = pitch[0].upper() + pitch[1:]
+    return _trim_words(pitch, max_words=32) if pitch else ""
+
+
+def _answer_open_product_ask_from_ficha(
+    campaign: Campaign,
+    *,
+    booked_when: str | None = None,
+) -> str | None:
+    """Explicación conversacional (hechos de ficha) + CTA suave. Nunca VP pegada."""
+    pitch = _conversational_product_pitch_wa(campaign)
+    if not pitch:
+        return None
+    cta = (
+        f"Si querés lo bajamos a tu caso en la call del {booked_when}."
+        if booked_when
+        else "Si querés lo vemos en una call corta."
+    )
+    return _wa_beats(pitch, cta)
+
+
 def _ficha_covers_inbound_ask(campaign: Campaign, inbound: str) -> bool:
     """True si la ficha documenta el tema concreto (no substring flojo)."""
     blob = _product_brief_blob(campaign)
     if not blob.strip():
         return False
-    # Tema explícito (sso/api/onboarding…): tiene que aparecer en la ficha.
+    # Feature puntual (API/SSO/CRM/precio…): SOLO si el token está en ficha.
+    # Nunca «how_it_works» genérico por «tienen X» → cubrir sin mirar el dato.
+    if _inbound_is_specific_feature_ask(inbound):
+        topic = _feature_topic_label(inbound)
+        if topic == "precio" or (topic or "").startswith("integración"):
+            return _blob_has_topic_token(
+                blob,
+                topic.split()[-1] if (topic or "").startswith("integración") else topic,
+            )
+        if topic and topic != "eso":
+            return _blob_has_topic_token(blob, topic)
+        for kw in _content_keywords(inbound):
+            if _blob_has_topic_token(blob, kw):
+                return True
+        return False
+    # Curiosidad de producto / cómo funciona / contraste: basta ficha con sustancia.
+    angle = _inbound_reply_angle(inbound)
+    if angle in ("how_it_works", "differentiation") and len(blob) > 40:
+        return True
+    if inbound_is_open_ended_more_info(inbound) and len(blob) > 40:
+        return True
+    if inbound_is_info_question(inbound) and len(blob) > 40:
+        return True
     topic = _feature_topic_label(inbound)
     if topic and topic != "eso":
         return _blob_has_topic_token(blob, topic)
     kws = _content_keywords(inbound)
     if not kws:
-        # «¿Qué hace?» genérico: alcanza con tener ficha.
         return len(blob) > 40
-    hits = 0
-    for kw in kws:
-        if _blob_has_topic_token(blob, kw):
-            hits += 1
-    # Al menos un keyword distintivo en ficha.
-    return hits >= 1
+    return any(_blob_has_topic_token(blob, kw) for kw in kws)
 
 
 def _ficha_covers_inbound_topic(campaign: Campaign, inbound: str) -> bool:
@@ -1389,29 +1717,81 @@ def ensure_info_question_handled(
     avoid_repeat: str | None = None,
 ) -> str:
     """
-    Gate universal (cualquier pregunta de producto/info):
-    - Si hay dato en ficha → se respeta la respuesta (OpenAI).
-    - Si no hay dato → SIEMPRE defer fresco a reunión (nunca conservar el draft:
-      puede colar hechos suaves aunque suene a call).
-    - Nunca agenda ciega («Genial, ¿qué día?») ni invento.
+    Red de seguridad POST interpretación (no reemplaza entender el inbound):
+    - Si la ficha cubre / curiosidad de producto → se respeta el draft o se picha VP.
+    - Si el draft inventa / solo empuja calendario sin contestar → pitch o defer.
+    - Feature puntual sin ficha → defer (nunca conservar invento).
     """
     inbound = _strip_whatsapp_prefix(inbound_text or "")
     body = (draft or "").strip()
+    # Identidad («¿sos una IA?»): negar claro. Nunca reescribir a defer de producto.
+    try:
+        from app.services.whatsapp_humanize import (
+            ai_denial_reply,
+            is_ai_identity_question,
+        )
+
+        if is_ai_identity_question(inbound):
+            low = body.lower()
+            if "te escribo yo" in low or "jaj no" in low:
+                return body
+            return ai_denial_reply(
+                continue_with=(
+                    "¿Qué día y horario te quedan cómodos para una charla corta?"
+                ),
+            )
+    except Exception:
+        pass
     if not inbound_is_info_question(inbound):
         return body
     topic = _feature_topic_label(inbound)
     covers = _ficha_covers_inbound_ask(campaign, inbound)
     if covers:
-        # Con ficha: igual bloqueamos inventos fuera de tema / agenda ciega.
+        # Con ficha: no dejar que ignore la pregunta y solo pida día/horario.
         if draft_calendar_push_ignores_question(inbound, body):
+            # Curiosidad de producto / open-ended: pitch de ficha, NUNCA defer SOC2.
+            if inbound_is_open_ended_more_info(inbound) or not _inbound_is_specific_feature_ask(
+                inbound
+            ):
+                pitched = _answer_open_product_ask_from_ficha(
+                    campaign, booked_when=booked_when
+                )
+                if pitched:
+                    return pitched
             return unknown_fact_defer_to_meeting(
                 topic=topic,
                 booked_when=booked_when,
                 inbound_text=inbound,
                 avoid_repeat=avoid_repeat,
             )
+        # Nunca devolver VP/description pegada («Contractia: en Contractia…»).
+        # No pisar contrastes (excel/CRM/vs) enteros: solo sacar rótulo «Nombre:».
+        if body and _near_literal_product_ficha(body, campaign):
+            if re.search(
+                r"(?i)\b(excel|crm|hubspot|salesforce|pipedrive|planilla|vs\.?|"
+                r"versus|diferencia|comparad|contra)\b",
+                body,
+            ) or contrasted_tool(inbound):
+                cleaned = re.sub(
+                    r"(?i)^[A-Za-zÁÉÍÓÚÑáéíóúñ][\w-]{2,40}\s*:\s*",
+                    "",
+                    body,
+                ).strip()
+                return cleaned or body
+            pitched = _answer_open_product_ask_from_ficha(
+                campaign, booked_when=booked_when
+            )
+            if pitched:
+                return pitched
         return body
-    # Sin cobertura: nunca confiar en el draft del modelo.
+    # Pedido abierto: si hay VP, usala (no defer genérico).
+    if inbound_is_open_ended_more_info(inbound) or not _inbound_is_specific_feature_ask(
+        inbound
+    ):
+        pitched = _answer_open_product_ask_from_ficha(campaign, booked_when=booked_when)
+        if pitched:
+            return pitched
+    # Feature puntual sin cobertura: nunca confiar en el draft del modelo.
     return unknown_fact_defer_to_meeting(
         topic=topic,
         booked_when=booked_when,
@@ -1455,15 +1835,18 @@ def whatsapp_inbound_offline_draft(
         return "Dale, cualquier cosa me avisás."
     product = (_product_payload(campaign).get("name") or "").strip() or "Nexus Sales"
     angle = _inbound_reply_angle(inbound)
-    value = product_value_pitch(
+    value = _conversational_product_pitch_wa(campaign) or product_value_pitch(
         campaign,
-        max_chars=260,
+        max_chars=220,
         seed=int(getattr(prospect, "id", 0) or 0),
     )
     low = inbound.lower()
     time_hint = _extract_time_hint(inbound)
 
-    summary = product_value_sentence(product, value)
+    # Chat WA: sin «Producto: …» (eso suena a ficha pegada).
+    summary = (value or "").strip()
+    if not summary:
+        summary = product_value_sentence(product, "")
 
     from app.services.commercial_conversation_state import (
         _commercial,
@@ -1501,10 +1884,8 @@ def whatsapp_inbound_offline_draft(
         ):
             em = extras_early.extract_email(inbound) or known
             if em and when:
-                return (
-                    f"Genial, {when} a {em}. "
-                    "Te mando la invitación ahora."
-                )
+                # Offline no crea Calendar: no afirmar que ya mandamos la invitación.
+                return f"Perfecto, confirmo {em} para {when}."
             if em:
                 return f"Genial, a {em}. ¿Qué día y horario te queda bien?"
         if when:
@@ -1593,10 +1974,8 @@ def whatsapp_inbound_offline_draft(
                     "¿Me pasás tu mail para la invitación?",
                 )
         else:
-            body = _wa_beats(
-                "Genial.",
-                "¿Qué día y horario te queda bien para una charla corta?",
-            )
+            # Sin latiguillo («Genial.»): directo al pedido de horario.
+            body = "¿Qué día y horario te queda bien para una charla corta?"
     elif _NOT_INTERESTED_RE.search(low):
         # Cierre duro: respetuoso, quedan en contacto, SIN CTA de llamada.
         body = (
@@ -1616,7 +1995,7 @@ def whatsapp_inbound_offline_draft(
             )
         else:
             body = (
-                "Buena pregunta. Depende de lo que necesiten; "
+                "Depende de lo que necesiten; "
                 "¿lo vemos en una call corta y te paso números para tu caso?"
             )
     elif inbound_asks_integration(inbound) or _CRM_INTEGRATION_RE.search(low):
@@ -1637,21 +2016,21 @@ def whatsapp_inbound_offline_draft(
         body = "Sí, se puede pausar cuando hace falta; no sigue mandando toques en pausa."
     elif _PAUSE_SEQUENCES_RE.search(low):
         body = "Sí, se puede pausar cuando hace falta; no sigue mandando toques en pausa."
-    elif angle == "how_it_works":
+    elif angle == "how_it_works" or inbound_is_open_ended_more_info(inbound):
+        # Contestar con valor de ficha primero; CTA suave después (nunca solo «lo vemos en call»).
         cta = (
-            f"Lo vemos en la call del {booked_when}."
+            f"Si querés lo bajamos a tu caso en la call del {booked_when}."
             if booked_when
-            else "¿Querés que te lo muestre en una demo corta?"
+            else "Si querés lo vemos en una call corta."
         )
         if summary:
-            # Una idea corta + CTA en burbujas (no choclo).
             lead = summary
-            if len(lead.split()) > 28:
-                lead = _trim_words(lead, max_words=28)
+            if len(lead.split()) > 36:
+                lead = _trim_words(lead, max_words=36)
             body = _wa_beats(lead, cta)
         else:
             body = _wa_beats(
-                f"Te cuento bien qué hace {product} en una call corta.",
+                f"{product} ayuda a salir a buscar reuniones con secuencias en mail, LinkedIn y WhatsApp.",
                 cta,
             )
     elif angle == "differentiation":
@@ -1719,6 +2098,37 @@ def whatsapp_inbound_offline_draft(
         known = prospect_booking_email(prospect)
         day_hint = _extract_weekday_hint(inbound)
         noted = time_hint or day_hint
+        if not noted:
+            # «Hoy a las 10am» a veces no matchea regex viejo: usar parser real.
+            try:
+                from app.services.meeting_slot_parser import (
+                    parse_meeting_slot,
+                    prospect_proposed_meeting_slot,
+                )
+
+                if prospect_proposed_meeting_slot(inbound):
+                    tz = (
+                        getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires"
+                    ).strip()
+                    slot = parse_meeting_slot(inbound, timezone=tz)
+                    if slot is not None:
+                        try:
+                            from zoneinfo import ZoneInfo
+
+                            local = slot.astimezone(ZoneInfo(tz))
+                            noted = local.strftime("%A %H:%M").replace(
+                                "Monday", "lunes"
+                            ).replace("Tuesday", "martes").replace(
+                                "Wednesday", "miércoles"
+                            ).replace("Thursday", "jueves").replace(
+                                "Friday", "viernes"
+                            ).replace("Saturday", "sábado").replace(
+                                "Sunday", "domingo"
+                            )
+                        except Exception:
+                            noted = time_hint or "ese horario"
+            except Exception:
+                pass
         if (
             not noted
             and _inbound_affirms_offered_slot(inbound, db=db, prospect=prospect)
@@ -1801,8 +2211,40 @@ def whatsapp_inbound_offline_draft(
         booked_when=booked_when,
         avoid_repeat=_last_whatsapp_outbound_plain(prospect, db) or None,
     )
+    # Cinturón final: VP pegada sola → reescribir. No pisar contrastes excel/CRM/vs.
+    if body and _near_literal_product_ficha(body, campaign):
+        keeps_contrast = bool(
+            re.search(
+                r"(?i)\b(excel|crm|hubspot|salesforce|pipedrive|planilla|vs\.?|"
+                r"versus|diferencia|comparad|contra)\b",
+                body,
+            )
+            or contrasted_tool(inbound)
+        )
+        if keeps_contrast:
+            body = re.sub(
+                r"(?i)^[A-Za-zÁÉÍÓÚÑáéíóúñ][\w-]{2,40}\s*:\s*",
+                "",
+                body,
+            ).strip() or body
+        else:
+            pitched = _answer_open_product_ask_from_ficha(
+                campaign, booked_when=booked_when
+            )
+            if pitched:
+                body = pitched
+    from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
+
+    allow_greet = conversation_allows_opening_greeting(
+        history_or_load(db, prospect, None) if db is not None else []
+    )
+    body = apply_opening_greeting_policy(
+        strip_whatsapp_email_signature(body),
+        allow_greeting=allow_greet,
+    )
+    body = enforce_one_meeting_cta_per_message(body)
     return strip_chat_name_vocative(
-        _trim_words(strip_whatsapp_email_signature(body), max_words=cap),
+        _trim_words(body, max_words=cap),
         prospect,
     )
 
@@ -1858,28 +2300,38 @@ def compose_whatsapp_inbound_reply(
             prospect, campaign, inbound_text=inbound_text, db=db
         )
 
-    # Pregunta de producto sin dato en ficha → defer IA directo (no dejar que el
-    # modelo principal invente capacidades y después haya que limpiar).
-    if inbound_is_info_question(inbound_text) and not _ficha_covers_inbound_ask(
-        campaign, inbound_text
-    ):
+    # INTERPRET-FIRST: no cortar por regex de frases antes de que la IA lea el inbound.
+    # Si OpenAI está off y hay ficha → pitch. Feature puntual sin ficha → defer offline.
+    if not openai_service.openai_configured() and inbound_is_info_question(inbound_text):
         from app.services.whatsapp_humanize import strip_chat_name_vocative
 
-        last_out = _last_whatsapp_outbound_plain(prospect, db)
-        safe = unknown_fact_defer_to_meeting(
-            topic=_feature_topic_label(inbound_text),
-            booked_when=None,
-            inbound_text=inbound_text,
-            avoid_repeat=last_out or None,
-        )
-        return strip_chat_name_vocative(safe, prospect)
+        if _ficha_covers_inbound_ask(campaign, inbound_text) or (
+            not _inbound_is_specific_feature_ask(inbound_text)
+            and len(_product_brief_blob(campaign)) > 40
+        ):
+            pitched = _answer_open_product_ask_from_ficha(campaign)
+            if pitched:
+                return strip_chat_name_vocative(pitched, prospect)
+        if _inbound_is_specific_feature_ask(inbound_text):
+            last_out = _last_whatsapp_outbound_plain(prospect, db)
+            safe = unknown_fact_defer_to_meeting(
+                topic=_feature_topic_label(inbound_text),
+                booked_when=None,
+                inbound_text=inbound_text,
+                avoid_repeat=last_out or None,
+                use_llm=False,
+            )
+            return strip_chat_name_vocative(safe, prospect)
 
     messages = history_or_load(db, prospect, history, channel="whatsapp")
     conv = messages_to_conversation_history(messages)
     education = campaign_education_blob(
         db, campaign, inbound_reply_channel="whatsapp", inbound_text=inbound_text
     )
-    allow_pitch = _inbound_asks_about_product(inbound_text)
+    # Interpret-first: si es pregunta de info, el pitch de ficha NO es “no pedido”.
+    allow_pitch = inbound_is_info_question(inbound_text) or _inbound_asks_about_product(
+        inbound_text
+    )
     seller_country = ""
     try:
         from app.services.user_outreach_style import style_record_for_user
@@ -1895,22 +2347,29 @@ def compose_whatsapp_inbound_reply(
         f"{dialect_prompt_block(dialect_from_country(seller_country))}"
     )
 
-    product_qa = allow_pitch or _inbound_reply_angle(inbound_text) in (
-        "how_it_works",
-        "differentiation",
-        "substantive",
+    # Cualquier pregunta de info: la IA interpreta primero (no lista de frases).
+    product_qa = inbound_is_info_question(inbound_text) or allow_pitch or (
+        _inbound_reply_angle(inbound_text)
+        in ("how_it_works", "differentiation", "substantive")
     )
     word_cap = _WA_PRODUCT_QA_MAX_WORDS if product_qa else _WHATSAPP_REPLY_MAX_WORDS
     if product_qa:
         education = (
             f"{education}\n\n"
-            "MODO PRODUCTO-QA (cualquier pregunta sobre el producto): "
-            "1) Leé TODO el mensaje. 2) Si el dato está en ficha/educación, contestá concreto. "
-            "3) Si NO está: PROHIBIDO sí/no/'contamos con'/'tenemos API'/'puede manejar'/"
-            "'en varios idiomas' — solo defer a call, redacción NUEVA cada vez. "
-            "4) PROHIBIDO responder solo pidiendo día/horario. "
-            "5) Burbujas solo en fin de frase. "
-            "No inventes. No pivotees a pitch genérico ni a agenda ciega."
+            "MODO INTERPRET-FIRST (obligatorio, en este orden):\n"
+            "1) INTERPRETÁ qué pregunta el prospecto (en tus palabras internas; "
+            "no lo parafrasees en la respuesta tipo 'Vi que preguntás…').\n"
+            "2) Mirás la FICHA / value proposition / descripción del producto.\n"
+            "3a) Si la ficha alcanza para responder (qué es, qué hace, valor, "
+            "cómo ayuda, o un feature que SÍ está escrito): RESPONDÉ con esos "
+            "hechos en 1–3 frases. CTA de call al final, opcional y suave.\n"
+            "3b) Si pide un dato concreto que NO está en la ficha: reconocé el "
+            "tema sin inventar (prohibido sí/no/'tenemos X'/'SOC2'/'API' si no "
+            "está escrito) y proponé una call corta para bajarlo a SU caso.\n"
+            "PROHIBIDO: responder solo 'lo vemos en la call' cuando la ficha SÍ "
+            "explica el producto. "
+            "PROHIBIDO: inventar features. "
+            "Burbujas solo en fin de frase. Un solo CTA de reunión."
         )
 
     if openai_service.openai_configured():
@@ -1931,8 +2390,14 @@ def compose_whatsapp_inbound_reply(
                 allow_opening_greeting=False,
                 max_words=word_cap,
             )
+            from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
+
             draft = _trim_words((draft or "").strip(), max_words=word_cap)
             draft = strip_whatsapp_email_signature(draft)
+            # WA casi nunca saluda; igual sacamos latiguillos (Buena pregunta / Perfecto…).
+            allow_greet = conversation_allows_opening_greeting(messages)
+            draft = apply_opening_greeting_policy(draft, allow_greeting=allow_greet)
+            draft = enforce_one_meeting_cta_per_message(draft)
             if draft and utterance_looks_truncated(draft):
                 logger.warning(
                     "whatsapp inbound openai truncated prospect_id=%s — offline",
@@ -1948,7 +2413,12 @@ def compose_whatsapp_inbound_reply(
                     "whatsapp inbound openai returned cold-open prospect_id=%s — offline",
                     prospect.id,
                 )
-            elif draft and (not allow_pitch) and _looks_like_unsolicited_product_pitch(draft):
+            elif (
+                draft
+                and (not allow_pitch)
+                and (not product_qa)
+                and _looks_like_unsolicited_product_pitch(draft)
+            ):
                 logger.warning(
                     "whatsapp inbound openai pitched product without ask prospect_id=%s — offline",
                     prospect.id,
@@ -1991,13 +2461,23 @@ def compose_whatsapp_inbound_reply(
                 )
                 return strip_chat_name_vocative(safe, prospect)
             elif draft and draft_calendar_push_ignores_question(inbound_text, draft):
+                from app.services.whatsapp_humanize import strip_chat_name_vocative
+
+                # Curiosidad de producto: pitch de ficha. Feature puntual: defer.
+                if not _inbound_is_specific_feature_ask(inbound_text):
+                    pitched = _answer_open_product_ask_from_ficha(campaign)
+                    if pitched:
+                        logger.warning(
+                            "whatsapp inbound openai calendar-push ignored question "
+                            "prospect_id=%s — ficha pitch",
+                            prospect.id,
+                        )
+                        return strip_chat_name_vocative(pitched, prospect)
                 logger.warning(
                     "whatsapp inbound openai calendar-push ignored question "
                     "prospect_id=%s — llm defer",
                     prospect.id,
                 )
-                from app.services.whatsapp_humanize import strip_chat_name_vocative
-
                 safe = unknown_fact_defer_to_meeting(
                     topic=_feature_topic_label(inbound_text),
                     booked_when=None,
@@ -2005,6 +2485,25 @@ def compose_whatsapp_inbound_reply(
                     avoid_repeat=draft,
                 )
                 return strip_chat_name_vocative(safe, prospect)
+            elif draft and _near_literal_product_ficha(draft, campaign):
+                logger.warning(
+                    "whatsapp inbound openai near-literal ficha prospect_id=%s — rewrite",
+                    prospect.id,
+                )
+                from app.services.whatsapp_humanize import strip_chat_name_vocative
+
+                pitched = _answer_open_product_ask_from_ficha(campaign)
+                if pitched:
+                    return strip_chat_name_vocative(pitched, prospect)
+                return strip_chat_name_vocative(
+                    ensure_info_question_handled(
+                        campaign,
+                        inbound_text,
+                        draft,
+                        booked_when=None,
+                    ),
+                    prospect,
+                )
             elif draft:
                 if draft_claims_unverified_booking(draft):
                     logger.warning(
@@ -2017,6 +2516,11 @@ def compose_whatsapp_inbound_reply(
                     safe = ensure_info_question_handled(
                         campaign, inbound_text, draft, booked_when=None
                     )
+                    # Cinturón final: jamás salir con VP pegada.
+                    if safe and _near_literal_product_ficha(safe, campaign):
+                        pitched = _answer_open_product_ask_from_ficha(campaign)
+                        if pitched:
+                            safe = pitched
                     return strip_chat_name_vocative(safe, prospect)
         except Exception:
             logger.exception(

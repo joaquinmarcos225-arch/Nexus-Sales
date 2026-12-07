@@ -1,5 +1,6 @@
 """Auto-reply WhatsApp: programa envío Cloud API o deja borrador."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +18,11 @@ def _campaign(**kwargs):
         inbound_reply_delay_minutes=2,
         allowed_channels=["whatsapp", "email", "linkedin"],
         calendar_link="",
+        product=SimpleNamespace(
+            name="Nexus Sales",
+            description="Outbound asistido",
+            value_proposition="Más reuniones",
+        ),
     )
     base.update(kwargs)
     return SimpleNamespace(**base)
@@ -32,17 +38,42 @@ def _prospect(**kwargs):
         phone="5491112345678",
         whatsapp="5491112345678",
         interest_level="high",
+        sequence_started_at=datetime.now(UTC),
+        meeting_scheduling_state=None,
+        sequence_paused=False,
         whatsapp_assisted_draft="Dale, te confirmo un horario.",
     )
     base.update(kwargs)
     return SimpleNamespace(**base)
 
 
+def _brain_reply(body: str = "Dale Ana, el martes a las 15 te viene bien."):
+    return SimpleNamespace(
+        action="reply",
+        reply_body=body,
+        skip_reason=None,
+        should_skip=False,
+        used_agent=False,
+        agent_trace=[],
+        reply_objective="agendar",
+        meeting_booking=None,
+    )
+
+
+def _db():
+    db = MagicMock()
+    db.get.return_value = SimpleNamespace(global_automation_stop=False)
+    # Policy WA: ya hubo outbound Nexus; queries de historial vacías.
+    db.scalar.return_value = 1
+    db.scalars.return_value.first.return_value = None
+    db.scalars.return_value.all.return_value = []
+    return db
+
+
 def test_whatsapp_auto_reply_schedules_when_cloud_and_auto_send(monkeypatch):
     monkeypatch.setenv("NEXUS_INBOUND_AUTO_REPLY", "1")
     monkeypatch.setenv("NEXUS_AUTO_SEND_ENABLED", "1")
-    db = MagicMock()
-    db.get.return_value = SimpleNamespace(global_automation_stop=False)
+    db = _db()
     campaign = _campaign()
     prospect = _prospect()
 
@@ -65,7 +96,10 @@ def test_whatsapp_auto_reply_schedules_when_cloud_and_auto_send(monkeypatch):
         return_value=False,
     ), patch(
         "app.services.whatsapp_inbound_auto_reply.park_draft_for_auto_send",
-    ) as park:
+    ) as park, patch(
+        "app.services.nexus_brain.run_inbound_brain_turn",
+        return_value=_brain_reply(),
+    ):
         out = deliver_whatsapp_auto_reply_for_inbound(
             db,
             campaign=campaign,
@@ -83,8 +117,7 @@ def test_whatsapp_auto_reply_schedules_when_cloud_and_auto_send(monkeypatch):
 def test_whatsapp_auto_reply_draft_when_cloud_api_off(monkeypatch):
     monkeypatch.setenv("NEXUS_INBOUND_AUTO_REPLY", "1")
     monkeypatch.setenv("NEXUS_AUTO_SEND_ENABLED", "1")
-    db = MagicMock()
-    db.get.return_value = SimpleNamespace(global_automation_stop=False)
+    db = _db()
     campaign = _campaign()
     prospect = _prospect()
 
@@ -103,7 +136,10 @@ def test_whatsapp_auto_reply_draft_when_cloud_api_off(monkeypatch):
         "app.services.whatsapp_inbound_auto_reply.iar.schedule_inbound_auto_send",
     ) as sched, patch(
         "app.services.whatsapp_assisted_service.mark_draft_suggested",
-    ) as mark:
+    ) as mark, patch(
+        "app.services.nexus_brain.run_inbound_brain_turn",
+        return_value=_brain_reply("Hola Ana, me alegra el interés."),
+    ):
         out = deliver_whatsapp_auto_reply_for_inbound(
             db,
             campaign=campaign,
@@ -121,8 +157,7 @@ def test_assisted_path_never_autosends_even_with_cloud_api(monkeypatch):
     """WhatsApp Web / extensión: generar borrador en Nexus, nunca enviar solo."""
     monkeypatch.setenv("NEXUS_INBOUND_AUTO_REPLY", "1")
     monkeypatch.setenv("NEXUS_AUTO_SEND_ENABLED", "1")
-    db = MagicMock()
-    db.get.return_value = SimpleNamespace(global_automation_stop=False)
+    db = _db()
     campaign = _campaign()
     prospect = _prospect()
 
@@ -143,6 +178,9 @@ def test_assisted_path_never_autosends_even_with_cloud_api(monkeypatch):
         "app.services.whatsapp_inbound_auto_reply.send_text_message",
     ) as send, patch(
         "app.services.whatsapp_assisted_service.mark_draft_suggested",
+    ), patch(
+        "app.services.nexus_brain.run_inbound_brain_turn",
+        return_value=_brain_reply("Me alegra el interés, Ana."),
     ):
         out = deliver_whatsapp_auto_reply_for_inbound(
             db,
@@ -160,8 +198,7 @@ def test_assisted_path_never_autosends_even_with_cloud_api(monkeypatch):
 def test_whatsapp_auto_send_immediate_uses_cloud_api(monkeypatch):
     monkeypatch.setenv("NEXUS_INBOUND_AUTO_REPLY", "1")
     monkeypatch.setenv("NEXUS_AUTO_SEND_ENABLED", "1")
-    db = MagicMock()
-    db.get.return_value = SimpleNamespace(global_automation_stop=False)
+    db = _db()
     campaign = _campaign()
     prospect = _prospect()
 
@@ -192,6 +229,9 @@ def test_whatsapp_auto_send_immediate_uses_cloud_api(monkeypatch):
         "app.services.whatsapp_inbound_auto_reply.followup_engine.record_ai_outbound",
     ), patch(
         "app.services.whatsapp_inbound_auto_reply.mseq._append_log",
+    ), patch(
+        "app.services.nexus_brain.run_inbound_brain_turn",
+        return_value=_brain_reply("Perfecto Ana, te agendo."),
     ):
         out = deliver_whatsapp_auto_reply_for_inbound(
             db,

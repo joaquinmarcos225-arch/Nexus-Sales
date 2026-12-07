@@ -33,8 +33,9 @@ def test_email_first_touch_uses_nexus_structure():
         assert "gerente comercial" in low
         assert "gerenta" not in low
         assert "achai" in low
-        assert "nosotros" in low
+        assert "soy joaquin de costguard" in low
         assert "nexus sales" in low
+        assert not re.search(r"\bnosotros\s+(?:con|desde)\b", low)
         assert "no te escribo solo" not in low
         assert "sin forzar un encaje" not in low
         assert "conocer un poco el contexto" not in low
@@ -107,7 +108,12 @@ def test_polish_fixes_name_in_parens_and_dangling_pense_en():
 
 def test_polish_keeps_greeting_small_talk():
     raw = "Hola Ana, ¿cómo estás?\n\nSoy Joaquin, de CostGuard. Con Nexus Sales ayudamos a conseguir más reuniones comerciales.\n\n¿Coordinamos una llamada?"
-    assert polish_first_touch(raw) == raw
+    out = polish_first_touch(raw)
+    assert "Hola Ana, ¿cómo estás?" in out
+    assert "Soy Joaquin, de CostGuard." in out
+    assert "Nexus Sales" in out
+    assert out.count("¿Coordinamos una llamada?") == 1
+    assert "\n\n" in out
 
 
 def test_role_detection_is_word_based():

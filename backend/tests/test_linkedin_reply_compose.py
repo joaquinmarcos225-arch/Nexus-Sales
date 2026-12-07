@@ -284,3 +284,26 @@ def test_compose_uses_dedicated_linkedin_generator(
     mock_gen.assert_called_once()
     assert "Mia" in draft or "Nexus" in draft
     assert "consolidar prospectos" not in draft.lower()
+
+def test_unsolicited_product_pitch_detected():
+    from app.services.linkedin_reply_compose import _looks_like_unsolicited_product_pitch
+
+    pitch = (
+        "Con Nexus automatizamos entre 60% y 90% de las tareas de prospeccion outbound "
+        "unificando email, LinkedIn y WhatsApp."
+    )
+    assert _looks_like_unsolicited_product_pitch(pitch) is True
+    assert _looks_like_unsolicited_product_pitch("Te parece agendar 15 min esta semana?") is False
+
+
+def test_offline_interest_has_no_product_pitch():
+    draft = linkedin_inbound_offline_draft(
+        _mia_prospect(),
+        _campaign(),
+        inbound_text="Ok dale, me interesa",
+        allow_opening_greeting=True,
+    )
+    low = draft.lower()
+    assert "60%" not in draft and "90%" not in draft
+    assert "automatiz" not in low
+    assert "agendar" in low or "reunion" in low or "reunión" in low or "llamada" in low

@@ -616,25 +616,41 @@ def register_whatsapp_inbound(
             try:
                 from app.services.whatsapp_inbound_auto_reply import (
                     deliver_whatsapp_auto_reply_for_inbound,
+                    _meow_inbound_auto_send_enabled,
                 )
+                from app.services.whatsapp_meow_sequence import seller_connected_meow_session
 
                 inbound_id = _wa_dedup_id(
                     prospect_id=int(prospect.id),
                     text=message,
                     external_id=whatsapp_message_id,
                 )
+                meow = seller_connected_meow_session(
+                    db,
+                    company_id=int(campaign.company_id),
+                    seller_user_id=int(campaign.seller_id or 0),
+                )
+                # Misma política que el puente Meow: si hay sesión nativa, auto-enviar.
+                # Sin esto, inbound wa-web/extensión solo parkaba borrador y nunca salía.
+                use_meow = meow is not None and _meow_inbound_auto_send_enabled()
+                use_meta = str(send_via or "").strip().lower() == "meta_api"
                 ar_out = deliver_whatsapp_auto_reply_for_inbound(
                     db,
                     campaign=campaign,
                     prospect=prospect,
                     inbound_id=inbound_id,
                     inbound_plain=message,
-                    allow_meta_send=(str(send_via or "").strip().lower() == "meta_api"),
+                    allow_meta_send=use_meta,
+                    allow_meow_send=use_meow,
+                    meow_session_row=meow if use_meow else None,
                 )
                 logger.info(
-                    "whatsapp inbound auto-reply prospect_id=%s outcome=%s",
+                    "whatsapp inbound auto-reply prospect_id=%s outcome=%s "
+                    "allow_meow=%s meow_session=%s",
                     prospect.id,
                     ar_out,
+                    use_meow,
+                    getattr(meow, "id", None) if meow else None,
                 )
             except Exception:
                 logger.exception(

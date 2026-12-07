@@ -67,8 +67,10 @@ def test_follow_up_variants_are_channel_distinct_prompts():
     # Los 6 textos deben ser distintos entre sí.
     assert len(emails | linkedins | whatsapps) == 6
     for text in emails | linkedins | whatsapps:
-        assert "Quedo atento" in text
-        assert "equipos comerciales a {" not in text.lower()
+        low = text.lower()
+        assert "quedo atento" in low  # regla de cupo (máx. 2), no obligación de usarlo
+        assert "cta" in low
+        assert "equipos comerciales a {" not in low
 
 
 def test_first_touch_crm_bodies_no_fixed_commercial_team_slot():

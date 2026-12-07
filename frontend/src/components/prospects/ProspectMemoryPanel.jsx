@@ -9,7 +9,6 @@ import {
 } from '../../utils/prospectFirmography.js'
 import { IntentSignals } from './IntentSignals.jsx'
 import { ProspectIcpChecklist } from '../campaigns/ProspectIcpChecklist.jsx'
-import { prospectChannelAvailability } from '../../utils/prospectStoredChannels.js'
 import {
   commercialStateBadgeClass,
   commercialStateLabel,
@@ -209,7 +208,6 @@ export function ProspectMemoryPanel({ prospect, open, onClose }) {
     () => lastExchange(workspace?.messages, workspace?.turns),
     [workspace],
   )
-  const channels = useMemo(() => prospectChannelAvailability(prospect), [prospect])
   const meetings = workspace?.meetings || []
   const parsedSummary = useMemo(
     () => parseSummaryBlob(workspace?.conversation_summary),
@@ -456,39 +454,6 @@ export function ProspectMemoryPanel({ prospect, open, onClose }) {
               )}
             </Section>
           ) : null}
-
-          <Section title="Canales">
-            {channels.hasAny ? (
-              <div className="flex flex-col gap-2">
-                {channels.mail ? (
-                  <p className="text-sm text-nx-ink">
-                    <span className="mr-2 inline-flex rounded-md bg-nx-bg px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-nx-muted">
-                      Mail
-                    </span>
-                    sí
-                  </p>
-                ) : null}
-                {channels.linkedin ? (
-                  <p className="text-sm text-nx-ink">
-                    <span className="mr-2 inline-flex rounded-md bg-nx-bg px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-nx-muted">
-                      LinkedIn
-                    </span>
-                    sí
-                  </p>
-                ) : null}
-                {channels.number ? (
-                  <p className="text-sm text-nx-ink">
-                    <span className="mr-2 inline-flex rounded-md bg-nx-bg px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-nx-muted">
-                      Número
-                    </span>
-                    sí
-                  </p>
-                ) : null}
-              </div>
-            ) : (
-              <p className="text-sm text-nx-muted">Todavía no hay canales guardados.</p>
-            )}
-          </Section>
 
           <Section title="Último toque">
             {touch ? (

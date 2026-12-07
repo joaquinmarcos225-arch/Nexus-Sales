@@ -9,6 +9,7 @@ WhatsAppAssistStatus = Literal[
     "prepared",
     "opened",
     "sent",
+    "auto_pending",  # borrador parkado para auto-envío Meow (no cola manual)
 ]
 
 

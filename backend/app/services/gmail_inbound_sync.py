@@ -1379,7 +1379,9 @@ def sync_prospect_gmail_inbound(
                 client, access, user_email=user_email, prospect_email=_norm_email(prospect.email)
             )
             stored = (prospect.gmail_thread_id or "").strip()
-            if alt_tid and alt_tid != stored:
+            # No pisar un hilo Nexus ya anclado (Calendar / otro to: puede ganar el resolve).
+            # Solo anclar si aún no hay threadId.
+            if alt_tid and not stored:
                 prospect.gmail_thread_id = alt_tid
                 db.flush()
                 t_imp2, t_threads2, t_msgs2, t_replies2, t_auto2 = _sync_prospect_via_thread(
@@ -1396,6 +1398,31 @@ def sync_prospect_gmail_inbound(
                 msgs += t_msgs2
                 replies += t_replies2
                 auto_out = t_auto2
+            elif alt_tid and stored and alt_tid != stored:
+                # Probar el alt para importar replies sin cambiar el ancla del prospecto.
+                prev_tid = stored
+                prospect.gmail_thread_id = alt_tid
+                db.flush()
+                t_imp2, t_threads2, t_msgs2, t_replies2, t_auto2 = _sync_prospect_via_thread(
+                    db,
+                    client,
+                    access,
+                    prospect=prospect,
+                    campaign=campaign,
+                    user_email=user_email,
+                    trace=trace,
+                )
+                imported += t_imp2
+                examined += t_threads2
+                msgs += t_msgs2
+                replies += t_replies2
+                if t_replies2 > 0:
+                    # El inbound vino en alt: ese es el hilo vivo de la conversación.
+                    auto_out = t_auto2
+                else:
+                    prospect.gmail_thread_id = prev_tid
+                    db.flush()
+                    auto_out = t_auto2
 
         if imported == 0 and replies == 0:
             s_imp, s_fetched, s_replies, s_auto = _sync_prospect_via_gmail_search(

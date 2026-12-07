@@ -9,10 +9,7 @@ import { isManagerOrGerente } from '../../data/navigation.js'
 import { PIPELINE_STAGES, pipelineStageKey, pipelineStageLabel } from '../../utils/pipelineStages.js'
 import { formatLocalDateTime } from '../../utils/instantFormat.js'
 import { commercialStateBadgeClass } from '../../utils/commercialUi.js'
-import { ProspectStoredChannels } from '../../components/prospects/ProspectStoredChannels.jsx'
 import { ProspectMemoryPanel } from '../../components/prospects/ProspectMemoryPanel.jsx'
-import { prospectStoredChannels } from '../../utils/prospectStoredChannels.js'
-
 function stageBadgeClass(key) {
   const tone = PIPELINE_STAGES.find((s) => s.key === key)?.tone
   if (tone === 'green') return 'bg-emerald-100 text-emerald-900 ring-emerald-200/80'
@@ -77,15 +74,6 @@ export default function DashboardPipelinePage() {
       ),
     },
     { key: 'campaign_name', label: 'Campaña', className: 'max-w-[8rem] truncate' },
-    {
-      key: 'channels',
-      label: 'Canales',
-      sortValue: (r) => {
-        const ch = prospectStoredChannels(r)
-        return [ch.email, ch.whatsapp, ch.linkedinLabel].filter(Boolean).join(' ')
-      },
-      render: (r) => <ProspectStoredChannels prospect={r} />,
-    },
     {
       key: 'prospect_owner_name',
       label: 'Prospecta',

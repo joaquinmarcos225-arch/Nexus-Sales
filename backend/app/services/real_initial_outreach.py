@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -86,6 +85,9 @@ def _eligible_prospects(db: Session, campaign_id: int) -> list[Prospect]:
             continue
         if not is_real_deliverable_email(em):
             continue
+        if getattr(p, "sequence_started_at", None) is not None:
+            # Kickoff (u otro path) ya reclamó el arranque: no mandar otro Día 1.
+            continue
         if prospect_has_any_outbound(db, p.id):
             continue
         out.append(p)
@@ -95,15 +97,14 @@ def _eligible_prospects(db: Session, campaign_id: int) -> list[Prospect]:
     return out
 
 
-def _anchor_sequence_state(db: Session, prospect: Prospect, *, now: datetime) -> None:
-    if prospect.sequence_started_at is None:
-        prospect.sequence_started_at = now
-        prospect.sequence_group = mseq.SEQUENCE_GROUP_CONTACTADO
-        prospect.sequence_state = getattr(prospect, "sequence_state", None) or mseq.STATE_SIN
-        prospect.sequence_paused = False
-        fired = mseq._fired_list(prospect)
-        if 1 not in fired:
-            mseq._set_fired(prospect, fired + [1])
+def _mark_day1_sequence_state(prospect: Prospect) -> None:
+    """Grupo/fired del Día 1. El claim atómico de started_at va aparte."""
+    prospect.sequence_group = mseq.SEQUENCE_GROUP_CONTACTADO
+    prospect.sequence_state = getattr(prospect, "sequence_state", None) or mseq.STATE_SIN
+    prospect.sequence_paused = False
+    fired = mseq._fired_list(prospect)
+    if 1 not in fired:
+        mseq._set_fired(prospect, fired + [1])
 
 
 def deliver_initial_outreach_via_gmail(
@@ -126,13 +127,20 @@ def deliver_initial_outreach_via_gmail(
         auto_send_operations_allowed,
         company_has_global_stop,
         confirmed_gmail_id,
+        prospect_has_confirmed_gmail_outbound,
+        try_claim_sequence_start,
     )
 
     if not om.is_real_mode():
         return "skipped"
     if company_has_global_stop(db, getattr(campaign, "company_id", None)):
         return "skipped"
+    # Ya arrancó por kickoff / otro tick: no competir por el primer toque.
+    if getattr(prospect, "sequence_started_at", None) is not None:
+        return "skipped"
     if prospect_has_any_outbound(db, prospect.id):
+        return "skipped"
+    if prospect_has_confirmed_gmail_outbound(db, prospect.id):
         return "skipped"
 
     mode = (getattr(campaign, "outreach_email_mode", None) or OutreachEmailMode.draft_only.value).strip()
@@ -200,8 +208,6 @@ def deliver_initial_outreach_via_gmail(
     )
 
     cid = int(campaign.company_id)
-    now = datetime.now(UTC)
-    _anchor_sequence_state(db, prospect, now=now)
 
     # Día 1 de campaña: sin tope horario artificial — el límite diario protege la cuenta.
     hourly_cap = int(os.getenv("NEXUS_AUTO_SEND_HOURLY_CAP", "500"))
@@ -228,6 +234,16 @@ def deliver_initial_outreach_via_gmail(
         return "skipped"
 
     uid = sender_id
+
+    # Claim atómico recién antes de entregar: si el kickoff ganó, no mandamos otro Día 1.
+    if not try_claim_sequence_start(db, prospect):
+        return "skipped"
+    _mark_day1_sequence_state(prospect)
+    # Re-check post-claim (carrera con kickoff que ya envió mientras generábamos).
+    if prospect_has_any_outbound(db, prospect.id) or prospect_has_confirmed_gmail_outbound(
+        db, prospect.id
+    ):
+        return "skipped"
 
     if auto_send:
         assert_live_email_send_allowed(db, company_id=cid)
@@ -353,7 +369,10 @@ def process_campaign_initial_outreach(
     """
     if getattr(campaign, "automation_paused", False):
         return {"drafts": 0, "sent": 0, "skipped": 0, "errors": 0}
-    from app.services.operational_safety import company_has_global_stop
+    from app.services.operational_safety import (
+        auto_send_operations_allowed,
+        company_has_global_stop,
+    )
 
     if company_has_global_stop(db, getattr(campaign, "company_id", None)):
         return {"drafts": 0, "sent": 0, "skipped": 0, "errors": 0}

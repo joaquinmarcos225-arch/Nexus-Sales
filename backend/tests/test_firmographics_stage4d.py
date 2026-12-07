@@ -133,7 +133,8 @@ def test_valid_equivalence_agrees_across_engines(monkeypatch):
     camp = _camp()
     person = _person(industry="Software Development", employee_count=80)
     firm, tier, _, cache_reason, role_lead = _engines(person, camp, monkeypatch=monkeypatch)
-    assert firm.industry.status == "equivalent"
+    # SaaS ≈ Software Development (equivalent) o exact si el ICP se expandió a label Prospeo.
+    assert firm.industry.status in {"exact", "equivalent"}
     assert firm.size.status == "exact"
     assert firm.combined == "confirmed"
     assert tier == ICP_TIER_PERFECT
@@ -226,8 +227,9 @@ def test_origin_icp_is_not_evidence(monkeypatch):
         industry_origin="icp",
         size_origin="prospeo",
     )
-    assert tier == ICP_TIER_NEAR
-    assert reason is None
+    # Industria pedida + solo stamp ICP (sin evidencia) → rechazo duro de calidad.
+    assert tier == ICP_TIER_REJECT
+    assert reason and "industria desconocida" in reason
 
 
 def test_historical_without_origin_is_not_auto_confirmed(monkeypatch):
@@ -280,11 +282,10 @@ def test_missing_company_data_is_incomplete_not_invented(monkeypatch):
     assert firm.industry.status == "incomplete"
     assert firm.size.status == "incomplete"
     assert firm.confirmed is False
-    assert tier == ICP_TIER_NEAR
-    assert cache_reason is None
-    assert role_lead is not None
-    assert role_lead.industry is None
-    assert role_lead.employee_count is None
+    # Sin industria observada con ICP industria → no entra como importable.
+    assert tier == ICP_TIER_REJECT
+    assert cache_reason is not None
+    assert role_lead is None
 
 
 def test_b2c_does_not_require_industry_or_size():

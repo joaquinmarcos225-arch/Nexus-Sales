@@ -88,7 +88,14 @@ GMAIL_ALERT_REPEAT = timedelta(hours=24)
 def is_gmail_disconnect_error(exc: Exception) -> bool:
     """Google revocó el acceso o no quedan tokens. Un corte de red o un 5xx no cuenta."""
     low = str(getattr(exc, "detail", None) or exc).lower()
-    return "invalid_grant" in low or "reconect" in low or "no está conectado" in low
+    return (
+        "invalid_grant" in low
+        or "reconect" in low
+        or "conectalo" in low
+        or "desconect" in low
+        or "no está conectado" in low
+        or "revoc" in low
+    )
 
 
 def _active_campaigns(db: Session, seller_id: int) -> list[Campaign]:

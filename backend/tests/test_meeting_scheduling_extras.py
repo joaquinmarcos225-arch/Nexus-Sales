@@ -41,6 +41,30 @@ def test_pick_offered_slot_by_ordinal_weekday_and_hour():
     assert extras.pick_offered_slot("ok", offered, timezone=TZ) == offered[0]
 
 
+def test_pick_offered_does_not_ignore_explicit_am_pm_hour():
+    """Ofrecimos jueves 09; pidió jueves 10am → no elegir 09 a ciegas."""
+    from datetime import timezone as _tz
+    from zoneinfo import ZoneInfo
+
+    # Jueves 2026-11-26 09:00 America/Argentina/Buenos_Aires = 12:00 UTC
+    thu_09 = datetime(2026, 11, 26, 12, 0, tzinfo=_tz.utc)
+    fri_09 = datetime(2026, 11, 27, 12, 0, tzinfo=_tz.utc)
+    offered = [thu_09, fri_09]
+    assert extras.pick_offered_slot(
+        "A las 10am del jueves tenes disponible?",
+        offered,
+        timezone=TZ,
+    ) is None
+    assert extras.pick_offered_slot("el jueves a las 10", offered, timezone=TZ) is None
+    # Sin hora: sí puede elegir el único jueves.
+    assert extras.pick_offered_slot("el jueves", offered, timezone=TZ) == thu_09
+    # Hora exacta del ofrecido.
+    assert (
+        extras.pick_offered_slot("jueves a las 9am", offered, timezone=TZ) == thu_09
+        or extras.pick_offered_slot("jueves a las 09:00", offered, timezone=TZ) == thu_09
+    )
+
+
 def test_email_and_cancel_detection():
     assert extras.extract_email("sí, mandala a Ana.Paz@Acme.com.") == "ana.paz@acme.com"
     assert extras.extract_email("dale") is None
@@ -397,22 +421,14 @@ def test_email_only_without_pending_slot_asks_for_time_not_llm():
     assert p.email == "ana@acme.com"
 
 
-def test_pending_slot_vague_ack_reasks_for_mail_without_booking():
+def test_pending_slot_vague_ack_does_not_reask_mail():
+    """Ya pedimos el mail: un ack vago no re-manda la misma pregunta."""
     p = _prospect()
     slot = _future(3, 15)
     extras.remember_pending_slot(p, slot, duration=30, is_reschedule=False)
-    ask = extras.build_ask_email_reply(prospect_name=p.name, slot=slot, timezone=TZ)
     with patch("app.services.meeting_booking._active_meeting_row", return_value=None), \
          patch("app.services.meeting_booking.book_prospect_meeting") as book, \
-         patch(
-             "app.services.meeting_booking._book_with_calendar_availability",
-             return_value={
-                 "calendar_created": False,
-                 "needs_email": True,
-                 "ask_email_reply": ask,
-                 "slot_busy": False,
-             },
-         ):
+         patch("app.services.meeting_booking._book_with_calendar_availability") as book_cal:
         d = resolve_inbound_scheduling_reply(
             FAKE_DB,
             campaign=_campaign(),
@@ -423,8 +439,8 @@ def test_pending_slot_vague_ack_reasks_for_mail_without_booking():
             channel="whatsapp",
         )
     assert not book.called
-    assert d.action == "ask_email"
-    assert "mail" in d.reply_body.lower()
+    assert not book_cal.called
+    assert d.action == "skip_autoresponder"
     assert extras.pending_slot(p) is not None
 
 

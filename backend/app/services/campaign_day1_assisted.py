@@ -202,7 +202,20 @@ def kickoff_assisted_day1_for_prospect(
             detail_s = str(detail)
             # Si el fallo huele a reconexión, hold (no avanzar).
             low = detail_s.lower()
-            if any(
+            meow_reconnect = False
+            if (channel or "") == "whatsapp":
+                try:
+                    from app.services.whatsapp_meow_reconcile import (
+                        meow_needs_qr_reconnect,
+                        reconnect_detail_for_engine_error,
+                    )
+
+                    meow_reconnect = meow_needs_qr_reconnect(detail_s)
+                    if meow_reconnect:
+                        detail_s = reconnect_detail_for_engine_error(detail_s)
+                except Exception:  # noqa: BLE001
+                    meow_reconnect = False
+            if meow_reconnect or any(
                 token in low
                 for token in (
                     "reconect",
@@ -211,14 +224,24 @@ def kickoff_assisted_day1_for_prospect(
                     "gmail no está conectado",
                     "token",
                     "no autorizado",
+                    "device jid",
+                    "store doesn't contain",
+                    "store does not contain",
+                    "whatsapp se desconect",
+                    "integraciones → whatsapp",
+                    "integraciones -> whatsapp",
+                    "escaneá el qr",
+                    "escanea el qr",
+                    "no hay número whatsapp conectado",
                 )
             ):
+                action = "reconnect_gmail" if (channel or "") == "email" else "reconnect_extension"
                 out["held"] = True
                 out["block"] = {
                     "channel": channel or "email",
                     "code": "integration_error",
                     "error": detail_s[:400],
-                    "action": "reconnect_extension",
+                    "action": action,
                 }
                 out["error"] = detail_s[:400]
                 return out

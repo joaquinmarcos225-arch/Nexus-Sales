@@ -159,6 +159,22 @@ def _tenant(row: WhatsappMeowSession) -> dict[str, int]:
 
 
 def _sync_row(row: WhatsappMeowSession, view: MeowSessionView) -> None:
+    from app.services.whatsapp_meow_reconcile import meow_needs_qr_reconnect
+
+    engine_status = (view.status or "").strip().lower()
+    db_status = (row.status or "").strip().lower()
+    # Tras device-JID el motor a veces sigue reportando "connected" fantasma.
+    # No re-promover hasta que el usuario arranque QR (fetch_qr limpia last_error).
+    if (
+        db_status == "disconnected"
+        and engine_status == "connected"
+        and meow_needs_qr_reconnect(row.last_error or "")
+    ):
+        logger.info(
+            "meow skip ghost connected session=%s (DB disconnected, needs QR)",
+            row.session_uuid,
+        )
+        return
     row.status = view.status
     row.phone_e164 = view.phone
     row.display_name = view.display_name
@@ -303,6 +319,8 @@ def fetch_qr(db: Session, row: WhatsappMeowSession) -> MeowSessionView:
                 view = engine.get_qr(row.session_uuid, **_tenant(row))
                 if (view.qr_code or "").strip() or view.status not in ("pending_qr", "qr_ready"):
                     break
+        # Usuario pidió QR → permitir _sync_row aunque last_error diga device-JID.
+        row.last_error = None
         _sync_row(row, view)
         db.flush()
         return view
@@ -397,6 +415,17 @@ def _deliver_outbound_row(
     except Exception as exc:
         msg_row.status = "failed"
         msg_row.error = str(exc)
+        from app.services.whatsapp_meow_reconcile import (
+            mark_session_needs_qr_reconnect,
+            meow_needs_qr_reconnect,
+        )
+
+        if meow_needs_qr_reconnect(exc):
+            mark_session_needs_qr_reconnect(row, exc)
+        else:
+            from app.services.whatsapp_meow_reconcile import apply_sync_failure
+
+            apply_sync_failure(row, exc)
         db.flush()
         logger.warning("whatsapp meow send failed session=%s: %s", row.session_uuid, exc)
         return msg_row
@@ -404,6 +433,14 @@ def _deliver_outbound_row(
     if result.status != "sent":
         msg_row.status = "failed"
         msg_row.error = result.error or "send not confirmed"
+        err = msg_row.error or ""
+        from app.services.whatsapp_meow_reconcile import (
+            mark_session_needs_qr_reconnect,
+            meow_needs_qr_reconnect,
+        )
+
+        if meow_needs_qr_reconnect(err):
+            mark_session_needs_qr_reconnect(row, RuntimeError(err))
     else:
         msg_row.status = "sent"
         msg_row.whatsapp_msg_id = result.whatsapp_msg_id or None
@@ -470,19 +507,15 @@ def send_text_message(
             db, session_uuid=row.session_uuid, idempotency_key=effective_key
         )
         if existing and _outbound_idempotency_matches(existing, to=to, body=body):
+            # Misma clave + mismo peer + mismo body → idempotencia real (no reenvía).
             return existing
         if existing and (existing.status or "").strip().lower() == "sent":
-            if _normalize_meow_peer(existing.peer) == _normalize_meow_peer(to):
-                logger.info(
-                    "meow idempotency reuse session=%s key=%s — already sent to same peer",
-                    row.session_uuid,
-                    idempotency_key,
-                )
-                return existing
+            # Misma clave pero body distinto (p. ej. reinicio de secuencia): HAY que enviar de nuevo.
+            # Antes se reusaba «ya enviado al mismo peer» y Nexus marcaba toque 1 sin mandar nada.
             suffix = hashlib.sha256(f"{to}|{body}".encode("utf-8")).hexdigest()[:10]
             effective_key = f"{effective_key}-x{suffix}"
             logger.warning(
-                "meow idempotency collision session=%s key=%s — new send",
+                "meow idempotency collision session=%s key=%s — new send (body/peer mismatch)",
                 row.session_uuid,
                 idempotency_key,
             )

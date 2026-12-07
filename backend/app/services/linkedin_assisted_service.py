@@ -958,28 +958,21 @@ def _queue_ready_linkedin_draft(
 ) -> str:
     """
     Borrador para la cola YA.
-    - Si hay draft bueno → usarlo.
-    - Si no → piso CRM inmediato (Contactar/Mensajes visibles) + upgrade IA en background.
-    Nunca deja la cola vacía tras resolver el grado.
+    - Si hay draft usable (aunque interim/stale) → conservarlo.
+    - Si no → piso CRM inmediato (Contactar/Mensajes visibles).
+    Nunca dispara OpenAI desde el poll de cola (gasto fantasma).
     """
     from app.services.prospect_sequence import _is_placeholder_message
 
     text = (existing if existing is not None else (prospect.linkedin_assisted_draft or "")).strip()
-    if text and (
-        _is_placeholder_message(text)
-        or _is_generic_linkedin_stub(text)
-        or _is_interim_linkedin_draft(text, prospect)
-    ):
+    # Solo vaciar stubs/placeholders. NO borrar drafts "stale/interim": eso regeneraba
+    # OpenAI en cada poll de la cola LinkedIn (~$0.02–0.03/min con el front abiertos).
+    if text and (_is_placeholder_message(text) or _is_generic_linkedin_stub(text)):
         prospect.linkedin_assisted_draft = None
         text = ""
 
     if text and not _is_generic_linkedin_stub(text) and not _is_placeholder_message(text):
         _set_assist_status(prospect, STATUS_SUGGESTED)
-        # Mejorar en background si aún no hubo research.
-        try:
-            schedule_linkedin_quality_draft(int(prospect.id))
-        except Exception:
-            logger.debug("schedule upgrade draft failed", exc_info=True)
         return text
 
     if getattr(campaign, "product", None) is None and campaign.product_id:
@@ -990,23 +983,34 @@ def _queue_ready_linkedin_draft(
     # Piso inmediato → la cola muestra Mensajes/Contactar sin esperar OpenAI.
     draft = _crm_only_linkedin_draft(prospect, campaign)
     mark_draft_suggested(db, prospect, campaign, draft, log_event=False)
-    try:
-        schedule_linkedin_quality_draft(int(prospect.id))
-    except Exception:
-        logger.debug("schedule quality draft after floor failed", exc_info=True)
     return draft
 
 
-def _meeting_cta_variants(prospect: Prospect) -> str:
+def _seeded_pick(variants: tuple[str, ...] | list[str], seed: str) -> str:
+    """Elige variante estable por seed (inicio / desarrollo / cierre distintos)."""
+    if not variants:
+        return ""
+    digest = 0
+    for ch_i in (seed or "0").encode("utf-8"):
+        digest = (digest * 31 + ch_i) & 0xFFFFFFFF
+    return variants[digest % len(variants)]
+
+
+def _meeting_cta_variants(prospect: Prospect, *, campaign_id: int | None = None) -> str:
     """CTA siempre orientado a agendar llamada; vos/tu, no plural genérico."""
     variants = (
-        "¿Te parece bien si coordinamos una videollamada breve para ver si los podemos ayudar a multiplicar sus reuniones?",
+        "¿Te parece bien si coordinamos una videollamada breve para ver si aplica?",
         "¿Te queda bien una llamada corta esta semana para ver si aplica?",
         "¿Coordinamos una videollamada breve para ver si encaja para vos?",
         "¿Podemos coordinar una llamada corta para ver si te suma?",
+        "¿Tendrás 10–15 minutos esta semana para ver si les sirve?",
+        "Si te parece, ¿agendamos una charla corta y lo vemos juntos?",
+        "¿Te calza una llamada breve para chequear si encaja?",
+        "¿Podemos vernos un ratito en una videollamada corta?",
     )
-    idx = int(getattr(prospect, "id", 0) or 0) % len(variants)
-    return variants[idx]
+    pid = int(getattr(prospect, "id", 0) or 0)
+    cid = int(campaign_id or 0)
+    return _seeded_pick(variants, f"{pid}|{cid}|cta")
 
 
 def _crm_only_linkedin_draft(prospect: Prospect, campaign: Campaign) -> str:
@@ -1070,44 +1074,95 @@ def _crm_only_linkedin_draft(prospect: Prospect, campaign: Campaign) -> str:
         company_name=prospect_company,
     )
 
-    from app.services.cold_message_bank import _as_nosotros_valor
-
+    seed_base = f"{getattr(prospect, 'id', 0)}|{getattr(campaign, 'id', 0)}"
     if role and prospect_company:
-        anchor = f"Vi que sos {role} de {prospect_company}."
+        anchor = _seeded_pick(
+            (
+                f"Vi que sos {role} de {prospect_company}.",
+                f"Te escribo por tu rol como {role} en {prospect_company}.",
+                f"Me cruzé con tu perfil: {role} en {prospect_company}.",
+                f"Vi tu lugar como {role} en {prospect_company}.",
+            ),
+            f"{seed_base}|anchor",
+        )
     elif role:
-        anchor = f"Vi que sos {role}."
+        anchor = _seeded_pick(
+            (
+                f"Vi que sos {role}.",
+                f"Te escribo por tu rol como {role}.",
+                f"Vi tu perfil como {role}.",
+            ),
+            f"{seed_base}|anchor",
+        )
     elif prospect_company:
-        anchor = f"Vi que estás en {prospect_company}."
+        anchor = _seeded_pick(
+            (
+                f"Vi que estás en {prospect_company}.",
+                f"Te escribo porque vi {prospect_company}.",
+                f"Me llamó la atención {prospect_company}.",
+            ),
+            f"{seed_base}|anchor",
+        )
     else:
         from app.services.outreach_human_anchor import pick_outreach_context_anchor_short
 
         anchor = pick_outreach_context_anchor_short(
             empresa=prospect_company or None,
             rol=role or None,
-            seed=f"{getattr(prospect, 'id', 0)}|{getattr(campaign, 'id', 0)}",
+            seed=seed_base,
             channel="linkedin",
         )
 
-    value = _as_nosotros_valor(
-        _conversational_value_blurb(
-            product_dict,
-            product_name=product_name,
-            channel="linkedin",
-            seed=f"{getattr(prospect, 'id', 0)}|{getattr(campaign, 'id', 0)}",
-        )
+    # Valor: misma oferta posible, formulación distinta por prospecto.
+    from app.services.message_structure_variants import connect_prospect_anchor_to_value
+
+    value = _conversational_value_blurb(
+        product_dict,
+        product_name=product_name,
+        channel="linkedin",
+        seed=f"{seed_base}|valor",
     )
-    if not value.endswith("."):
+    if not value.endswith((".", "?", "!")):
         value = f"{value}."
+    # A veces el ancla se conecta al valor («Vi que sos…, y con Producto…»).
+    mid = connect_prospect_anchor_to_value(
+        anchor,
+        value,
+        seed=f"{seed_base}|bridge",
+        separate_paragraphs=True,
+    )
 
-    greeting = f"Hola {first}, ¿cómo estás?" if first else "Hola, ¿cómo estás?"
-    presentation = f"Soy {sender} de {brand}."
-    cta = _meeting_cta_variants(prospect)
+    if first:
+        greeting = _seeded_pick(
+            (
+                f"Hola {first}, ¿cómo estás?",
+                f"Hola {first}, ¿cómo va?",
+                f"Hola {first}, ¿todo bien?",
+                f"Hola {first}, ¿cómo andás?",
+            ),
+            f"{seed_base}|greet",
+        )
+    else:
+        greeting = _seeded_pick(
+            (
+                "Hola, ¿cómo estás?",
+                "Hola, ¿cómo va?",
+                "Hola, ¿todo bien?",
+            ),
+            f"{seed_base}|greet",
+        )
+    # Presentación simple: «Soy X de Y.» (nada de «Me presento» / «te escribo yo»).
+    presentation = (
+        f"Soy {sender} de {brand}."
+        if brand
+        else f"Soy {sender}."
+    )
+    cta = _meeting_cta_variants(prospect, campaign_id=getattr(campaign, "id", None))
 
     draft = (
         f"{greeting}\n"
         f"{presentation}\n\n"
-        f"{anchor}\n\n"
-        f"{value}\n\n"
+        f"{mid}\n\n"
         f"{cta}"
     )
     draft = scrub_generic_empresa_in_copy(
@@ -1151,15 +1206,24 @@ def _simple_linkedin_outreach_draft(prospect: Prospect, campaign: Campaign | Non
         return (
             f"{greet}\n\n"
             f"{anchor}\n\n"
-            "Habitualmente los equipos comerciales pierden horas en prospección manual. "
-            "Ayudamos a agendar más reuniones sin ese desgaste.\n\n"
+            "Te escribo para ver si tiene sentido una charla corta "
+            "sobre cómo podemos ayudar a tu equipo.\n\n"
             "¿Te queda bien una llamada corta esta semana para ver si aplica?"
         )
     return _crm_only_linkedin_draft(prospect, campaign)
 
 
 def schedule_linkedin_quality_draft(prospect_id: int) -> None:
-    """Research + compose playbook en hilo daemon (no bloquea HTTP)."""
+    """Research + compose playbook en hilo daemon (no bloquea HTTP).
+
+    Off por default: el poll de /linkedin-assisted/queue lo disparaba en loop y
+    quemaba OpenAI sin uso humano. Opt-in: NEXUS_LI_BACKGROUND_DRAFT=1.
+    """
+    import os
+
+    raw = (os.getenv("NEXUS_LI_BACKGROUND_DRAFT") or "0").strip().lower()
+    if raw not in ("1", "true", "yes", "on"):
+        return
     pid = int(prospect_id)
     with _draft_compose_lock:
         if pid in _draft_compose_inflight:
@@ -1222,17 +1286,12 @@ def ensure_linkedin_draft(db: Session, prospect: Prospect, campaign: Campaign) -
     draft = (prospect.linkedin_assisted_draft or "").strip()
     from app.services.prospect_sequence import _is_placeholder_message
 
-    if (
-        draft
-        and not _is_placeholder_message(draft)
-        and not _is_interim_linkedin_draft(draft, prospect)
-        and not _is_generic_linkedin_stub(draft)
-    ):
+    # Cualquier borrador usable se conserva. Heurísticas "stale/interim" NO deben
+    # disparar regeneración OpenAI en loop (poll de cola cada ~60s).
+    if draft and not _is_placeholder_message(draft) and not _is_generic_linkedin_stub(draft):
         return draft
-    # Limpiar stub/interim para forzar compose con research.
-    if draft and (
-        _is_interim_linkedin_draft(draft, prospect) or _is_generic_linkedin_stub(draft)
-    ):
+    # Solo stubs/placeholders se limpian para forzar compose.
+    if draft and _is_generic_linkedin_stub(draft):
         prospect.linkedin_assisted_draft = None
     history = _conversation_for_prospect(db, prospect.id)
     last_inbound = next(
@@ -1618,7 +1677,10 @@ def is_queue_eligible(prospect: Prospect, db: Session | None = None) -> bool:
                     return reply_visible_in_queue(prospect)
                 return False
         except Exception:  # noqa: BLE001
-            pass
+            # Fail-closed: sin esta guarda, campañas WA-only armaban cola LinkedIn.
+            if db is not None and _prospect_has_pending_linkedin_inbound(db, prospect.id):
+                return reply_visible_in_queue(prospect)
+            return False
 
     started = getattr(prospect, "sequence_started_at", None)
     if isinstance(started, datetime) and not _has_pending_linkedin_sequence_touch(db, prospect):
@@ -1872,18 +1934,14 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
             continue
         conn = read_connection_status(p)
         action, _is_reply = _task_action(db, p)
-        # Borrador listo YA en cola (piso CRM + upgrade IA en background). Nunca dejar vacío horas.
+        # Borrador listo YA en cola (piso CRM). Nunca borrar interim/stale ni
+        # regenerar OpenAI en cada poll — eso era el gasto fantasma.
+        from app.services.prospect_sequence import _is_placeholder_message as _li_ph
+
         if action in ("message", "reply"):
             draft = (getattr(p, "linkedin_assisted_draft", None) or "").strip()
-            needs_draft = (
-                not draft
-                or _is_generic_linkedin_stub(draft)
-                or _is_interim_linkedin_draft(draft, p)
-            )
-            if needs_draft:
-                if draft and (
-                    _is_generic_linkedin_stub(draft) or _is_interim_linkedin_draft(draft, p)
-                ):
+            if not draft or _li_ph(draft) or _is_generic_linkedin_stub(draft):
+                if draft and (_li_ph(draft) or _is_generic_linkedin_stub(draft)):
                     p.linkedin_assisted_draft = None
                 if campaign is not None:
                     if getattr(campaign, "product", None) is None and campaign.product_id:
@@ -1899,12 +1957,8 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
             and _has_pending_linkedin_sequence_touch(db, p)
         ):
             draft = (getattr(p, "linkedin_assisted_draft", None) or "").strip()
-            if not draft or _is_generic_linkedin_stub(draft) or _is_interim_linkedin_draft(
-                draft, p
-            ):
-                if draft and (
-                    _is_generic_linkedin_stub(draft) or _is_interim_linkedin_draft(draft, p)
-                ):
+            if not draft or _li_ph(draft) or _is_generic_linkedin_stub(draft):
+                if draft and (_li_ph(draft) or _is_generic_linkedin_stub(draft)):
                     p.linkedin_assisted_draft = None
                 if campaign is not None:
                     if getattr(campaign, "product", None) is None and campaign.product_id:

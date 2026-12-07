@@ -17,6 +17,7 @@ def _prospect(**kw):
         email="odille@acme.com",
         meeting_scheduling_state=None,
         sequence_paused=True,
+        sequence_started_at=NOW - timedelta(days=2),
         status="meeting_booked",
         sequence_group="reuniones",
         pipeline_stage="interesado",

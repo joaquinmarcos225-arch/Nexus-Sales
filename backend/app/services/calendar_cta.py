@@ -75,36 +75,79 @@ def _is_signature(line: str) -> bool:
     return bool(text) and len(text.split()) <= 2 and not re.search(r"[.?!:]$", text)
 
 
+_MEETING_QUESTION_SPAN_RE = re.compile(
+    r"(?:^|(?<=[.!?;:\n]))\s*"
+    r"(?:¿[^¿\n?]{0,160}?\b(?:llamada|reuni[oó]n|charla|videollamada|call|meet|"
+    r"coordin\w*|agend\w*|lo\s+vemos|hablamos|minutos?|rato|espacio)\b[^¿\n?]{0,80}\?"
+    r"|(?:Si\s+quer[eé]s|Cuando\s+quieras)[^.\n?]{0,120}"
+    r"(?:llamada|reuni[oó]n|charla|videollamada|call|coordin\w*|agend\w*|lo\s+vemos)[^.\n?]{0,80}[.?])",
+    re.IGNORECASE,
+)
+
+
+def _strip_meeting_asks(text: str) -> str:
+    """Saca pedidos de reunión (deja saludo «¿cómo estás?»)."""
+    out = text or ""
+    for _ in range(8):
+        nxt = _MEETING_QUESTION_SPAN_RE.sub("", out)
+        nxt = re.sub(r"[ \t]{2,}", " ", nxt)
+        nxt = re.sub(r" +\n", "\n", nxt)
+        nxt = re.sub(r"\n{3,}", "\n\n", nxt)
+        nxt = re.sub(r"([.!?])\s*[.]", r"\1", nxt)
+        if nxt == out:
+            break
+        out = nxt
+    return out.strip()
+
+
 def replace_meeting_question(body: str, question: str) -> str:
     """
-    Cambia el cierre que pide la reunión por `question`. Nunca toca el saludo ni el «¿cómo estás?».
-    Si el cierre no pide reunión, la pregunta va después, antes de la firma.
+    Deja UN solo pedido de reunión (= `question`).
+    Nunca duplica CTA ni toca el «¿cómo estás?». Firma al final intacta.
     """
-    lines = (body or "").split("\n")
+    q = (question or "").strip()
+    if not q:
+        return (body or "").strip()
+    if not q.endswith("?"):
+        q = f"{q}?"
+    if not q.startswith("¿"):
+        q = f"¿{q.lstrip('¿')}"
+
+    raw = (body or "").replace("\r\n", "\n").strip()
+    if not raw:
+        return q
+
+    lines = raw.split("\n")
     closing = next((i for i, ln in enumerate(lines) if _CLOSING_RE.match(ln)), len(lines))
-    content = [i for i in range(closing) if lines[i].strip() and not _is_signature(lines[i])]
-    if len(content) >= 2:
-        last = content[-1]
-        line = lines[last]
-        q_end = line.rfind("?")
-        q_start = line.rfind("¿", 0, q_end) if q_end >= 0 else -1
-        last_q = line[q_start : q_end + 1] if q_start >= 0 else ""
-        if last_q and not _SMALL_TALK_RE.fullmatch(last_q.strip()):
-            if q_start > 0 and line[:q_start].rstrip().endswith(","):
-                lines[last] = line[:q_start] + "¿" + question[1:2].lower() + question[2:]
-            else:
-                lines[last] = question
-            return "\n".join(lines)
-        if _MEETING_ASK_RE.search(line) and not last_q:
-            lines[last] = question
-            return "\n".join(lines)
-        insert_at = last + 1
-    else:
-        insert_at = closing
-    head = "\n".join(lines[:insert_at]).rstrip()
-    tail = "\n".join(lines[insert_at:]).strip("\n")
-    out = f"{head}\n\n{question}" if head else question
-    return f"{out}\n\n{tail}" if tail.strip() else out
+    head = "\n".join(lines[:closing]).rstrip()
+    tail = "\n".join(lines[closing:]).strip("\n")
+
+    # Quitar todos los CTAs viejos del cuerpo (genéricos o con horarios).
+    head = _strip_meeting_asks(head)
+    # Por si quedó un CTA suelto en una línea.
+    head_lines = []
+    for ln in head.split("\n"):
+        s = ln.strip()
+        if not s:
+            head_lines.append("")
+            continue
+        if _SMALL_TALK_RE.fullmatch(s):
+            head_lines.append(s)
+            continue
+        if _MEETING_ASK_RE.search(s) and ("?" in s or s.lower().startswith("si quer")):
+            # Línea que solo pedía reunión → descartar.
+            only_ask = _MEETING_QUESTION_SPAN_RE.sub("", s).strip(" .,;")
+            if len(only_ask.split()) < 4:
+                continue
+            s = only_ask
+        head_lines.append(s)
+    head = "\n".join(head_lines)
+    head = re.sub(r"\n{3,}", "\n\n", head).strip()
+
+    out = f"{head}\n\n{q}" if head else q
+    if tail.strip():
+        out = f"{out}\n\n{tail.strip()}"
+    return out
 
 
 def free_slots_for_campaign(db: Session, campaign: Campaign, *, count: int = 60) -> list[datetime]:

@@ -1,5 +1,7 @@
 """Regla: el primer mensaje nombra nombre, rol y empresa del prospecto cuando los tenemos."""
 
+import re
+
 import pytest
 
 from app.models.prospect import Prospect
@@ -50,6 +52,32 @@ def test_guard_merges_company_only_sentence():
     )
     out = _ensure_role_and_company(body, slots={"empresa": "Costguard", "rol": "CEO", "marca": "CostGuard"})
     assert "Vi que sos CEO de Costguard" in out
+
+
+def test_ai_style_first_email_injects_role_when_sparse_crm():
+    """Path IA: si el modelo omite el rol y lo tenemos, el guard lo inserta."""
+    from app.services.cold_message_bank import _ensure_role_and_company
+
+    body = (
+        "Hola Eduardo,\n\n"
+        "¿Cómo estás?\n\n"
+        "Soy Joaquin (CostGuard). Con Nexus Sales incrementamos reuniones "
+        "comerciales mediante prospección centralizada y IA entrenada en el "
+        "producto del cliente.\n\n"
+        "¿Tiene sentido una reunión breve para ver si aplica a Revista Prescribe?\n\n"
+        "Saludos, Joaquin"
+    )
+    out = _ensure_role_and_company(
+        body,
+        slots={"empresa": "Revista Prescribe", "rol": "Director", "marca": "CostGuard"},
+    )
+    assert "Vi que sos Director de Revista Prescribe" in out
+    assert "Director" in out
+    # El rol no queda solo en el CTA: va en el cuerpo tras la presentación.
+    assert re.search(
+        r"Soy Joaquin \(CostGuard\)\.\s*Vi que sos Director de Revista Prescribe",
+        out,
+    )
 
 
 @pytest.mark.parametrize("channel", ["email", "linkedin", "whatsapp"])

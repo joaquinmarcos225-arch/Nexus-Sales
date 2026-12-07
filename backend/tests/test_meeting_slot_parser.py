@@ -39,6 +39,25 @@ def test_parse_two_offered_slots():
     assert 11 in hours and 15 in hours
 
 
+def test_bare_number_is_not_meeting_slot():
+    assert parse_meeting_slot("15") is None
+    assert not inbound_has_explicit_meeting_slot("15")
+    assert not inbound_requests_meeting_or_demo("15")
+
+
+def test_phone_only_is_not_scheduling():
+    from app.services.meeting_slot_parser import (
+        inbound_is_contact_or_data_only,
+        inbound_lacks_scheduling_content,
+    )
+
+    phone = "54911 234 5678"
+    assert inbound_is_contact_or_data_only(phone)
+    assert inbound_lacks_scheduling_content(phone)
+    assert parse_meeting_slot(phone) is None
+    assert not inbound_requests_meeting_or_demo(phone)
+
+
 def test_parse_agendame_manana_15hrs():
     msg = "Agendame mañana a las 15 hs"
     assert parse_meeting_slot(msg) is not None
@@ -205,13 +224,41 @@ def test_viernes_on_friday_is_today_not_next_week():
     assert local.date() == now.date()
 
 
-def test_viernes_past_time_on_friday_returns_none_not_next_week():
+def test_viernes_past_time_on_friday_rolls_to_next_week():
+    """Nombró el weekday con hora ya pasada → próxima ocurrencia (no fallar en silencio)."""
     from zoneinfo import ZoneInfo
 
     now = datetime(2026, 6, 26, 11, 0, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires"))
     msg = "¿Podemos hablar el viernes a las 10 hs?"
     slot = parse_meeting_slot(msg, now=now, timezone="America/Argentina/Buenos_Aires")
-    assert slot is None
+    assert slot is not None
+    local = slot.astimezone(ZoneInfo("America/Argentina/Buenos_Aires"))
+    assert local.date().isoformat() == "2026-07-03"
+    assert local.hour == 10
+
+
+def test_martes_past_time_acceptance_books_next_tuesday():
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 11, 24, 14, 0, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires"))
+    msg = "Perfecto. El martes a las 10 esta bien."
+    slot = parse_meeting_slot(msg, now=now, timezone="America/Argentina/Buenos_Aires")
+    assert slot is not None
+    local = slot.astimezone(ZoneInfo("America/Argentina/Buenos_Aires"))
+    assert local.date().isoformat() == "2026-12-01"
+    assert local.hour == 10
+
+
+def test_martes_que_viene_on_tuesday_is_next_week():
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 11, 24, 9, 0, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires"))
+    msg = "el martes que viene a las 15"
+    slot = parse_meeting_slot(msg, now=now, timezone="America/Argentina/Buenos_Aires")
+    assert slot is not None
+    local = slot.astimezone(ZoneInfo("America/Argentina/Buenos_Aires"))
+    assert local.date().isoformat() == "2026-12-01"
+    assert local.hour == 15
 
 
 def test_parse_meeting_duration_minutes():
@@ -248,6 +295,32 @@ def test_parse_manana_15_me_queda_comodo():
     assert parse_meeting_slot(msg) is not None
     assert meeting_acceptance_detected(msg)
     assert resolve_reply_objective(text=msg, sig=_sig(), response_class="interesado") == "agendar"
+
+
+def test_parse_explicit_calendar_date_dd_mm():
+    """«miércoles 2/12 a las 15:00» = 2 de diciembre, no el miércoles próximo."""
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 11, 25, 1, 0, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires"))
+    tz = "America/Argentina/Buenos_Aires"
+    for msg in (
+        "miércoles 2/12 a las 15:00",
+        "el miércoles 2/12 a las 15:00",
+        "2/12 a las 15:00",
+        "02/12/2026 a las 15:00",
+        "miércoles 2 de diciembre a las 15:00",
+        "Genial, el miércoles 2/12 a las 15:00 entonces.",
+    ):
+        slot = parse_meeting_slot(msg, now=now, timezone=tz)
+        assert slot is not None, msg
+        local = slot.astimezone(ZoneInfo(tz))
+        assert (local.year, local.month, local.day, local.hour, local.minute) == (
+            2026,
+            12,
+            2,
+            15,
+            0,
+        ), (msg, local)
 
 
 def test_day_preference_without_clock_time():

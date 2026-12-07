@@ -27,6 +27,39 @@ CREATION_MANUAL = "manual"
 CREATION_SYNC = "calendar_sync"
 
 
+def _company_label_key(name: str | None) -> str:
+    """Normaliza para comparar marcas (Costguard ≈ CostGuard)."""
+    return re.sub(r"[^a-z0-9]", "", (name or "").strip().lower())
+
+
+def _is_unreliable_invite_email(email: str | None) -> bool:
+    """Mails de prueba / placeholder del CRM: no invitar a ciegas.
+
+    NO marcar `joaquin.test@gmail.com` como basura: `.test@` era demasiado agresivo
+    y bloqueaba el agendado cuando el prospecto tipeaba un mail real de prueba.
+    """
+    em = (email or "").strip().lower()
+    if not em or "@" not in em or " " in em:
+        return True
+    local, _, domain = em.partition("@")
+    if domain in {
+        "example.com",
+        "example.org",
+        "example.net",
+        "test.com",
+        "email.com",
+        "mailinator.com",
+    }:
+        return True
+    if "+nexus@" in em:
+        return True
+    if local in {"test", "testing", "fake", "noreply", "donotreply", "no-reply"}:
+        return True
+    if local.startswith(("test+", "fake+", "wa.qa.")):
+        return True
+    return False
+
+
 def default_meeting_title(
     db: Session,
     *,
@@ -34,9 +67,10 @@ def default_meeting_title(
     campaign: Campaign,
 ) -> str:
     """Título canónico Calendar: «Empresa prospecto & Empresa usuario»."""
-    prospect_co = (getattr(prospect, "company_name", None) or "").strip()
-    if not prospect_co:
-        prospect_co = (prospect.name or "Prospecto").strip() or "Prospecto"
+    from app.services.outreach_display_names import (
+        prospect_company_display,
+        resolve_prospect_company_name,
+    )
 
     seller_co = ""
     company_id = getattr(campaign, "company_id", None)
@@ -48,8 +82,31 @@ def default_meeting_title(
             seller_co = (row.name or "").strip()
     if not seller_co:
         seller_co = (getattr(campaign, "name", None) or "").strip() or "Nexus"
+    seller_key = _company_label_key(seller_co)
+
+    prospect_co = prospect_company_display(getattr(prospect, "company_name", None))
+    if prospect_co and seller_key and _company_label_key(prospect_co) == seller_key:
+        prospect_co = ""
+    if not prospect_co:
+        resolved = resolve_prospect_company_name(
+            company_name=getattr(prospect, "company_name", None),
+            email=getattr(prospect, "email", None),
+            website=getattr(prospect, "company_website", None),
+            domain=getattr(prospect, "company_domain", None),
+        ).strip()
+        if resolved and _company_label_key(resolved) != seller_key:
+            prospect_co = resolved
+    # Nunca «Costguard & CostGuard»: si no hay empresa real del prospecto, usá su nombre.
+    if not prospect_co:
+        prospect_co = (prospect.name or "Prospecto").strip() or "Prospecto"
 
     return f"{prospect_co} & {seller_co}"[:255]
+
+
+MEETING_BLOCKS_NEW_SEQUENCE_MSG = (
+    "Nexus ya agendó una reunión con este prospecto. "
+    "No se inicia ni se reinicia una secuencia sobre ese contacto."
+)
 
 
 def prospect_has_calendar_confirmed_meeting(db: Session, prospect: Prospect) -> bool:
@@ -67,6 +124,36 @@ def prospect_has_calendar_confirmed_meeting(db: Session, prospect: Prospect) -> 
         .limit(1)
     ).first()
     return row is not None
+
+
+def prospect_meeting_blocks_new_sequence(
+    prospect: Prospect,
+    db: Session | None = None,
+) -> str | None:
+    """
+    Si ya hay reunión agendada (estado / chat cerrado / Calendar), no se vuelve a prospectar.
+    Devuelve el mensaje para la UI, o None si se puede iniciar.
+    """
+    status = (getattr(prospect, "status", None) or "").strip().lower()
+    if status == ProspectStatus.meeting_booked.value:
+        return MEETING_BLOCKS_NEW_SEQUENCE_MSG
+    group = (getattr(prospect, "sequence_group", None) or "").strip().lower()
+    if group == "reuniones":
+        return MEETING_BLOCKS_NEW_SEQUENCE_MSG
+    try:
+        from app.services.meeting_scheduling_extras import chat_closed_after_booking
+
+        if chat_closed_after_booking(prospect):
+            return MEETING_BLOCKS_NEW_SEQUENCE_MSG
+    except Exception:
+        pass
+    if db is not None:
+        try:
+            if prospect_has_calendar_confirmed_meeting(db, prospect):
+                return MEETING_BLOCKS_NEW_SEQUENCE_MSG
+        except Exception:
+            pass
+    return None
 
 
 def prospect_has_pending_meeting(db: Session, prospect: Prospect) -> bool:
@@ -627,6 +714,64 @@ def book_prospect_meeting(
     calendar_uid = resolve_campaign_calendar_user_id(db, campaign)
     seller_id = created_by_user_id or calendar_uid or campaign.seller_id
 
+    # Evita doble agenda en paralelo (10:30 + 11) sobre el mismo prospecto.
+    try:
+        locked = db.execute(
+            select(Prospect).where(Prospect.id == prospect.id).with_for_update()
+        ).scalar_one_or_none()
+        if locked is not None:
+            prospect = locked
+    except Exception:
+        logger.warning(
+            "book_prospect_meeting lock_failed prospect_id=%s",
+            prospect.id,
+        )
+
+    # Reusar reunión activa del mismo slot (no crear otro evento Calendar).
+    if scheduled_for is not None:
+        for existing in db.scalars(
+            select(Meeting).where(
+                Meeting.prospect_id == prospect.id,
+                Meeting.meeting_status != MeetingStatus.canceled.value,
+            )
+        ).all():
+            if (
+                existing.scheduled_for
+                and existing.google_calendar_event_id
+                and _slot_matches_meeting(existing.scheduled_for, anchor)
+            ):
+                slot_iso = (
+                    existing.scheduled_for
+                    if existing.scheduled_for.tzinfo
+                    else existing.scheduled_for.replace(tzinfo=UTC)
+                ).isoformat()
+                return {
+                    "meeting_id": existing.id,
+                    "scheduled_for": slot_iso,
+                    "google_calendar_event_id": existing.google_calendar_event_id,
+                    "google_calendar_html_link": existing.google_calendar_html_link,
+                    "meet_link": existing.google_calendar_html_link,
+                    "calendar_created": True,
+                    "calendar_error": None,
+                    "creation_method": existing.creation_method or creation_method,
+                    "created_by_user_id": existing.created_by_user_id or seller_id,
+                    "reused_existing": True,
+                    "commercial_state": prospect.commercial_state,
+                    "commercial_state_label": pcs.commercial_state_label(
+                        prospect.commercial_state
+                    ),
+                }
+
+    # Cancelar TODAS las activas antes de crear (incluye mismo slot sin evento vivo).
+    _cancel_superseded_meetings(
+        db,
+        campaign=campaign,
+        prospect=prospect,
+        keep_slot=None,
+        seller_id=int(seller_id) if seller_id else None,
+    )
+    db.flush()
+
     if (
         check_availability
         and create_google_event
@@ -715,23 +860,33 @@ def book_prospect_meeting(
                 str(exc)[:200],
             )
 
-    _cancel_superseded_meetings(
-        db,
-        campaign=campaign,
-        prospect=prospect,
-        keep_slot=anchor,
-        seller_id=int(seller_id) if seller_id else None,
-    )
-
     if create_google_event and seller_id:
         try:
-            from app.services.google_calendar_create import create_calendar_event
+            from app.services.google_calendar_create import (
+                create_calendar_event,
+                delete_day_events_matching_title,
+            )
 
+            # Reglas duras Calendar: 1) Meet  2) mail del prospecto en Invitados.
+            # Nunca tirar un mail tipado/confirmado en chat por “unreliable” (ej. test@gmail.com).
             guest = (attendee_email or "").strip() or None
+            guest_from_explicit = bool(guest)
             if invite_attendee and not guest:
-                guest = (getattr(prospect, "email", None) or "").strip() or None
+                # Solo CRM en canal email. En WA/LI nunca inventar invitado.
+                from app.services import meeting_scheduling_extras as extras
+
+                if not extras.chat_channel_active():
+                    guest = (getattr(prospect, "email", None) or "").strip() or None
+                    if guest and _is_unreliable_invite_email(guest):
+                        guest = None
             if guest and "@" not in guest:
                 guest = None
+            elif guest and (not guest_from_explicit) and _is_unreliable_invite_email(guest):
+                guest = None
+            if invite_attendee and guest_from_explicit and not guest:
+                raise RuntimeError(
+                    "No se puede crear el evento sin el mail del prospecto en Invitados."
+                )
             created = create_calendar_event(
                 db,
                 company_id=campaign.company_id,
@@ -741,13 +896,32 @@ def book_prospect_meeting(
                 start_at=anchor,
                 duration_minutes=duration,
                 attendee_email=guest,
-                attendee_name=(getattr(prospect, "name", None) or "").strip() or None,
+                attendee_name=(getattr(prospect, "name", None) or None),
                 timezone=tz,
+                require_guest=bool(invite_attendee and guest),
+                require_meet=True,
             )
             google_event_id = created.get("event_id")
             meet_link = (created.get("meet_link") or "").strip() or None
             cal_html = (created.get("html_link") or "").strip() or None
             google_html_link = meet_link or cal_html
+            if google_event_id:
+                try:
+                    delete_day_events_matching_title(
+                        db,
+                        company_id=campaign.company_id,
+                        seller_user_id=int(seller_id),
+                        title=meeting_title,
+                        around=anchor,
+                        timezone=tz,
+                        keep_event_id=str(google_event_id),
+                    )
+                except Exception as sweep_exc:
+                    logger.warning(
+                        "book_prospect_meeting orphan_sweep_failed prospect_id=%s err=%s",
+                        prospect.id,
+                        str(sweep_exc)[:200],
+                    )
         except Exception as exc:
             calendar_error = str(exc)[:300]
             logger.warning(
@@ -785,86 +959,110 @@ def book_prospect_meeting(
             "created_by_user_id": seller_id,
         }
 
-    row = Meeting(
-        company_id=campaign.company_id,
-        campaign_id=campaign.id,
-        prospect_id=prospect.id,
-        title=meeting_title,
-        description=meeting_desc,
-        scheduled_for=anchor,
-        meeting_status=MeetingStatus.pending.value,
-        timezone=tz,
-        suggested_slots=[s["start"] for s in slots],
-        duration_minutes=duration,
-        google_calendar_event_id=google_event_id,
-        google_calendar_html_link=google_html_link,
-        creation_method=creation_method,
-        created_by_user_id=int(seller_id) if seller_id else None,
-    )
-    db.add(row)
-    db.flush()
+    try:
+        row = Meeting(
+            company_id=campaign.company_id,
+            campaign_id=campaign.id,
+            prospect_id=prospect.id,
+            title=meeting_title,
+            description=meeting_desc,
+            scheduled_for=anchor,
+            meeting_status=MeetingStatus.pending.value,
+            timezone=tz,
+            suggested_slots=[s["start"] for s in slots],
+            duration_minutes=duration,
+            google_calendar_event_id=google_event_id,
+            google_calendar_html_link=google_html_link,
+            creation_method=creation_method,
+            created_by_user_id=int(seller_id) if seller_id else None,
+        )
+        db.add(row)
+        db.flush()
 
-    prospect.meeting_suggestion_pending = False
-    if google_event_id:
-        prospect.status = ProspectStatus.meeting_booked.value
-        prospect.pipeline_stage = PipelineStage.reunion_agendada.value
-        mseq.enforce_meeting_priority_over_sequence(db, prospect, campaign)
-        prospect.commercial_state = pcs.COMMERCIAL_REUNION_AGENDADA
-        # NO cerrar el chat acá: primero tiene que salir el aviso
-        # («invite enviado / nos vemos»). close_chat_after_booking corre
-        # recién después de mandar esa réplica.
-    else:
-        if prospect.status not in (
-            ProspectStatus.meeting_booked.value,
-            ProspectStatus.failed.value,
-        ):
-            prospect.status = ProspectStatus.interested.value
-        if prospect.pipeline_stage != PipelineStage.reunion_agendada.value:
-            prospect.pipeline_stage = PipelineStage.interesado.value
-        prospect.commercial_state = pcs.COMMERCIAL_REUNION_PENDIENTE
+        prospect.meeting_suggestion_pending = False
+        if google_event_id:
+            prospect.status = ProspectStatus.meeting_booked.value
+            prospect.pipeline_stage = PipelineStage.reunion_agendada.value
+            mseq.enforce_meeting_priority_over_sequence(db, prospect, campaign)
+            prospect.commercial_state = pcs.COMMERCIAL_REUNION_AGENDADA
+            # NO cerrar el chat acá: primero tiene que salir el aviso
+            # («invite enviado / nos vemos»). close_chat_after_booking corre
+            # recién después de mandar esa réplica.
+        else:
+            if prospect.status not in (
+                ProspectStatus.meeting_booked.value,
+                ProspectStatus.failed.value,
+            ):
+                prospect.status = ProspectStatus.interested.value
+            if prospect.pipeline_stage != PipelineStage.reunion_agendada.value:
+                prospect.pipeline_stage = PipelineStage.interesado.value
+            prospect.commercial_state = pcs.COMMERCIAL_REUNION_PENDIENTE
 
-    pipeline_sync.sync_pipeline_from_status(prospect)
-    pcs.apply_commercial_state(
-        prospect,
-        response_class="interesado",
-        reply_objective="agendar",
-        db=db,
-        testing=testing,
-    )
-    if google_event_id:
-        prospect.commercial_state = pcs.COMMERCIAL_REUNION_AGENDADA
-    else:
-        prospect.commercial_state = pcs.COMMERCIAL_REUNION_PENDIENTE
-    if testing:
-        prospect.commercial_state_is_testing = True
+        pipeline_sync.sync_pipeline_from_status(prospect)
+        pcs.apply_commercial_state(
+            prospect,
+            response_class="interesado",
+            reply_objective="agendar",
+            db=db,
+            testing=testing,
+        )
+        if google_event_id:
+            prospect.commercial_state = pcs.COMMERCIAL_REUNION_AGENDADA
+        else:
+            prospect.commercial_state = pcs.COMMERCIAL_REUNION_PENDIENTE
+        if testing:
+            prospect.commercial_state_is_testing = True
 
-    db.flush()
-    if google_event_id:
-        try:
-            from app.services.crm import sync as crm_sync
+        db.flush()
+        if google_event_id:
+            try:
+                from app.services.crm import sync as crm_sync
 
-            crm_sync.sync_meeting_booked(
-                db,
-                prospect=prospect,
-                meeting_id=int(row.id),
-                scheduled_for=anchor,
-                title=meeting_title,
-            )
-        except Exception:
-            logger.exception("crm meeting sync failed prospect_id=%s meeting_id=%s", prospect.id, row.id)
-    return {
-        "meeting_id": row.id,
-        "scheduled_for": anchor.isoformat(),
-        "google_calendar_event_id": google_event_id,
-        "google_calendar_html_link": google_html_link,
-        "meet_link": meet_link,
-        "calendar_created": bool(google_event_id),
-        "calendar_error": calendar_error,
-        "creation_method": creation_method,
-        "created_by_user_id": seller_id,
-        "commercial_state": prospect.commercial_state,
-        "commercial_state_label": pcs.commercial_state_label(prospect.commercial_state),
-    }
+                crm_sync.sync_meeting_booked(
+                    db,
+                    prospect=prospect,
+                    meeting_id=int(row.id),
+                    scheduled_for=anchor,
+                    title=meeting_title,
+                )
+            except Exception:
+                logger.exception(
+                    "crm meeting sync failed prospect_id=%s meeting_id=%s",
+                    prospect.id,
+                    row.id,
+                )
+        return {
+            "meeting_id": row.id,
+            "scheduled_for": anchor.isoformat(),
+            "google_calendar_event_id": google_event_id,
+            "google_calendar_html_link": google_html_link,
+            "meet_link": meet_link,
+            "calendar_created": bool(google_event_id),
+            "calendar_error": calendar_error,
+            "creation_method": creation_method,
+            "created_by_user_id": seller_id,
+            "commercial_state": prospect.commercial_state,
+            "commercial_state_label": pcs.commercial_state_label(prospect.commercial_state),
+        }
+    except Exception:
+        if google_event_id and seller_id:
+            try:
+                from app.services.google_calendar_create import delete_calendar_event
+
+                delete_calendar_event(
+                    db,
+                    company_id=campaign.company_id,
+                    seller_user_id=int(seller_id),
+                    event_id=str(google_event_id),
+                )
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "book_prospect_meeting orphan_cleanup_failed event_id=%s err=%s",
+                    str(google_event_id)[:24],
+                    str(cleanup_exc)[:200],
+                )
+        raise
+
 
 
 def resolve_meeting_slot_from_prospect_thread(
@@ -1195,9 +1393,16 @@ def _invite_attendee_email(prospect: Prospect, *, invite_just_given: bool) -> st
     known = prospect_booking_email(prospect) or (getattr(prospect, "email", None) or "").strip() or None
     if known and "@" not in known:
         known = None
+    typed_or_confirmed = bool(
+        invite_just_given or extras.chat_email_confirmed(prospect)
+    )
+    if known and _is_unreliable_invite_email(known) and not typed_or_confirmed:
+        # Placeholder del CRM a ciegas: no. Si lo tipeó/confirmó en el chat: sí.
+        known = None
     if not extras.chat_channel_active():
         return known
-    if known and (invite_just_given or extras.chat_email_confirmed(prospect)):
+    # WhatsApp / LinkedIn: solo mail pasado o confirmado en el hilo.
+    if known and typed_or_confirmed:
         return known
     return None
 
@@ -1452,6 +1657,8 @@ def _book_with_calendar_availability(
             except Exception:
                 logger.debug("flush after remember_pending_slot failed", exc_info=True)
             known_for_ask = known_email if extras.chat_channel_active() else None
+            if known_for_ask and _is_unreliable_invite_email(known_for_ask):
+                known_for_ask = None
             if known_for_ask:
                 extras.mark_proposed_invite_email(prospect, known_for_ask)
             return {

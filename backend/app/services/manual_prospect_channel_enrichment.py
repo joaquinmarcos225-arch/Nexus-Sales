@@ -169,9 +169,11 @@ def format_channel_find_summary(
             )
             bits.append("Gmail encontrado" if ok else "Gmail no encontrado")
         elif k == "phone":
-            ok = (k in filled) or bool(
+            ok = bool(
                 sanitize_stored_phone(prospect.phone) or sanitize_stored_phone(prospect.whatsapp)
             )
+            if not ok and k in filled:
+                ok = bool(sanitize_stored_phone(str(filled.get(k) or "")))
             bits.append("WhatsApp encontrado" if ok else "WhatsApp no encontrado")
         elif k == "linkedin":
             ok = (k in filled) or is_personal_linkedin_url(prospect.linkedin_url)

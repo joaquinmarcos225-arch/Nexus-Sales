@@ -19,8 +19,8 @@ def test_price_asked_and_no_facts():
 def test_unknown_price_reply_defers_to_call():
     body = build_price_unknown_email_reply(insist=False, team_hint="3–4 SDRs")
     out = normalize_outbound_email_body(body)
-    assert "Buena pregunta.," not in out
-    assert out.startswith("Buena pregunta.")
+    assert "buena pregunta" not in out.lower()
+    assert out.lower().startswith("el pricing")
     assert "usuario activo" not in out.lower()
     assert "call" in out.lower() or "números" in out.lower()
     assert "\n\n" in out

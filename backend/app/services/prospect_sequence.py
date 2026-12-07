@@ -59,89 +59,6 @@ TOUCH_STATUS_LABELS: dict[str, str] = {
 
 TERMINAL_TOUCH_STATUSES = frozenset({TOUCH_ENVIADO, TOUCH_RESPONDIDO, TOUCH_OMITIDO})
 
-_OMIT_CHANNEL_FROM_REASON: dict[str, str] = {
-    "whatsapp_pendiente": "whatsapp",
-    "whatsapp_sin_dato": "whatsapp",
-    "email_rebotado": "email",
-    "email_sin_dato": "email",
-    "linkedin_sin_conexion": "linkedin",
-    "linkedin_sin_dato": "linkedin",
-}
-
-
-def _omit_channel_for_reason(reason: str | None, *, fallback: str | None = None) -> str | None:
-    r = (reason or "").strip().lower()
-    if not r:
-        return fallback
-    if r in _OMIT_CHANNEL_FROM_REASON:
-        return _OMIT_CHANNEL_FROM_REASON[r]
-    if r.endswith("_sin_dato"):
-        return r.split("_sin_dato", 1)[0] or fallback
-    return fallback
-
-
-def _omit_touch_public_meta(
-    reason: str | None,
-    *,
-    channel: str | None = None,
-) -> dict[str, Any]:
-    """Resumen legible para UI: omitido ≠ contacto enviado."""
-    r = (reason or "").strip().lower()
-    ch = (channel or _omit_channel_for_reason(r) or "").strip().lower()
-    ch_label = {"email": "email", "linkedin": "LinkedIn", "whatsapp": "WhatsApp", "call": "llamada"}.get(
-        ch, ch or "canal"
-    )
-    needs_sdr = False
-    if r == "whatsapp_pendiente":
-        summary = (
-            "WhatsApp no está habilitado en esta campaña. "
-            "Nexus no intentó enviar ningún mensaje en este paso."
-        )
-    elif r == "canal_no_habilitado":
-        summary = (
-            f"El canal {ch_label} no está habilitado en la campaña. "
-            "Nexus no contactó al prospecto en este toque."
-        )
-    elif r == "email_rebotado":
-        summary = (
-            "El email rebotó o no es entregable. "
-            "Nexus no volvió a intentar este paso automáticamente."
-        )
-        needs_sdr = True
-    elif r == "linkedin_sin_conexion":
-        summary = (
-            "LinkedIn sin conexión aceptada dentro del plazo. "
-            "Nexus no envió DM; la secuencia sigue por otros canales."
-        )
-    elif r == "asistido_sin_envio_3d":
-        summary = (
-            f"Pasaron 3 días sin envío manual por {ch_label}. "
-            "Nexus omitió el toque; no hubo contacto automático."
-        )
-    elif r == "vencido_sin_enviar":
-        summary = (
-            "El toque venció sin envío confirmado. "
-            "Nexus no registró contacto con el prospecto en este día."
-        )
-    elif r.endswith("_sin_dato") or r in ("email_sin_dato", "linkedin_sin_dato", "whatsapp_sin_dato"):
-        summary = (
-            f"Falta un dato válido de {ch_label} para ejecutar este toque. "
-            "Nexus no envió mensaje; completá el dato o intervení manualmente."
-        )
-        needs_sdr = True
-    elif r:
-        summary = (
-            f"Toque omitido ({r.replace('_', ' ')}). "
-            "Nexus no contactó al prospecto en este paso."
-        )
-    else:
-        summary = "Toque omitido. Nexus no contactó al prospecto en este paso."
-    return {
-        "omit_summary": summary,
-        "contact_attempted": False,
-        "needs_sdr_action": needs_sdr,
-    }
-
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -169,8 +86,59 @@ def _remove_fired(prospect: Prospect, day: int) -> None:
     prospect.sequence_fired_milestones = json.dumps(days)
 
 
+def _touch_has_persisted_outreach(prospect: Prospect, entry: dict[str, Any]) -> bool | None:
+    """
+    True/False si se puede verificar OutreachMessage; None si no hay sesión ORM
+    o el toque no trae ids (no aplica el chequeo).
+    Cubre fantasmas: log «enviado» con message_id/wamid tras wipe de historial.
+    """
+    mid_raw = entry.get("message_id")
+    wamid = str(entry.get("whatsapp_message_id") or "").strip()
+    gmid = str(entry.get("gmail_message_id") or "").strip()
+    if mid_raw is None and not wamid and not gmid:
+        return None
+    try:
+        from sqlalchemy.orm import object_session
+
+        session = object_session(prospect)
+    except Exception:
+        session = None
+    if session is None:
+        return None
+    from app.models.outreach import OutreachMessage
+
+    pid = int(prospect.id)
+    if mid_raw is not None:
+        try:
+            mid = int(mid_raw)
+        except (TypeError, ValueError):
+            mid = 0
+        if mid > 0:
+            om = session.get(OutreachMessage, mid)
+            if om is not None and int(om.prospect_id) == pid:
+                return True
+    if wamid:
+        hit = session.scalars(
+            select(OutreachMessage)
+            .where(
+                OutreachMessage.prospect_id == pid,
+                OutreachMessage.whatsapp_message_id == wamid,
+            )
+            .limit(1)
+        ).first()
+        if hit is not None:
+            return True
+    if gmid:
+        # Gmail: message_id de Outreach suele ser el id interno; gmail_message_id va en el log.
+        # Si solo hay gmail id y no hay fila, tratar como fantasma.
+        return False
+    if mid_raw is not None or wamid:
+        return False
+    return None
+
+
 def _touch_entry_lacks_real_delivery_meta(prospect: Prospect, day: int, entry: dict[str, Any]) -> bool:
-    """True si el toque figura enviado pero no hubo entrega real (fallback/sim)."""
+    """True si el toque figura enviado pero no hubo entrega real (fallback/sim/fantasma)."""
     if entry.get("fallback_test"):
         return True
     # WhatsApp Web asistido (SDR marcó enviado): es entrega real, no Cloud API wamid.
@@ -184,6 +152,12 @@ def _touch_entry_lacks_real_delivery_meta(prospect: Prospect, day: int, entry: d
         step = _playbook_step(day, campaign)
         if step is not None and str(getattr(step, "channel", "") or "").lower() == "whatsapp":
             return False
+
+    # Fantasma post-wipe: ids en el log pero sin OutreachMessage → no cuenta como enviado.
+    if entry.get("status") in (TOUCH_ENVIADO, TOUCH_RESPONDIDO):
+        persisted = _touch_has_persisted_outreach(prospect, entry)
+        if persisted is False:
+            return True
 
     campaign = getattr(prospect, "campaign", None)
     step = _playbook_step(day, campaign)
@@ -421,10 +395,7 @@ def _channel_ready(prospect: Prospect, channel: str) -> bool:
         return _has_valid_linkedin(prospect.linkedin_url)
     if channel == "whatsapp":
         return _has_valid_whatsapp(prospect.phone, prospect.whatsapp)
-    if channel == "call":
-        from app.services.call_assisted_service import prospect_callable_phone
-
-        return prospect_callable_phone(prospect) is not None
+    # Legacy "call" channel is no longer an outreach path.
     return False
 
 
@@ -492,7 +463,7 @@ def _prospect_dict(prospect: Prospect) -> dict[str, str]:
     from app.services.outreach_prospect_research import research_context_for_prompt
 
     research = research_context_for_prompt(prospect)
-    data = {
+    return {
         "id": str(getattr(prospect, "id", "") or ""),
         "name": prospect.name or "",
         "company_name": prospect.company_name or "",
@@ -503,15 +474,9 @@ def _prospect_dict(prospect: Prospect) -> dict[str, str]:
         "whatsapp": prospect.whatsapp or "",
         "country": prospect.country or "",
         "industry": prospect.industry or "",
-        "company_website": getattr(prospect, "company_website", None) or "",
-        "source_provider": getattr(prospect, "source_provider", None) or "",
         "prospecting_context": research,
         "research_brief": research,
     }
-    summary = (getattr(prospect, "conversation_summary", None) or "").strip()
-    if summary:
-        data["conversation_summary"] = summary
-    return data
 
 
 def _campaign_dict(campaign: Campaign, seller: User | None) -> dict[str, str]:
@@ -647,7 +612,12 @@ def reconcile_sequence_state(
     """
     changed = False
     if prospect.sequence_started_at is not None:
-        nxt = next_executable_day(prospect)
+        campaign = _resolve_campaign(db, prospect)
+        # Incluye fantasmas que dejan next=None («secuencia completa» falsa).
+        for day in _planned_days(prospect, campaign):
+            if _maybe_reset_pseudo_sent_touch(prospect, day):
+                changed = True
+        nxt = next_executable_day(prospect, campaign)
         if nxt is not None and _maybe_reset_pseudo_sent_touch(prospect, nxt):
             changed = True
         if changed and commit:
@@ -831,12 +801,6 @@ def _format_readiness_block_detail(readiness: dict[str, Any]) -> str:
         parts.append("la campaña no tiene producto asociado")
     prospect = readiness.get("prospect")
     if prospect is not None and not _has_valid_contact(prospect):
-        if (prospect.phone or prospect.whatsapp or "").strip():
-            return (
-                f"El número {(prospect.whatsapp or prospect.phone or '').strip()} no parece un celular "
-                "de WhatsApp (parece un fijo) y no hay mail ni LinkedIn. "
-                "Si es un celular de Argentina, cargalo con el 9: +54 9 11 1234-5678."
-            )
         parts.append("falta al menos un dato de contacto (email, LinkedIn o teléfono)")
     if parts:
         summary = _format_channels_summary(channel_count=channel_count, available_channels=channels)
@@ -943,14 +907,8 @@ def explain_start_sequence_block(
     prospect: Prospect,
     *,
     readiness: dict[str, Any] | None = None,
-    db: Session | None = None,
 ) -> str | None:
     """Motivo legible si no se puede iniciar secuencia; None si está permitido."""
-    from app.services.meeting_booking import prospect_meeting_blocks_new_sequence
-
-    meeting_block = prospect_meeting_blocks_new_sequence(prospect, db=db)
-    if meeting_block:
-        return meeting_block
     if not can_manage_outreach(user, prospect):
         return "No tenés permisos para gestionar outreach de este prospecto"
     status = own.effective_ownership_status(prospect)
@@ -1122,17 +1080,7 @@ def can_start_outreach(user: User, prospect: Prospect) -> bool:
     return can_generate_sequence(user, prospect)
 
 
-def can_start_sequence(
-    user: User,
-    prospect: Prospect,
-    *,
-    readiness: dict[str, Any] | None = None,
-    db: Session | None = None,
-) -> bool:
-    from app.services.meeting_booking import prospect_meeting_blocks_new_sequence
-
-    if prospect_meeting_blocks_new_sequence(prospect, db=db):
-        return False
+def can_start_sequence(user: User, prospect: Prospect, *, readiness: dict[str, Any] | None = None) -> bool:
     if not can_manage_outreach(user, prospect):
         return False
     status = own.effective_ownership_status(prospect)
@@ -1212,8 +1160,6 @@ def _scheduled_at(prospect: Prospect, day: int) -> datetime | None:
 
 
 def _status_label(status: str, touch_status: str | None = None) -> str:
-    if touch_status == TOUCH_OMITIDO:
-        return "Omitido · sin contacto"
     if touch_status and touch_status in TOUCH_STATUS_LABELS:
         return TOUCH_STATUS_LABELS[touch_status]
     return {
@@ -1351,18 +1297,6 @@ def build_sequence_tracking(db: Session, *, prospect: Prospect) -> dict[str, Any
             "gmail_draft_id": entry.get("gmail_draft_id"),
             "gmail_web_link": entry.get("gmail_web_link"),
         }
-        if touch_status == TOUCH_OMITIDO:
-            skip_reason = entry.get("skip_reason")
-            omit_meta = _omit_touch_public_meta(
-                str(skip_reason) if skip_reason else None,
-                channel=step.channel,
-            )
-            step_data["skip_reason"] = skip_reason
-            step_data["omit_summary"] = entry.get("omit_summary") or omit_meta["omit_summary"]
-            step_data["contact_attempted"] = bool(entry.get("contact_attempted", False))
-            step_data["needs_sdr_action"] = bool(
-                entry.get("needs_sdr_action", omit_meta["needs_sdr_action"])
-            )
         steps.append(step_data)
         if touch_status in (TOUCH_ENVIADO, TOUCH_RESPONDIDO, TOUCH_OMITIDO, TOUCH_FALLIDO):
             history.append(step_data)
@@ -1519,7 +1453,6 @@ def outreach_action_flags(
     prospect: Prospect,
     *,
     readiness: dict[str, Any] | None = None,
-    db: Session | None = None,
 ) -> dict[str, Any]:
     ready = _readiness_is_ready(readiness) if readiness is not None else False
     prep_action = readiness.get("prep_action") if readiness else None
@@ -1529,7 +1462,7 @@ def outreach_action_flags(
         "can_start_outreach": can_generate_sequence(user, prospect, readiness=readiness),
         "can_generate_sequence": can_generate_sequence(user, prospect, readiness=readiness),
         "can_view_sequence": can_view_sequence(user, prospect),
-        "can_start_sequence": can_start_sequence(user, prospect, readiness=readiness, db=db),
+        "can_start_sequence": can_start_sequence(user, prospect, readiness=readiness),
         "can_complete_outreach": can_complete_outreach(user, prospect, readiness=readiness),
         "outreach_ready": ready,
         "outreach_prep_action": prep_action,
@@ -1538,7 +1471,7 @@ def outreach_action_flags(
             user, prospect, readiness=readiness
         ),
         "start_sequence_block_reason": explain_start_sequence_block(
-            user, prospect, readiness=readiness, db=db
+            user, prospect, readiness=readiness
         ),
     }
 
@@ -1613,7 +1546,7 @@ def build_outreach_context(db: Session, *, prospect: Prospect, user: User) -> di
         "campaign_options": campaign_options,
         "testing": _sequence_testing_config(),
         "sequence_debug": build_sequence_debug(prospect),
-        **outreach_action_flags(user, prospect, readiness=readiness, db=db),
+        **outreach_action_flags(user, prospect, readiness=readiness),
     }
 
 
@@ -1643,7 +1576,6 @@ def _build_preview_touch_body(
     prior: list[dict[str, Any]],
     step_objective: str,
     education: str,
-    seller_style: Any | None = None,
 ) -> str:
     p_dict = _prospect_dict(prospect)
     c_dict = _campaign_dict(campaign, seller)
@@ -1661,9 +1593,6 @@ def _build_preview_touch_body(
                     step_objective=step_objective,
                     prior_touches=prior,
                     tone=campaign.tone or "",
-                    prospect_model=prospect,
-                    campaign_model=campaign,
-                    seller_style=seller_style,
                 )
                 if subj and channel == "email":
                     return f"Asunto: {subj}\n\n{body}"
@@ -1844,16 +1773,9 @@ def _generate_real_touch_content(
     mention = linkedin_mention_context(prospect, channel=step.channel)
     if mention:
         education = f"{education}\n\n{mention}".strip()
-    from app.services import prospect_referral
-
-    first_touch_referral = not prior and prospect_referral.referred_by(prospect) is not None
-    if first_touch_referral:
-        education = (education or "") + prospect_referral.referral_education(prospect)
     fallback_used = False
     subj: str | None = None
     body = ""
-    bank_template_id: str | None = None
-    structure_variant: str | None = None
 
     if not openai_configured():
         from app.services.openai_fallback import (
@@ -1881,14 +1803,10 @@ def _generate_real_touch_content(
         data = json.loads(raw)
         body = apply_fallback_marker_to_body((data.get("body") or "").strip())
         subj = (data.get("subject") or "").strip() or None
-        bank_template_id = (data.get("bank_template_id") or "").strip() or None
-        structure_variant = (data.get("structure_variant") or "").strip() or None
         fallback_used = True
     else:
         try:
-            from app.services.user_outreach_style import style_record_for_user
-
-            subj, body, reason = sdr_pb.generate_sdr_playbook_touch(
+            subj, body, _reason = sdr_pb.generate_sdr_playbook_touch(
                 channel=step.channel,
                 prospect=_prospect_dict(prospect),
                 campaign=_campaign_dict(campaign, seller),
@@ -1898,12 +1816,7 @@ def _generate_real_touch_content(
                 step_objective=step.objective,
                 prior_touches=prior,
                 tone=campaign.tone or "",
-                prospect_model=prospect,
-                campaign_model=campaign,
-                seller_style=style_record_for_user(db, campaign.seller_id),
             )
-            bank_template_id = getattr(reason, "bank_template_id", None)
-            structure_variant = getattr(reason, "structure_variant", None)
         except HTTPException:
             raise
         except Exception as exc:
@@ -1919,55 +1832,117 @@ def _generate_real_touch_content(
             status_code=502,
             detail="La IA no devolvió un mensaje válido para este toque.",
         )
-    if first_touch_referral:
-        body = prospect_referral.ensure_referral_mention(body, prospect)
-    if not prior and step.channel in ("email", "whatsapp"):
-        from app.services.calendar_cta import with_calendar_slots
 
-        body = with_calendar_slots(db, campaign=campaign, body=body, prospect=prospect)
-    from app.services.cold_message_bank import first_touch_on_channel
+    # Guards outbound también en fallback / paths que no pasaron el playbook limpio.
+    sequence_first = not bool(prior)
+    from app.services.followup_anchor_guard import enforce_no_role_anchor_on_followup
+    from app.services.sequence_anchor_bridge_guard import enforce_anchor_value_bridge
+    from app.services.sequence_cta_guard import (
+        enforce_cta_repeat_limit,
+        enforce_one_meeting_cta_per_message,
+    )
+    from app.services.sequence_close_guard import enforce_close_and_cta
+    from app.services.sequence_interest_check_guard import enforce_no_interest_check
+    from app.services.sequence_value_once_guard import enforce_value_said_once
+    from app.services.sequence_product_name_guard import enforce_product_name_limit
+    from app.services.sequence_followup_value_guard import enforce_followup_value_angle
+    from app.services.sequence_followup_leverage_guard import (
+        enforce_followup_prior_leverage,
+    )
+    from app.services.sequence_structure_order_guard import (
+        enforce_outbound_structure_order,
+    )
 
-    if first_touch_on_channel(prior, step.channel):
-        from app.services.first_touch_polish import polish_first_touch
+    if sequence_first:
+        from app.services.cold_message_bank import _ensure_role_and_company
+        from app.services.outreach_display_names import (
+            prospect_company_for_outreach,
+            prospect_role_for_outreach,
+        )
 
-        body = polish_first_touch(body)
-        if step.channel == "linkedin":
-            from app.services.linkedin_copy_quality import polish_linkedin_outbound
+        rol = prospect_role_for_outreach(
+            getattr(prospect, "role", None),
+            getattr(prospect, "name", None),
+            company_name=getattr(prospect, "company_name", None),
+        )
+        emp = prospect_company_for_outreach(
+            company_name=getattr(prospect, "company_name", None),
+            email=getattr(prospect, "email", None),
+            source_provider=getattr(prospect, "source_provider", None),
+        )
+        body = _ensure_role_and_company(
+            body or "",
+            slots={
+                "empresa": emp or "",
+                "rol": rol or "",
+                "marca": str(company_brand_name(campaign) or ""),
+            },
+        )
+        body = enforce_anchor_value_bridge(
+            body=body,
+            sequence_first_touch=True,
+            seed=f"{getattr(prospect, 'id', '')}|{day}",
+        )
+    body = enforce_no_role_anchor_on_followup(
+        body=body, sequence_first_touch=sequence_first
+    )
+    body = enforce_followup_prior_leverage(
+        body=body,
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+    )
+    body = enforce_cta_repeat_limit(body=body, prior_touches=prior)
+    body = enforce_close_and_cta(body=body, prior_touches=prior)
+    body = enforce_no_interest_check(body=body, prior_touches=prior)
+    body = enforce_value_said_once(
+        body=body,
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+    )
+    body = enforce_product_name_limit(
+        body=body or "",
+        product_name=str((_product_dict(product) or {}).get("name") or ""),
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+        brand=str(company_brand_name(campaign) or ""),
+    )
+    from app.services.sequence_first_touch_value_guard import (
+        enforce_first_touch_product_offer,
+    )
 
-            prod_name = ""
-            if product is not None:
-                prod_name = (getattr(product, "name", None) or "").strip()
-            body = polish_linkedin_outbound(
-                body,
-                company=getattr(prospect, "company_name", None) or "",
-                product=prod_name,
-            )
-    if step.channel == "whatsapp":
-        from app.services.whatsapp_reply_compose import strip_whatsapp_email_signature
-
-        body = strip_whatsapp_email_signature(body)
+    body = enforce_first_touch_product_offer(
+        body=body or "",
+        product=_product_dict(product),
+        sequence_first_touch=sequence_first,
+        seed=f"{getattr(prospect, 'id', '')}|{day}|ft-offer",
+    )
+    body = enforce_followup_value_angle(
+        body=body or "",
+        product=_product_dict(product),
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+        step_day=day,
+    )
+    body = enforce_one_meeting_cta_per_message(body or "")
+    body = enforce_outbound_structure_order(body or "")
 
     subject = (subj or "").strip() or None
-    if step.channel == "email" and not subject:
-        # No tumbar el arranque: asunto mínimo a partir del producto / empresa.
-        company = (getattr(prospect, "company_name", None) or "").strip()
-        prod = ""
-        try:
-            camp = getattr(prospect, "campaign", None) or campaign
-            prod_obj = getattr(camp, "product", None) if camp is not None else None
-            prod = (getattr(prod_obj, "name", None) or "").strip() if prod_obj else ""
-        except Exception:
-            prod = ""
-        subject = (
-            f"Una idea para {company}"
-            if company
-            else (f"{prod}: ¿hablamos 15 minutos?" if prod else "¿Tenés 15 minutos esta semana?")
+    if step.channel == "email":
+        from app.services.sequence_email_subject_guard import enforce_value_email_subject
+
+        subject = enforce_value_email_subject(
+            subject=subject,
+            product=_product_dict(product),
+            company=(getattr(prospect, "company_name", None) or "").strip(),
+            seed=f"{getattr(prospect, 'id', '')}|{day}|{subject or ''}",
+            sequence_first_touch=sequence_first,
+            channel="email",
         )
-    if step.channel == "email" and not (body or "").strip():
-        first = (getattr(prospect, "name", None) or "").strip().split()
-        greet = first[0] if first else ""
-        hello = f"Hola {greet}," if greet else "Hola,"
-        body = f"{hello}\n\n¿Te viene bien una charla corta esta semana?\n\nSaludos"
+    if step.channel == "email" and not subject:
+        raise HTTPException(
+            status_code=502,
+            detail="La IA no devolvió un asunto válido para el email.",
+        )
 
     message_body = body
     if step.channel == "email" and subject:
@@ -1982,8 +1957,6 @@ def _generate_real_touch_content(
         "message_body": message_body,
         "body_preview": _message_preview(message_body),
         "fallback_test": fallback_used,
-        "bank_template_id": bank_template_id,
-        "structure_variant": structure_variant,
     }
 
 
@@ -2028,9 +2001,6 @@ def generate_sequence_preview(
         campaign.sender_name = sender
     compose_as = user if sender_first_name(user=user, fallback="") else seller
     education = campaign_education_blob(db, campaign)
-    from app.services.user_outreach_style import style_record_for_user
-
-    seller_style = style_record_for_user(db, campaign.seller_id)
 
     touches: list[dict[str, Any]] = []
     prior: list[dict[str, Any]] = []
@@ -2045,7 +2015,6 @@ def generate_sequence_preview(
             prior=prior,
             step_objective=step.objective,
             education=education,
-            seller_style=seller_style,
         )
         touch = {
             "day": step.day,
@@ -2114,14 +2083,18 @@ def start_prospect_sequence(
     prospect: Prospect,
     continuation_after_claim: bool = False,
 ) -> Prospect:
+    """
+    ``continuation_after_claim``: el kickoff individual ya cobró crédito / claimó
+    ``sequence_started_at``; no re-bloquear por readiness de ownership.
+    """
     reconcile_sequence_state(db, prospect, commit=True)
     if not continuation_after_claim:
         readiness = assess_outreach_readiness(db, prospect=prospect)
-        block = explain_start_sequence_block(
-            user, prospect, readiness=readiness, db=db
-        )
+        block = explain_start_sequence_block(user, prospect, readiness=readiness)
         if block:
-            raise HTTPException(status_code=400, detail=block)
+            raise HTTPException(status_code=403, detail=block)
+        if prospect.owner_user_id != user.id and normalize_role(user.role) == UserRole.sdr:
+            raise HTTPException(status_code=403, detail="Solo el owner puede iniciar la secuencia")
     else:
         from app.services.meeting_booking import prospect_meeting_blocks_new_sequence
 
@@ -2140,10 +2113,26 @@ def start_prospect_sequence(
     prospect.sequence_paused = False
     prospect.sequence_fired_milestones = "[]"
     prospect.playbook_name = prospect.playbook_name or PLAYBOOK_NAME
-    log = _touch_log(prospect)
-    if not log:
-        _init_touch_log_generado(prospect)
-    next_at, _ = compute_next_touch(prospect)
+    # No heredar silencio de reunión de una tanda anterior (bloqueaba inbound Meow).
+    try:
+        from app.services.meeting_scheduling_extras import (
+            clear_post_meeting_silence_for_new_sequence,
+        )
+
+        clear_post_meeting_silence_for_new_sequence(prospect)
+    except Exception:
+        logger.debug("clear_post_meeting_silence_for_new_sequence failed", exc_info=True)
+    # Nueva tanda: claves Meow distintas (evita «enviado» fantasma por idempotency vieja).
+    try:
+        from app.services.commercial_conversation_state import bump_sequence_send_cycle
+
+        bump_sequence_send_cycle(prospect)
+    except Exception:
+        logger.debug("bump_sequence_send_cycle failed", exc_info=True)
+    # Siempre log limpio al iniciar: no heredar «enviado» fantasma de un retest anterior.
+    campaign = _resolve_campaign(db, prospect)
+    _init_touch_log_generado(prospect, steps=_playbook_steps(campaign))
+    next_at, _ = compute_next_touch(prospect, campaign)
     prospect.next_touch_at = next_at
     db.commit()
     db.refresh(prospect)
@@ -2175,14 +2164,7 @@ def _prior_sent_touches(
         _, body = _resolve_step_message(entry=entry, draft_touch=touch, msg=None)
         if not body:
             continue
-        prior.append(
-            {
-                "day": step.day,
-                "channel": channel,
-                "body": body,
-                "bank_template_id": entry.get("bank_template_id"),
-            }
-        )
+        prior.append({"day": step.day, "channel": channel, "body": body})
     return prior
 
 
@@ -2264,14 +2246,14 @@ def _record_openai_failure_event(
     )
 
 
-def _sync_sequence_completion(db: Session, *, prospect: Prospect, schedule_followup: bool = True) -> None:
+def _sync_sequence_completion(db: Session, *, prospect: Prospect) -> None:
     if next_executable_day(prospect) is None and prospect.sequence_started_at is not None:
         own.mark_sequence_completed(db, prospect=prospect)
         prospect.sequence_completed_at = _now()
         next_at, _ = compute_next_touch(prospect)
         prospect.next_touch_at = next_at
 
-        campaign = db.get(Campaign, prospect.campaign_id) if schedule_followup else None
+        campaign = db.get(Campaign, prospect.campaign_id)
         if campaign and getattr(campaign, "post_sequence_followup_enabled", True):
             from app.services import followup_engine
 
@@ -2297,6 +2279,16 @@ def execute_sequence_touch(
     campaign = _resolve_campaign(db, prospect)
     advance_auto_skipped_linkedin_touches(db, prospect=prospect, campaign=campaign)
     if scheduled:
+        from app.services.operational_safety import company_has_global_stop
+
+        if company_has_global_stop(db, int(prospect.company_id)):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Parada de emergencia activa: no se ejecutan toques automáticos. "
+                    "Reanudalá en Operaciones si corresponde."
+                ),
+            )
         if campaign is None or not campaign.seller_id or user.id != campaign.seller_id:
             raise HTTPException(
                 status_code=403,
@@ -2316,17 +2308,6 @@ def execute_sequence_touch(
         raise HTTPException(status_code=403, detail="No podés ejecutar toques en este prospecto")
     if prospect.sequence_started_at is None:
         raise HTTPException(status_code=400, detail="Iniciá la secuencia antes de ejecutar toques")
-    from app.services.operational_safety import (
-        assert_prospect_may_receive_outreach,
-        company_has_global_stop,
-    )
-
-    assert_prospect_may_receive_outreach(prospect)
-    if scheduled and campaign is not None and company_has_global_stop(db, campaign.company_id):
-        raise HTTPException(
-            status_code=409,
-            detail="Parada de emergencia activa: no se ejecutan toques automáticos.",
-        )
     if prospect.sequence_paused:
         raise HTTPException(
             status_code=400,
@@ -2391,7 +2372,7 @@ def execute_sequence_touch(
             }
     elif campaign is not None:
         allowed = coerce_allowed_channels(getattr(campaign, "allowed_channels", None))
-        if allowed and step.channel not in allowed and step.channel != "call":
+        if allowed and step.channel not in allowed:
             result = _auto_omit_sequence_touch(
                 db,
                 prospect=prospect,
@@ -2405,16 +2386,6 @@ def execute_sequence_touch(
                 "channel": step.channel,
                 "summary": f"Canal {step.channel} no habilitado en la campaña; toque omitido.",
             }
-
-    # L1/L8: completar dato del canal justo antes del toque (no en kickoff completo).
-    if step.channel in ("whatsapp", "email", "linkedin"):
-        try:
-            from app.services.manual_prospect_channel_enrichment import ensure_channel_for_touch
-
-            if ensure_channel_for_touch(db, prospect, step.channel, campaign):
-                db.flush()
-        except Exception:  # noqa: BLE001
-            pass
 
     if not _channel_ready(prospect, step.channel):
         result = _auto_omit_sequence_touch(
@@ -2575,8 +2546,6 @@ def execute_sequence_touch(
                                     "message_body": draft_body,
                                     "body": content.get("body"),
                                     "subject": content.get("subject"),
-                                    "bank_template_id": content.get("bank_template_id"),
-                                    "structure_variant": content.get("structure_variant"),
                                     "awaiting_connection_check": True,
                                     "error": None,
                                 }
@@ -2640,12 +2609,6 @@ def execute_sequence_touch(
                     "subject": (content_preview or {}).get("subject") if content_preview else None,
                     "message_body": draft_body,
                     "body": (content_preview or {}).get("body") if content_preview else draft_body,
-                    "bank_template_id": (content_preview or {}).get("bank_template_id")
-                    if content_preview
-                    else None,
-                    "structure_variant": (content_preview or {}).get("structure_variant")
-                    if content_preview
-                    else None,
                     "error": None,
                     "awaiting_connection_check": True,
                 }
@@ -2664,87 +2627,6 @@ def execute_sequence_touch(
                     ),
                     "tracking": tracking,
                 }
-
-    if step.channel == "call":
-        from app.services.call_assisted_service import (
-            prospect_callable_phone,
-            queue_call_sequence_touch,
-        )
-
-        if existing_entry.get("status") == TOUCH_GENERADO:
-            if getattr(prospect, "call_sdr_marked_done_at", None) and not (
-                prospect.call_assisted_brief or ""
-            ).strip():
-                closed = complete_pending_call_sequence_touch(db, prospect=prospect)
-                db.commit()
-                tracking = build_sequence_tracking(db, prospect=prospect)
-                return {
-                    "prospect_id": prospect.id,
-                    "day": closed or day,
-                    "channel": "call",
-                    "call_assisted": True,
-                    "skipped": True,
-                    "already_sent": True,
-                    "message": "Toque de llamada ya registrado; no se vuelve a encolar.",
-                    "tracking": tracking,
-                }
-            if prospect_callable_phone(prospect) and (
-                (prospect.call_assisted_brief or "").strip()
-                or (existing_entry.get("message_body") or "").strip()
-            ):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "Este toque de llamada ya está en la cola. "
-                        "Usá Llamadas en Centro de outreach y marcá como hecho."
-                    ),
-                )
-
-        if not prospect_callable_phone(prospect):
-            result = _auto_omit_sequence_touch(
-                db,
-                prospect=prospect,
-                day=day,
-                reason="call_sin_telefono",
-            )
-            db.commit()
-            tracking = build_sequence_tracking(db, prospect=prospect)
-            return {
-                "prospect_id": prospect.id,
-                "day": day,
-                "channel": step.channel,
-                "call_assisted": False,
-                "skipped": True,
-                "omitted": True,
-                "message": result["message"],
-                "tracking": tracking,
-            }
-
-        queue_call_sequence_touch(db, prospect, campaign, day=day, log_event=True)
-        prev_touch = _touch_entry(prospect, day)
-        brief = (prospect.call_assisted_brief or "").strip()
-        _set_touch_entry(
-            prospect,
-            day,
-            status=TOUCH_GENERADO,
-            sent_at=None,
-            message_id=None,
-            channel="call",
-            message_body=brief,
-            body=brief,
-            error=None,
-            generated_at=prev_touch.get("generated_at") or now.isoformat(),
-        )
-        db.commit()
-        tracking = build_sequence_tracking(db, prospect=prospect)
-        return {
-            "prospect_id": prospect.id,
-            "day": day,
-            "channel": "call",
-            "call_assisted": True,
-            "message": "Llamada en cola · teléfono listo en Llamadas.",
-            "tracking": tracking,
-        }
 
     try:
         content = _generate_real_touch_content(
@@ -2857,15 +2739,6 @@ def execute_sequence_touch(
             if msg is None:
                 raise RuntimeError("No se encontró el mensaje outbound tras crear borrador Gmail")
             if gmail_delivery.get("sent"):
-                gid_ok = str(gmail_delivery.get("gmail_message_id") or "").strip()
-                if not gid_ok:
-                    raise HTTPException(
-                        status_code=503,
-                        detail=(
-                            "Gmail no devolvió ID de mensaje. No se marca como enviado. "
-                            "Revisá la casilla e intentá de nuevo."
-                        ),
-                    )
                 gmail_sent_now = True
             else:
                 gmail_assisted = True
@@ -2999,10 +2872,6 @@ def execute_sequence_touch(
                             "message": result["message"],
                             "tracking": tracking,
                         }
-                    from app.services.whatsapp_meow_sequence import (
-                        sequence_whatsapp_touch_uses_native_meow,
-                    )
-
                     if not sequence_whatsapp_touch_uses_native_meow(
                         db,
                         campaign=campaign,
@@ -3022,12 +2891,27 @@ def execute_sequence_touch(
                         status_code=400,
                         detail="No se pudo enviar el WhatsApp. Reintentá el toque.",
                     )
-                whatsapp_assisted = True
+                else:
+                    whatsapp_assisted = True
         elif step.channel == "call":
-            raise HTTPException(
-                status_code=500,
-                detail="Toque de llamada debe encolarse antes de generar contenido.",
+            # Legacy call channel removed: omit and continue the sequence.
+            result = _auto_omit_sequence_touch(
+                db,
+                prospect=prospect,
+                day=day,
+                reason="call_channel_removed",
             )
+            db.commit()
+            tracking = build_sequence_tracking(db, prospect=prospect)
+            return {
+                "prospect_id": prospect.id,
+                "day": day,
+                "channel": step.channel,
+                "skipped": True,
+                "omitted": True,
+                "message": result["message"],
+                "tracking": tracking,
+            }
         else:
             msg = sim.make_message(
                 prospect_id=prospect.id,
@@ -3059,8 +2943,6 @@ def execute_sequence_touch(
                 "openai_last_error": None,
                 "generation_context": None,
                 "fallback_test": bool(content.get("fallback_test")),
-                "bank_template_id": content.get("bank_template_id"),
-                "structure_variant": content.get("structure_variant"),
             }
             if linkedin_assisted or whatsapp_assisted:
                 touch_fields["generated_at"] = prev_touch.get("generated_at") or now.isoformat()
@@ -3321,59 +3203,6 @@ def complete_pending_whatsapp_sequence_touch(
     return chosen_day
 
 
-def complete_pending_call_sequence_touch(
-    db: Session,
-    *,
-    prospect: Prospect,
-    sent_at: datetime | None = None,
-) -> int | None:
-    """Tras confirmar llamada manual, avanza el toque de secuencia pendiente."""
-    log = _touch_log(prospect)
-    when = sent_at or _now()
-    campaign = _resolve_campaign(db, prospect)
-    chosen_day: int | None = None
-    for day in _planned_days(prospect, campaign):
-        entry = log.get(str(day), {})
-        if entry.get("status") != TOUCH_GENERADO:
-            continue
-        ch = str(entry.get("channel") or "").lower()
-        step = _playbook_step(day, campaign)
-        step_ch = str(getattr(step, "channel", "") or "").lower() if step else ""
-        if ch != "call" and step_ch != "call":
-            continue
-        chosen_day = day
-        break
-    if chosen_day is None:
-        return None
-    _append_fired(prospect, chosen_day)
-    _set_touch_entry(
-        prospect,
-        chosen_day,
-        status=TOUCH_ENVIADO,
-        sent_at=when.isoformat(),
-        error=None,
-        call_assisted_done=True,
-        sdr_marked_done=True,
-    )
-    entry = log.get(str(chosen_day), {})
-    try:
-        from app.services.crm import sync as crm_sync
-
-        crm_sync.sync_touch_sent(
-            db,
-            prospect=prospect,
-            day=chosen_day,
-            channel="call",
-            message_body=entry.get("message_body") or entry.get("body"),
-        )
-    except Exception:
-        pass
-    next_at, _ = compute_next_touch(prospect)
-    prospect.next_touch_at = next_at
-    _sync_sequence_completion(db, prospect=prospect)
-    return chosen_day
-
-
 def mark_sequence_gmail_touch_sent(
     db: Session,
     *,
@@ -3479,14 +3308,8 @@ def _auto_omit_sequence_touch(
     prospect: Prospect,
     day: int,
     reason: str,
-    schedule_followup: bool = True,
-    channel: str | None = None,
 ) -> dict[str, Any]:
     """Omite un toque sin chequeo de permisos (mantenimiento automático de secuencia)."""
-    campaign = db.get(Campaign, prospect.campaign_id) if prospect.campaign_id else None
-    step = _playbook_step(day, campaign)
-    ch = channel or (str(getattr(step, "channel", "") or "").strip().lower() or None)
-    omit_meta = _omit_touch_public_meta(reason, channel=ch)
     now = _now()
     _set_touch_entry(
         prospect,
@@ -3494,43 +3317,15 @@ def _auto_omit_sequence_touch(
         status=TOUCH_OMITIDO,
         skipped_at=now.isoformat(),
         skip_reason=reason,
-        omit_summary=omit_meta["omit_summary"],
-        contact_attempted=False,
-        needs_sdr_action=omit_meta["needs_sdr_action"],
-        channel=ch,
     )
-    if omit_meta["needs_sdr_action"] and prospect.campaign_id and prospect.company_id:
-        try:
-            from app.services.outreach_task_enqueue import enqueue_outreach_task
-
-            dedup_key = f"sequence_omit:{day}:{reason}"
-            enqueue_outreach_task(
-                db,
-                company_id=int(prospect.company_id),
-                campaign_id=int(prospect.campaign_id),
-                prospect_id=int(prospect.id),
-                task_kind="sequence_sdr_hint",
-                title=f"Día {day}: revisar toque omitido",
-                notes=omit_meta["omit_summary"],
-                due_at=now,
-                dedup_key=dedup_key,
-            )
-        except Exception:  # noqa: BLE001
-            pass
     next_at, _ = compute_next_touch(prospect)
     prospect.next_touch_at = next_at
-    _sync_sequence_completion(db, prospect=prospect, schedule_followup=schedule_followup)
+    _sync_sequence_completion(db, prospect=prospect)
     return {
         "prospect_id": prospect.id,
         "day": day,
         "touch_status": TOUCH_OMITIDO,
-        "status_label": "Omitido · sin contacto",
-        "skip_reason": reason,
-        "omit_summary": omit_meta["omit_summary"],
-        "contact_attempted": False,
-        "needs_sdr_action": omit_meta["needs_sdr_action"],
-        "omitted": True,
-        "message": omit_meta["omit_summary"],
+        "message": f"Día {day} omitido automáticamente ({reason})",
     }
 
 
@@ -3605,6 +3400,37 @@ def _assisted_queue_started_at(
     return None
 
 
+def _prior_assisted_sent_at(
+    prospect: Prospect,
+    *,
+    entry: dict[str, Any],
+    channel: str,
+) -> datetime | None:
+    """Ancla real de envío del toque previo (mark-sent / sent_at)."""
+    for key in ("sent_at", "marked_sent_at"):
+        dt = _parse_dt(entry.get(key))
+        if dt is not None:
+            return dt
+    status = str(entry.get("status") or "").strip().lower()
+    ch = (channel or "").strip().lower()
+    if status in {TOUCH_ENVIADO, "enviado", "sent"} or _assisted_touch_was_sent(
+        prospect, ch, entry
+    ):
+        if ch == "linkedin":
+            dt = _parse_dt(getattr(prospect, "linkedin_sdr_marked_sent_at", None))
+            if dt is not None:
+                return dt
+        if ch == "whatsapp":
+            dt = _parse_dt(getattr(prospect, "whatsapp_sdr_marked_sent_at", None))
+            if dt is not None:
+                return dt
+    if ch == "linkedin":
+        return _parse_dt(getattr(prospect, "linkedin_sdr_marked_sent_at", None))
+    if ch == "whatsapp":
+        return _parse_dt(getattr(prospect, "whatsapp_sdr_marked_sent_at", None))
+    return None
+
+
 def assisted_next_touch_due_at(
     prospect: Prospect,
     day: int,
@@ -3613,9 +3439,10 @@ def assisted_next_touch_due_at(
     """
     Momento exacto en que el toque `day` puede generarse / el anterior debe salir.
 
-    - Primer toque del plan: sequence_started_at + (day-1) días (misma hora).
-      Ej. inicio vie 17:00 → día 4 el lun 17:00.
-    - Toques siguientes: generated_at del toque anterior + 3 días (misma hora).
+    Regla: el reloj del follow-up se reinicia cuando el toque previo se ENVÍA.
+    - Si el previo fue enviado (mark-sent / sent_at): due = sent_at + 3 días.
+    - Si el previo NO se envió: due = sequence_started_at + 3 días (primer tramo)
+      o skipped/generated + 3 días (tramos siguientes).
     """
     from app.services.linkedin_sequence_policy import ASSISTED_QUEUE_TTL_DAYS
 
@@ -3640,17 +3467,27 @@ def assisted_next_touch_due_at(
         or (getattr(step, "channel", None) if step else "")
         or ""
     ).strip().lower()
-    anchor = _assisted_queue_started_at(prospect, prev_entry, prev_channel)
-    if anchor is None:
-        anchor = (
-            _parse_dt(prev_entry.get("sent_at"))
-            or _parse_dt(prev_entry.get("skipped_at"))
-            or started
-        )
+
+    sent_at = _prior_assisted_sent_at(
+        prospect, entry=prev_entry, channel=prev_channel
+    )
+    if sent_at is not None:
+        if sent_at.tzinfo is None:
+            sent_at = sent_at.replace(tzinfo=UTC)
+        return sent_at + timedelta(days=ASSISTED_QUEUE_TTL_DAYS)
+
+    # Previo sin envío: no adelantar por generated_at tardío en el 1º tramo.
     first = min(planned) if planned else prev
     if prev == first:
-        # Primer tramo: ancla = inicio de secuencia (no generated_at tardío).
         return started + timedelta(days=ASSISTED_QUEUE_TTL_DAYS)
+
+    anchor = (
+        _parse_dt(prev_entry.get("skipped_at"))
+        or _assisted_queue_started_at(prospect, prev_entry, prev_channel)
+        or started
+    )
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=UTC)
     return anchor + timedelta(days=ASSISTED_QUEUE_TTL_DAYS)
 
 
@@ -3869,6 +3706,45 @@ def expire_unsent_assisted_touches_for_calendar(
     return omitted
 
 
+def stale_touch_days() -> int:
+    """Días de atraso máximo antes de omitir un toque vencido (default 14)."""
+    raw = (os.getenv("NEXUS_STALE_TOUCH_DAYS") or "14").strip()
+    try:
+        return max(3, min(int(raw), 90))
+    except ValueError:
+        return 14
+
+
+def expire_stale_overdue_touches(
+    db: Session,
+    *,
+    prospect: Prospect,
+    campaign: Campaign | None,
+    now: datetime | None = None,
+) -> list[int]:
+    """Omite toques pendientes vencidos hace más de N días: mandarlos semanas tarde queda mal."""
+    now = now or _now()
+    limit = timedelta(days=stale_touch_days())
+    omitted: list[int] = []
+    for _ in range(30):
+        nxt = next_executable_day(prospect, campaign)
+        due = prospect.next_touch_at
+        if nxt is None or due is None:
+            break
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=UTC)
+        if now - due <= limit:
+            break
+        if _touch_log(prospect).get(str(nxt), {}).get("status") not in (None, TOUCH_PENDIENTE):
+            break
+        # Sin despedida post-secuencia: llegaría semanas después del último mensaje real.
+        _auto_omit_sequence_touch(
+            db, prospect=prospect, day=nxt, reason="vencido_sin_enviar"
+        )
+        omitted.append(nxt)
+    return omitted
+
+
 def advance_auto_skipped_linkedin_touches(
     db: Session,
     *,
@@ -3903,43 +3779,6 @@ def advance_auto_skipped_linkedin_touches(
             db, prospect=prospect, campaign=campaign, now=now
         )
     )
-    return omitted
-
-
-def stale_touch_days() -> int:
-    try:
-        return max(1, int(os.getenv("NEXUS_STALE_TOUCH_DAYS", "7")))
-    except ValueError:
-        return 7
-
-
-def expire_stale_overdue_touches(
-    db: Session,
-    *,
-    prospect: Prospect,
-    campaign: Campaign | None,
-    now: datetime | None = None,
-) -> list[int]:
-    """Omite toques pendientes vencidos hace más de N días: mandarlos semanas tarde queda mal."""
-    now = now or _now()
-    limit = timedelta(days=stale_touch_days())
-    omitted: list[int] = []
-    for _ in range(30):
-        nxt = next_executable_day(prospect, campaign)
-        due = prospect.next_touch_at
-        if nxt is None or due is None:
-            break
-        if due.tzinfo is None:
-            due = due.replace(tzinfo=UTC)
-        if now - due <= limit:
-            break
-        if _touch_log(prospect).get(str(nxt), {}).get("status") not in (None, TOUCH_PENDIENTE):
-            break
-        # Sin despedida post-secuencia: llegaría semanas después del último mensaje real.
-        _auto_omit_sequence_touch(
-            db, prospect=prospect, day=nxt, reason="vencido_sin_enviar", schedule_followup=False
-        )
-        omitted.append(nxt)
     return omitted
 
 
@@ -4180,9 +4019,7 @@ def simulate_sequence_response(
                 conversation_history=hist_payload,
                 campaign=_campaign_dict(campaign, seller),
                 product=_product_dict(product),
-                education=campaign_education_blob(
-                    db, campaign, inbound_reply_channel=channel or "", inbound_text=inbound_text
-                ),
+                education=instruction_blob,
                 objection_type=sig.objection_type,
                 interest_level=sig.interest_level or "low",
                 allow_soft_meeting_close=allow_meeting,
@@ -4370,7 +4207,6 @@ def enrich_prospect_contact(db: Session, *, user: User, prospect: Prospect) -> d
     if not can_manage_outreach(user, prospect):
         raise HTTPException(status_code=403, detail="No podés enriquecer este prospecto")
     from app.schemas.lead_sourcing import LeadCandidateRead
-    from app.services.campaign_sequence_channels import campaign_requires_whatsapp
     from app.services.lead_sourcing.providers.registry import get_contact_enrichment_provider
     from app.services.whatsapp_cloud_service import sanitize_stored_phone
 
@@ -4380,34 +4216,6 @@ def enrich_prospect_contact(db: Session, *, user: User, prospect: Prospect) -> d
             status_code=503,
             detail="Enriquecimiento no disponible. Configurá PROSPEO_API_KEY o completá los datos manualmente.",
         )
-
-    campaign = None
-    if prospect.campaign_id:
-        from app.models.campaign import Campaign
-
-        campaign = db.get(Campaign, int(prospect.campaign_id))
-    allow_mobile = campaign_requires_whatsapp(campaign)
-
-    from app.services.nexus_contact_cache import hydrate_prospect_from_cache, safe_upsert_from_prospect
-
-    wanted = {"email", "linkedin"} | ({"phone"} if allow_mobile else set())
-    from_cache = hydrate_prospect_from_cache(db, prospect, missing=wanted)
-    still_missing = {
-        k
-        for k, v in (("email", prospect.email), ("linkedin", prospect.linkedin_url), ("phone", prospect.whatsapp or prospect.phone))
-        if k in wanted and not (v or "").strip()
-    }
-    if from_cache and not still_missing:
-        db.commit()
-        db.refresh(prospect)
-        readiness = assess_outreach_readiness(db, prospect=prospect)
-        return {
-            "prospect_id": prospect.id,
-            "message": "Contacto enriquecido",
-            "enriched": True,
-            "allow_mobile": allow_mobile,
-            "readiness": _readiness_api_payload(readiness),
-        }
 
     lead = LeadCandidateRead(
         external_id=str(prospect.id),
@@ -4424,29 +4232,25 @@ def enrich_prospect_contact(db: Session, *, user: User, prospect: Prospect) -> d
         company_website=prospect.company_website,
     )
     try:
-        enriched = provider.enrich_contact(lead, allow_mobile=allow_mobile)
+        enriched = provider.enrich_contact(lead)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Enriquecimiento falló: {exc}") from exc
 
-    changed = bool(from_cache)
+    changed = False
     if enriched.email and enriched.email != prospect.email:
         prospect.email = enriched.email
-        prospect.email_source = "prospeo"
         changed = True
     if enriched.linkedin_url and enriched.linkedin_url != prospect.linkedin_url:
         prospect.linkedin_url = enriched.linkedin_url
         changed = True
     phone_val = enriched.phone or enriched.whatsapp
     phone_val = sanitize_stored_phone(phone_val)
-    if allow_mobile and phone_val and phone_val != prospect.phone:
+    if phone_val and phone_val != prospect.phone:
         prospect.phone = phone_val
-        prospect.phone_source = "prospeo"
         changed = True
-    if allow_mobile and phone_val and not prospect.whatsapp:
+    if phone_val and not prospect.whatsapp:
         prospect.whatsapp = phone_val
         changed = True
-    if changed:
-        safe_upsert_from_prospect(db, prospect)
 
     db.commit()
     db.refresh(prospect)
@@ -4455,6 +4259,5 @@ def enrich_prospect_contact(db: Session, *, user: User, prospect: Prospect) -> d
         "prospect_id": prospect.id,
         "message": "Contacto enriquecido" if changed else "Sin datos nuevos — revisá nombre, empresa o LinkedIn",
         "enriched": changed,
-        "allow_mobile": allow_mobile,
         "readiness": _readiness_api_payload(readiness),
     }

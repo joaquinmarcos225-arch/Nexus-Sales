@@ -194,6 +194,31 @@ def merge_turn(
             notes="|".join(x for x in (notes, "merge_escalate") if x),
         )
 
+    # Sin Calendar real: no dejar que Writer invente «quedamos / te enviaré el link».
+    if action != "booked" and body:
+        try:
+            from app.services.outbound_text_normalize import strip_unverified_meeting_claims
+
+            cleaned = strip_unverified_meeting_claims(body)
+            if cleaned != body:
+                merge_note = f"{merge_note}|strip_unverified_booking_claims"
+                if cleaned:
+                    body = cleaned
+                elif (objective or "").strip().lower() == "agendar" or booker_action in (
+                    "ask_slot",
+                    "offer_hours",
+                    "alternatives",
+                    "normal_reply",
+                ):
+                    body = (
+                        "Confirmame de nuevo día y hora (ej. martes 10:00) "
+                        "y lo dejo agendado al toque."
+                    )
+                else:
+                    body = cleaned
+        except Exception:
+            pass
+
     if not body:
         return None
 

@@ -179,6 +179,81 @@ def delete_calendar_event(
     return True
 
 
+def delete_day_events_matching_title(
+    db: Session,
+    *,
+    company_id: int,
+    seller_user_id: int,
+    title: str,
+    around: datetime,
+    timezone: str = "America/Argentina/Buenos_Aires",
+    keep_event_id: str | None = None,
+) -> int:
+    """
+    Borra eventos confirmados del mismo día con el mismo título, excepto keep_event_id.
+    Evita huérfanos (p. ej. 10:30 + 11) cuando el Meeting en DB se canceló/rollbackeó.
+    """
+    want = (title or "").strip()
+    if not want:
+        return 0
+    keep = (keep_event_id or "").strip() or None
+    access, _ = get_valid_google_calendar_connection(
+        db, company_id=company_id, user_id=seller_user_id
+    )
+    tz_name = (timezone or "America/Argentina/Buenos_Aires").strip()
+    local = to_campaign_local(around, tz_name)
+    day0 = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    day1 = day0 + timedelta(days=1)
+    params = {
+        "timeMin": day0.astimezone(ZoneInfo("UTC")).isoformat().replace("+00:00", "Z"),
+        "timeMax": day1.astimezone(ZoneInfo("UTC")).isoformat().replace("+00:00", "Z"),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+    }
+    deleted = 0
+    with httpx.Client(timeout=45.0) as client:
+        res = client.get(
+            EVENTS_INSERT_URL,
+            headers={"Authorization": f"Bearer {access}"},
+            params=params,
+        )
+        if res.status_code == 401:
+            raise RuntimeError("Google Calendar rechazó el token (401) al listar eventos.")
+        res.raise_for_status()
+        for ev in res.json().get("items") or []:
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("status") or "").lower() == "cancelled":
+                continue
+            if (ev.get("summary") or "").strip() != want:
+                continue
+            eid = str(ev.get("id") or "").strip()
+            if not eid or (keep and eid == keep):
+                continue
+            try:
+                delete_calendar_event(
+                    db,
+                    company_id=company_id,
+                    seller_user_id=seller_user_id,
+                    event_id=eid,
+                )
+                deleted += 1
+            except Exception as exc:
+                logger.warning(
+                    "google_calendar_orphan_delete_failed event_id=%s err=%s",
+                    eid[:24],
+                    str(exc)[:160],
+                )
+    if deleted:
+        logger.info(
+            "google_calendar_orphan_sweep title=%s deleted=%s keep=%s",
+            want[:60],
+            deleted,
+            (keep or "")[:24],
+        )
+    return deleted
+
+
 def to_campaign_local(dt: datetime, timezone: str) -> datetime:
     """Convierte un instante a la zona de la campaña (aware)."""
     tz = ZoneInfo((timezone or "America/Argentina/Buenos_Aires").strip())
@@ -209,10 +284,16 @@ def create_calendar_event(
     attendee_name: str | None = None,
     host_email: str | None = None,
     timezone: str = "America/Argentina/Buenos_Aires",
+    require_guest: bool = False,
+    require_meet: bool = True,
 ) -> dict[str, Any]:
     """
     Crea un evento en el calendario primary del SDR.
-    Devuelve {event_id, html_link, start, end} o lanza si no hay conexión Google.
+    Devuelve {event_id, html_link, start, end, meet_link} o lanza si no hay conexión Google.
+
+    Reglas duras de producto:
+    - Meet siempre (conferenceData + patch si hace falta).
+    - Si hay mail del prospecto / require_guest: debe quedar en Invitados (attendees).
 
     Importante: manda dateTime en hora local de `timezone` (sin Z), para que Google
     no desplace el horario al combinar UTC + timeZone.
@@ -239,6 +320,10 @@ def create_calendar_event(
         "conferenceData": _conference_create_body(),
     }
     guest = _norm_guest_email(attendee_email) or ""
+    if require_guest and not guest:
+        raise RuntimeError(
+            "Calendar requiere el mail del prospecto en Invitados; no se recibió attendee_email."
+        )
     guest_name = (attendee_name or "").strip() or None
     host_emails = _seller_guest_emails(
         db,
@@ -251,6 +336,17 @@ def create_calendar_event(
         prospect_name=guest_name,
         host_emails=host_emails,
     )
+    if guest and not any(
+        str(a.get("email") or "").strip().lower() == guest for a in attendees
+    ):
+        # Defensa: el prospecto SIEMPRE primero en Invitados.
+        attendees = [
+            {
+                "email": guest,
+                "responseStatus": "needsAction",
+                **({"displayName": guest_name[:80]} if guest_name else {}),
+            }
+        ] + attendees
     if attendees:
         body["attendees"] = attendees
         desc = (body.get("description") or "").strip()
@@ -261,7 +357,8 @@ def create_calendar_event(
         body["description"] = desc[:4000] or None
 
     params: dict[str, Any] = {"conferenceDataVersion": 1}
-    if attendees:
+    # Con invitado: siempre notificar (sendUpdates=all).
+    if guest or attendees:
         params["sendUpdates"] = "all"
 
     headers = {"Authorization": f"Bearer {access}"}
@@ -316,11 +413,28 @@ def create_calendar_event(
                 logger.warning(
                     "google_calendar_meet_patch_failed event_id=%s", event_id[:24]
                 )
+        # Releer evento fresco antes de validar invitados/Meet.
+        try:
+            got = client.get(
+                _event_url(event_id),
+                headers=headers,
+                params={"conferenceDataVersion": 1},
+            )
+            if got.status_code == 200:
+                data = got.json()
+                meet_link = meet_link_from_event(data) or meet_link
+                html_link = str(data.get("htmlLink") or html_link).strip()
+        except Exception:
+            pass
+
         missing = [
             a["email"]
             for a in attendees
-            if not _event_has_guest(data, a.get("email"))
+            if a.get("email") and not _event_has_guest(data, a.get("email"))
         ]
+        # Prioridad: el mail del prospecto debe estar sí o sí.
+        if guest and not _event_has_guest(data, guest) and guest not in missing:
+            missing.insert(0, guest)
         if missing:
             try:
                 patched = client.patch(
@@ -345,6 +459,15 @@ def create_calendar_event(
                     ",".join(missing)[:80],
                 )
 
+        if guest and not _event_has_guest(data, guest):
+            raise RuntimeError(
+                f"Calendar creó el evento sin el prospecto en Invitados ({guest})."
+            )
+        if require_meet and not meet_link:
+            raise RuntimeError(
+                "Calendar creó el evento sin link de Meet; reintentá o reconectá Calendar."
+            )
+
     logger.info(
         "google_calendar_create event_id=%s seller_user_id=%s attendee=%s meet=%s start_local=%s tz=%s",
         event_id[:24],
@@ -361,6 +484,7 @@ def create_calendar_event(
         "start": start_local.isoformat(),
         "end": end_local.isoformat(),
         "timezone": tz_name,
+        "attendee_email": guest or None,
     }
 
 

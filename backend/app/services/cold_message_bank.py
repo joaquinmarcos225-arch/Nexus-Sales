@@ -30,18 +30,18 @@ Market = Literal["b2b", "b2c"]
 # ---------------------------------------------------------------------------
 
 _EMAIL_SUBJECTS_B2B = (
-    "{producto} para {empresa}",
-    "Idea para {nombre}",
-    "{marca} × {empresa}",
-    "Propuesta breve: {producto}",
-    "Propuesta breve para {empresa}",
+    "{valor_asunto}",
+    "{valor_asunto} para {empresa}",
+    "Propuesta breve: {valor_asunto}",
+    "Idea: {valor_asunto}",
+    "{valor_asunto} · {empresa}",
 )
 _EMAIL_SUBJECTS_B2C = (
-    "{producto} para vos",
-    "Idea para {nombre}",
-    "{marca} · {producto}",
-    "Propuesta breve: {producto}",
-    "Un espacio para hablar de {producto}",
+    "{valor_asunto}",
+    "Propuesta breve: {valor_asunto}",
+    "Idea: {valor_asunto}",
+    "{valor_asunto} para vos",
+    "Un espacio: {valor_asunto}",
 )
 
 # Estructura Nexus default (solo cambia el CTA). Mi estilo del SDR pisa esto.
@@ -214,7 +214,7 @@ Quedo atento.""",
 {retomo}
 Quería dejarlo arriba por si el mensaje anterior no llegó en buen momento.
 
-¿Seguís con ganas de explorarlo?
+¿Agendamos 10 minutos para ver si encaja?
 
 Quedo atento.""",
     """Hola {nombre},
@@ -269,7 +269,7 @@ Quedo atento.""",
     """Hola {nombre},
 
 {retomo}
-¿Tiene sentido para {empresa} seguir explorando {producto}?
+¿Hacemos una charla corta esta semana?
 
 Quedo atento.""",
     """Hola {nombre},
@@ -289,7 +289,7 @@ Quedo atento.""",
     """Hola {nombre},
 
 {retomo}
-{como_estas}¿Seguís con ganas de ver {producto} o preferís dejarlo para más adelante?
+{como_estas}¿Te viene bien una llamada breve esta semana?
 
 Quedo atento.""",
 )
@@ -581,7 +581,7 @@ Soy {sdr}, de {marca}. {como_estas}{hook}
 ¿Te queda bien una videollamada breve?""",
     """Hola {nombre},
 
-{sdr} de {marca} por acá. {como_estas}{hook}
+Soy {sdr} de {marca}. {como_estas}{hook}
 
 {valor}
 
@@ -644,7 +644,7 @@ Soy {sdr}. {como_estas}{hook}
 ¿Agendamos una reunión breve para verlo con calma?""",
     """Hola {nombre},
 
-Soy {sdr} y trabajo en {marca}. {como_estas}{hook}
+Soy {sdr} de {marca}. {como_estas}{hook}
 
 {valor}
 
@@ -713,7 +713,7 @@ Quedo atento.""",
 {retomo}
 Quería dejarlo arriba por si el mensaje anterior no llegó en buen momento.
 
-¿Seguís con ganas de explorarlo?
+¿Agendamos 10 minutos para ver si encaja?
 
 Quedo atento.""",
     """Hola {nombre},
@@ -768,12 +768,12 @@ Soy {sdr}, de {marca}. {motivo}
 Si te interesa, ¿coordinamos una llamada corta?""",
     """Hola {nombre},
 
-Soy {sdr} y trabajo en {marca}. {motivo}
+Soy {sdr} de {marca}. {motivo}
 
 ¿Te parece si agendamos 15 minutos?""",
     """Hola {nombre},
 
-Soy {sdr} y trabajo en {marca}. {motivo}
+Soy {sdr} de {marca}. {motivo}
 
 ¿Te queda bien una llamada breve?""",
     """Hola {nombre},
@@ -855,7 +855,7 @@ Quedo atento.""",
     """Hola {nombre},
 
 {retomo}
-¿Tiene sentido seguir explorando {producto}?
+¿Hacemos una charla corta esta semana?
 
 Quedo atento.""",
     """Hola {nombre},
@@ -875,7 +875,7 @@ Quedo atento.""",
     """Hola {nombre},
 
 {retomo}
-{como_estas}¿Seguís con ganas de ver {producto} o preferís dejarlo para más adelante?
+{como_estas}¿Te viene bien una llamada breve esta semana?
 
 Quedo atento.""",
 )
@@ -963,7 +963,9 @@ def _brand(campaign: dict[str, Any]) -> str:
 
 
 def _product_name(product: dict[str, Any] | None, *, brand: str) -> str:
-    name = ((product or {}).get("name") or "").strip()
+    from app.services.outreach_display_names import product_outreach_display_name
+
+    name = product_outreach_display_name(((product or {}).get("name") or "").strip())
     return name or brand or "nuestra solución"
 
 
@@ -1008,17 +1010,6 @@ def strip_filler_phrases(text: str | None) -> str:
     return re.sub(r"[ \t]{2,}", " ", stripped).strip()
 
 
-def _vary_value_opener(blurb: str, *, product_name: str, seed: str) -> str:
-    """Rota el arranque «Con {producto} …amos» para que la frase de valor no salga idéntica en toda la campaña."""
-    if not product_name or not seed:
-        return blurb
-    m = re.match(rf"^Con\s+{re.escape(product_name)}\s+(\w+amos\b.*)$", blurb, re.S)
-    if not m:
-        return blurb
-    opener = _VALUE_OPENERS[_stable_index(seed=seed + "|valor-opener", n=len(_VALUE_OPENERS))]
-    return opener.format(p=product_name, v=m.group(1))
-
-
 def _valor_one_liner(
     product: dict[str, Any] | None,
     *,
@@ -1032,7 +1023,10 @@ def _valor_one_liner(
     Valor reescrito desde la ficha (voz SDR), nunca copy-paste de VP/descripción.
     explain_more solo alarga un poco el tope de canal (excepto WhatsApp: siempre corto).
     """
-    from app.services.message_structure_variants import _conversational_value_blurb
+    from app.services.message_structure_variants import (
+        _conversational_value_blurb,
+        _vary_value_opener,
+    )
 
     ch = _norm_channel(channel)
     # WA siempre corto; LI/email pueden alargar un poco en el 1.er toque de secuencia.
@@ -1049,8 +1043,10 @@ def _valor_one_liner(
     ).strip()
     blurb = strip_filler_phrases(blurb)
     if blurb and len(blurb) >= 12:
-        blurb = _vary_value_opener(blurb, product_name=product_name, seed=seed)
-        blurb = _as_nosotros_valor(blurb)
+        # LinkedIn ya viene con apertura variada; email/WA la aplicamos acá.
+        # Sin «Nosotros con/desde…»: la presentación ya es «Soy X de Y.».
+        if ch != "linkedin":
+            blurb = _vary_value_opener(blurb, product_name=product_name, seed=seed)
         return blurb if blurb.endswith((".", "!", "?")) else f"{blurb}."
     if market == "b2c":
         return f"Con {product_name} podemos ayudarte de forma concreta."
@@ -1143,34 +1139,26 @@ def _retomo_line(
     producto: str,
     strength: Literal["soft", "strong"] = "soft",
 ) -> str:
-    """Apalanca mensajes/canales previos. strong = toques 3+ de la secuencia."""
+    """Apalanca mensajes/canales previos. strong = toques 3+ de la secuencia.
+
+    Regla 10: el retomo NO nombra el producto (suena a IA si se martilla).
+    """
+    del producto  # no repetir nombre de producto en el puente
     prior = prior_touches or []
     if not prior:
         return ""
     last = prior[-1]
     last_ch = _norm_channel(str(last.get("channel") or "email"))
     label = _channel_label(last_ch)
-    # LinkedIn: el valor nombra el producto; el retomo no lo repite.
-    skip_product = current_channel == "linkedin"
     if strength == "strong":
         if last_ch != current_channel:
-            if skip_product:
-                return f"Retomo lo que te decía por {label}."
-            return f"Retomo lo que te decía por {label} sobre {producto}."
-        if skip_product:
-            return "Retomo lo que te comentaba."
-        return f"Retomo lo que te comentaba sobre {producto}."
+            return f"Retomo lo que te decía por {label}."
+        return "Retomo lo que te comentaba."
     if last_ch != current_channel:
-        if skip_product:
-            return f"Te había escrito por {label}."
-        return f"Te había escrito por {label} sobre {producto}."
+        return f"Te había escrito por {label}."
     if last_ch == "email":
-        if skip_product:
-            return "Retomo el mail anterior."
-        return f"Retomo el mail anterior sobre {producto}."
-    if skip_product:
-        return "Vuelvo sobre el mensaje anterior."
-    return f"Vuelvo sobre el mensaje anterior de {producto}."
+        return "Retomo el mail anterior."
+    return "Vuelvo sobre el mensaje anterior."
 
 
 def _slots(
@@ -1260,6 +1248,23 @@ def _slots(
         rol_en = "en tu equipo"
         vi_que_sos = ""
 
+    valor_full = valor
+    # A veces conectar ancla → valor (oración con sentido); si no, dejar slots separados.
+    if vi_que_sos and valor:
+        from app.services.message_structure_variants import connect_prospect_anchor_to_value
+
+        mid = connect_prospect_anchor_to_value(
+            vi_que_sos,
+            valor,
+            seed=f"{anchor_seed}|bridge",
+            separate_paragraphs=_norm_channel(channel) != "whatsapp",
+        )
+        if "\n\n" in mid:
+            vi_que_sos, valor = mid.split("\n\n", 1)
+        else:
+            # Un solo bloque (puente o WA en el mismo párrafo).
+            vi_que_sos, valor = mid, ""
+
     hook = _hook_line(
         market=market,
         empresa=empresa,
@@ -1281,6 +1286,10 @@ def _slots(
     if retomo:
         retomo = f"{retomo} "
 
+    from app.services.sequence_email_subject_guard import short_value_subject_hook
+
+    valor_asunto = short_value_subject_hook(product)
+
     return {
         "nombre": nombre,
         "empresa": empresa or "tu equipo",
@@ -1290,13 +1299,14 @@ def _slots(
         "marca": brand,
         "producto": producto,
         "valor": valor,
-        "valor_clause": _valor_clause(valor),
+        "valor_asunto": valor_asunto,
+        "valor_clause": _valor_clause(valor_full),
         "te_escribo_por": te_escribo_por,
         "te_escribo_por_corto": te_escribo_por_corto,
         "motivo": pick_outreach_reason(
             empresa=empresa or None,
             rol=rol if rol and rol != "tu rol" else None,
-            reason=_valor_clause(valor),
+            reason=_valor_clause(valor_full),
             seed=anchor_seed,
             avoid=avoid_openers,
         ),
@@ -1478,12 +1488,39 @@ def first_touch_on_channel(
     prior_touches: list[dict[str, Any]] | None,
     channel: str,
 ) -> bool:
-    """True si aún no hubo outbound en este canal (puede haber otros canales)."""
+    """True si aún no hubo outbound en este canal (puede haber otros canales).
+
+    NO usar para elegir banco cold vs FU (regla 11): cold es solo el 1º toque
+    de toda la secuencia. Preferí `is_sequence_first_touch`.
+    """
     ch = _norm_channel(channel)
     for t in prior_touches or []:
         if _norm_channel(str(t.get("channel") or "")) == ch:
             return False
     return True
+
+
+def is_sequence_first_touch(prior_touches: list[dict[str, Any]] | None) -> bool:
+    """True solo si no hay ningún toque previo en la secuencia (cualquier canal)."""
+    return not (prior_touches or [])
+
+
+def resolve_bank_kind(
+    *,
+    prior_touches: list[dict[str, Any]] | None,
+    first_touch: bool | None = None,
+) -> str:
+    """
+    Regla 11 — cold únicamente en el 1º mensaje de la secuencia.
+    Si ya hubo mail/WA/LI, el banco es siempre FU (nunca linkedin-cold otra vez).
+    """
+    seq_first = is_sequence_first_touch(prior_touches)
+    if first_touch is None:
+        return "cold" if seq_first else "fu"
+    # Caller no puede forzar cold si ya hay historial.
+    if first_touch and not seq_first:
+        return "fu"
+    return "cold" if first_touch else "fu"
 
 
 _ANCHOR_OPENER_PHRASES = (
@@ -1573,16 +1610,15 @@ def render_cold_bank_touch(
 ) -> ColdBankRender:
     """
     `seller_template`: estructura propia del SDR con marcadores ([Nombre], [Empresa]…).
-    En primer toque del canal reemplaza a la plantilla predeterminada del banco.
+    Solo en el 1º toque de la SECUENCIA (regla 11) reemplaza a la plantilla cold.
     """
     ch = _norm_channel(channel)
     market = _norm_market(campaign, explicit=outreach_mode)
     prior = list(prior_touches or [])
     # Nº de mensaje en la secuencia (1 = primero del prospecto, sin importar canal).
     touch_n = len(prior) + 1
-    if first_touch is None:
-        first_touch = first_touch_on_channel(prior, ch)
-    kind = "cold" if first_touch else "fu"
+    kind = resolve_bank_kind(prior_touches=prior, first_touch=first_touch)
+    first_touch = kind == "cold"
     bank = _BANKS[(market, ch, kind)]
     pid = prospect.get("id")
     cid = campaign.get("id") or campaign.get("campaign_id")

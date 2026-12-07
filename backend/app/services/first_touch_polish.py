@@ -22,6 +22,17 @@ _NAME_PAREN_RE = re.compile(
 _SENTENCE_RE = re.compile(r"[^.!?]+(?:[.!?]+|$)")
 _PENSE_RE = re.compile(r"^Pens[eé] en\b", re.I)
 _PENSE_HAS_REASON_RE = re.compile(r"(?i)\b(porque|ya que|dado que|para que|por eso)\b")
+# Ganchos inventados: afirmar cómo trabajan / manejan X sin brief.
+_INVENTED_OBS_RE = re.compile(
+    r"(?i)"
+    r"(?:,\s*|\s+y\s+|;\s*)?"
+    r"(?:"
+    r"me\s+llam[oó]\s+la\s+atenci[oó]n\s+(?:c[oó]mo|que)\s+"
+    r"|me\s+pareci[oó]\s+(?:ver\s+)?c[oó]mo\s+"
+    r"|vi\s+c[oó]mo\s+(?:manejan|gestionan|trabajan|hacen)\s+"
+    r")"
+    r"[^.?!\n]{6,180}"
+)
 _LOWERABLE_FIRST = {
     "con", "desde", "nosotros", "somos", "lo", "la", "el", "los", "las", "te", "nuestro", "nuestra",
     "creo", "me", "a", "en", "hoy", "muchos", "muchas", "varios", "varias", "justo", "estamos", "ahí",
@@ -210,15 +221,283 @@ def _complete_pense_en(text: str) -> str:
     return _join(paras)
 
 
-def polish_first_touch(body: str | None) -> str:
+def _dedupe_meeting_questions(text: str) -> str:
+    """Como máximo un pedido de reunión; prioriza el que trae día/hora."""
+    paras = _paragraphs(text)
+    end = _closing_start(paras)
+    body, tail = paras[:end], paras[end:]
+    found: list[tuple[int, int, str]] = []
+    for pi, p in enumerate(body):
+        for li, line in enumerate(p):
+            for q in _QUESTION_RE.findall(line):
+                if _is_meeting_question(q):
+                    found.append((pi, li, q.strip()))
+    if len(found) <= 1:
+        return text
+    preferred = found[-1]
+    for item in found:
+        if re.search(
+            r"(?i)\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|\d{1,2}:\d{2})\b",
+            item[2],
+        ):
+            preferred = item
+            break
+    keep_q = preferred[2]
+    for pi, li, q in found:
+        line = body[pi][li]
+        body[pi][li] = _tidy_line(line.replace(q, "", 1))
+    body = [[ln for ln in p if ln.strip()] for p in body]
+    body = [p for p in body if p]
+    q = keep_q
+    if q.startswith("¿") and len(q) > 2:
+        q = "¿" + q[1:2].upper() + q[2:]
+    body.append([q])
+    return _join(body + tail)
+
+
+def _structure_first_touch_paragraphs(text: str) -> str:
+    """Saludo | presentación/valor | CTA | (firma). Evita muro de un solo párrafo."""
+    paras = _paragraphs(text)
+    if not paras:
+        return text
+    end = _closing_start(paras)
+    body, tail = paras[:end], paras[end:]
+    flat_lines = [ln.strip() for p in body for ln in p if ln.strip()]
+    if not flat_lines:
+        return _join(tail) if tail else text
+
+    greeting = ""
+    rest_lines = flat_lines
+    if _GREETING_RE.match(flat_lines[0]) or flat_lines[0].lower().startswith("hola"):
+        greeting = flat_lines[0]
+        rest_lines = flat_lines[1:]
+        if rest_lines and _SMALL_TALK_RE.match(rest_lines[0]):
+            if "¿" not in greeting:
+                greeting = f"{greeting.rstrip(',.')} , {rest_lines[0]}".replace(" ,", ",")
+            rest_lines = rest_lines[1:]
+        # «¿cómo estás? Soy X…» pegados en la misma línea.
+        elif rest_lines:
+            m_st = re.match(
+                r"(?i)^(¿\s*(?:c[oó]mo\s+(?:est[aá]s|and[aá]s|va|te\s+va)|qu[eé]\s+tal)\s*\?)\s+(.*)$",
+                rest_lines[0],
+            )
+            if m_st:
+                if "¿" not in greeting:
+                    greeting = f"{greeting.rstrip(',.')} , {m_st.group(1)}".replace(" ,", ",")
+                rest_lines = [m_st.group(2).strip()] + rest_lines[1:]
+
+    cta = ""
+    content: list[str] = []
+    for ln in rest_lines:
+        qs = [q for q in _QUESTION_RE.findall(ln) if _is_meeting_question(q)]
+        if qs:
+            cta = qs[-1].strip()
+            remnant = ln
+            for q in qs:
+                remnant = remnant.replace(q, "", 1)
+            remnant = _tidy_line(remnant)
+            if remnant:
+                content.append(remnant)
+        else:
+            content.append(ln)
+
+    out: list[list[str]] = []
+    if greeting:
+        out.append([_tidy_line(greeting)])
+    if content:
+        soy_idx = next(
+            (i for i, ln in enumerate(content) if re.match(r"(?i)^soy\b", ln.strip())),
+            None,
+        )
+        if soy_idx is not None and len(content) > soy_idx + 1:
+            out.append([content[soy_idx]])
+            out.append([" ".join(content[soy_idx + 1 :])])
+        elif len(content) == 1:
+            line = content[0]
+            m = re.match(r"(?i)^(soy\s+[^.]{2,60}\.)\s+(.*)$", line)
+            if m and len(m.group(2)) > 40:
+                out.append([m.group(1).strip()])
+                out.append([m.group(2).strip()])
+            else:
+                out.append([line])
+        else:
+            out.append([content[0]])
+            if len(content) > 1:
+                out.append([" ".join(content[1:])])
+    if cta:
+        if cta.startswith("¿") and len(cta) > 2:
+            cta = "¿" + cta[1:2].upper() + cta[2:]
+        out.append([cta])
+    return _join(out + tail)
+
+
+def strip_invented_observation_hooks(body: str | None) -> str:
+    """Saca observaciones inventadas («me llamó la atención cómo manejan…») sin brief."""
+    text = (body or "").replace("\r\n", "\n")
+    if not text.strip():
+        return text.strip()
+    text = _INVENTED_OBS_RE.sub("", text)
+    # «Vi que sos X y .» / «Vi que sos X, .» tras el recorte
+    text = re.sub(r"(?i)(vi que sos[^.?\n]{3,80}?)\s*(?:,|\by)\s*[.]", r"\1.", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r" +\.", ".", text)
+    text = re.sub(r"\.\s*\.", ".", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+# «empresa del sector X en País» / sede / ZoomInfo-style — solo si está en CRM.
+_UNATTESTED_SECTOR_RE = re.compile(
+    r"(?i)(?:,\s*|\s+y\s+)?"
+    r"(?:una\s+)?"
+    r"empresa\s+"
+    r"(?:del\s+sector|de\s+(?:la\s+)?industria|de)\s+"
+    r"[^.!?\n]{2,90}"
+)
+_UNATTESTED_HQ_RE = re.compile(
+    r"(?i)(?:,\s*|\s+y\s+)?"
+    r"(?:con\s+sede\s+en|basad[oa]s?\s+en|headquartered\s+in)\s+"
+    r"[^.!?\n,]{2,60}"
+)
+_BROKEN_CON_PRODUCT_RE = re.compile(
+    r"(?i)\bcon\s+([A-ZÁÉÍÓÚÑ][\wÁÉÍÓÚÑáéíóúñ-]{1,40})\s+"
+    r"(?:su|la|el|los|las|desde|hasta)\b[^.!?\n]{0,80}"
+)
+_TRUNCATED_SENTENCE_END_RE = re.compile(
+    r"(?i)\b(?:sino\s+en\s+todo\s+lo\s+que|todo\s+lo\s+que|antes\s+y\s+después)\s*\.?\s*$"
+)
+
+
+def _crm_fact_tokens(*values: str | None) -> set[str]:
+    out: set[str] = set()
+    for raw in values:
+        s = re.sub(r"\s+", " ", (raw or "").strip().lower())
+        if not s or s in {"—", "-", "n/a", "na", "none"}:
+            continue
+        out.add(s)
+        for tok in re.split(r"[\s,/|·•\-]+", s):
+            if len(tok) > 2:
+                out.add(tok)
+    return out
+
+
+def strip_unattested_company_claims(
+    body: str | None,
+    *,
+    industry: str | None = None,
+    country: str | None = None,
+) -> str:
+    """
+    Saca sector/país/sede que no están en el CRM del prospecto.
+    Research web (ZoomInfo, etc.) no cuenta como dato nuestro.
+    """
+    text = (body or "").replace("\r\n", "\n")
+    if not text.strip():
+        return text.strip()
+    allowed = _crm_fact_tokens(industry, country)
+
+    def _claim_attested(chunk: str) -> bool:
+        low = chunk.lower()
+        if not allowed:
+            return False
+        return any(tok in low for tok in allowed if len(tok) > 3)
+
+    def _strip_re(pattern: re.Pattern[str], src: str) -> str:
+        def repl(m: re.Match[str]) -> str:
+            return m.group(0) if _claim_attested(m.group(0)) else ""
+
+        return pattern.sub(repl, src)
+
+    text = _strip_re(_UNATTESTED_SECTOR_RE, text)
+    text = _strip_re(_UNATTESTED_HQ_RE, text)
+    # «… en República Dominicana» colgado tras rol/empresa si el país no es CRM.
+    if country:
+        # Keep CRM country mentions; strip other «en País» after company/role hooks.
+        pass
+    else:
+        text = re.sub(
+            r"(?i)(?:,\s*|\s+y\s+)?(?:ubicad[oa]s?\s+)?en\s+"
+            r"(?:rep[uú]blica\s+dominicana|estados\s+unidos|united\s+states|"
+            r"m[eé]xico|colombia|chile|per[uú]|espa[nñ]a|brasil|uruguay|"
+            r"paraguay|bolivia|ecuador|venezuela|panam[aá]|costa\s+rica|"
+            r"argentina)\b",
+            "",
+            text,
+        )
+    # «Noté que» / «Me cruzé» → preferimos «Vi que» limpio; no inventar.
+    text = re.sub(r"(?i)\bnot[eé]\s+que\b", "Vi que", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\s+,", ",", text)
+    text = re.sub(r",\s*\.", ".", text)
+    text = re.sub(r"\.\s*\.", ".", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def drop_broken_or_truncated_sentences(body: str | None) -> str:
+    """Saca oraciones a medias o «Con Producto su creación…» sin verbo."""
+    text = (body or "").replace("\r\n", "\n").strip()
+    if not text:
+        return text
+    from app.services.linkedin_reply_compose import utterance_looks_truncated
+
+    # Fragmento colgado en la misma oración: «…firmas, Con Contractia su creación hasta…»
+    text = re.sub(
+        r"(?i),\s*con\s+[A-ZÁÉÍÓÚÑ][\wÁÉÍÓÚÑáéíóúñ-]{1,40}\s+"
+        r"(?:su|la|el|los|las|desde|hasta)\s+[^.!?\n,]{0,100}",
+        "",
+        text,
+    )
+    kept: list[str] = []
+    for para in re.split(r"\n\s*\n", text):
+        lines_out: list[str] = []
+        for raw_line in para.split("\n"):
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = [p.strip() for p in _SENTENCE_RE.findall(line) if p.strip()]
+            good: list[str] = []
+            for part in parts:
+                has_offer_verb = bool(
+                    re.search(
+                        r"(?i)\b(ayudamos|ofrecemos|centralizamos|automatizamos|"
+                        r"digitalizamos|unificamos|permitimos|integramos|contamos)\b",
+                        part,
+                    )
+                )
+                if _BROKEN_CON_PRODUCT_RE.search(part) and not has_offer_verb:
+                    continue
+                if _TRUNCATED_SENTENCE_END_RE.search(part.strip()):
+                    continue
+                if utterance_looks_truncated(part):
+                    continue
+                good.append(part if part.endswith((".", "!", "?", "…")) else part)
+            if good:
+                lines_out.append(" ".join(good))
+        if lines_out:
+            kept.append("\n".join(lines_out))
+    return "\n\n".join(kept).strip()
+
+
+def polish_first_touch(
+    body: str | None,
+    *,
+    industry: str | None = None,
+    country: str | None = None,
+) -> str:
     """Idempotente. Solo para el primer mensaje del canal (en respuestas el pedido arriba puede ser válido)."""
     text = (body or "").replace("\r\n", "\n").strip()
     if not text:
         return text
     text = _capitalize_greeting_name(_fix_name_in_parens(text))
     text = "\n".join(strip_filler_phrases(ln) if ln.strip() else "" for ln in text.split("\n"))
+    text = strip_invented_observation_hooks(text)
+    text = strip_unattested_company_claims(text, industry=industry, country=country)
+    text = drop_broken_or_truncated_sentences(text)
     text = _dedupe_te_escribo(text)
     text = _complete_pense_en(text)
     text = _move_early_meeting_ask(text)
+    text = _dedupe_meeting_questions(text)
+    text = _structure_first_touch_paragraphs(text)
     text = "\n".join(_tidy_line(ln) for ln in text.split("\n"))
     return re.sub(r"\n{3,}", "\n\n", text).strip()

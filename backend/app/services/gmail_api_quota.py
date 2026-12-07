@@ -123,7 +123,13 @@ def is_rate_limit_error(err: GmailApiError) -> bool:
 
 def is_google_invalid_grant(exc: BaseException) -> bool:
     msg = str(exc).lower()
-    return "invalid_grant" in msg or "revocó el acceso" in msg
+    return (
+        "invalid_grant" in msg
+        or "revocó el acceso" in msg
+        or "revoc" in msg
+        or ("google" in msg and "desconect" in msg)
+        or ("conectalo de nuevo" in msg and "integraciones" in msg)
+    )
 
 
 @dataclass

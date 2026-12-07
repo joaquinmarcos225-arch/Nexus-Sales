@@ -38,7 +38,16 @@ _ORDINALS: tuple[tuple[re.Pattern[str], int], ...] = (
 )
 # «el 2» a secas no cuenta: puede ser el día 2 del mes.
 _WEEKDAYS = ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo")
-_HOUR_RE = re.compile(r"\b(?:a\s+las|las|de\s+las)\s+(\d{1,2})(?:[:.](\d{2}))?\b")
+# «a las 10», «10:30», «10am», «10 hs» — sin esto «10am» no matchea y se elige el día ofrecido a ciegas.
+_HOUR_RE = re.compile(
+    r"(?:"
+    r"\b(?:a\s+las|las|de\s+las)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:hs|hrs|h|am|pm)?\b"
+    r"|"
+    r"\b(\d{1,2})(?:[:.](\d{2}))?\s*(?:hs|hrs|h|am|pm)\b"
+    r")"
+    ,
+    re.IGNORECASE,
+)
 
 _CANCEL_RE = re.compile(
     r"\b(cancel\w*|suspend\w*|anul\w*)\b"
@@ -234,19 +243,36 @@ def pick_offered_slot(text: str | None, offered: list[datetime], *, timezone: st
     hour_m = _HOUR_RE.search(folded)
     if not days and not hour_m:
         return None
+
+    asked_hour: int | None = None
+    asked_minute = 0
+    if hour_m:
+        raw_h = hour_m.group(1) or hour_m.group(3)
+        raw_m = hour_m.group(2) or hour_m.group(4)
+        asked_hour = int(raw_h)
+        asked_minute = int(raw_m or 0)
+        span = hour_m.group(0).lower()
+        if "pm" in span and asked_hour < 12:
+            asked_hour += 12
+        elif "am" in span and asked_hour == 12:
+            asked_hour = 0
+        elif "am" not in span and "pm" not in span and asked_hour < 8:
+            # «a las 7» en outbound suele ser 19; «a las 10» queda 10.
+            asked_hour += 12
+
     hits = []
     for slot in offered:
         local = slot.astimezone(tz)
         if days and local.weekday() not in days:
             continue
-        if hour_m:
-            hour = int(hour_m.group(1))
-            minute = int(hour_m.group(2) or 0)
-            if hour < 8:
-                hour += 12
-            if (local.hour, local.minute) != (hour, minute):
+        if asked_hour is not None:
+            if (local.hour, local.minute) != (asked_hour, asked_minute):
                 continue
         hits.append(slot)
+    # Si pidió hora concreta y ningún ofrecido coincide, NO caer al día a ciegas
+    # (regresión: ofrecimos jueves 09, pidió jueves 10am → agendaba 09).
+    if asked_hour is not None and not hits:
+        return None
     return hits[0] if len(hits) == 1 else None
 
 
@@ -625,8 +651,18 @@ def finalize_meeting_after_confirmation_sent(
 
     status = (getattr(prospect, "status", None) or "").strip().lower()
     has_closing = looks_like_booking_closing_reply(reply_body)
-    # Solo con el aviso de invite/confirmación (o si ya venía meeting_booked).
-    if status != ProspectStatus.meeting_booked.value and not has_closing:
+    # Solo con el aviso de invite/confirmación YA enviado (no «¿Te mando la invitación…?»).
+    if not has_closing:
+        return False
+    # Defensa: sin evento de Calendar real no cerrar el chat como agendado.
+    from app.services.meeting_booking import _active_meeting_row
+
+    meeting = _active_meeting_row(db, prospect)
+    if meeting is None or not getattr(meeting, "google_calendar_event_id", None):
+        logger.info(
+            "finalize_meeting skipped: no calendar event prospect_id=%s",
+            getattr(prospect, "id", None),
+        )
         return False
 
     prospect.status = ProspectStatus.meeting_booked.value
@@ -696,19 +732,36 @@ def auto_reply_silenced(prospect: Any) -> str | None:
 
 
 def looks_like_booking_closing_reply(text: str | None) -> bool:
-    """Último aviso post-agenda: invite / gracias / nos vemos."""
+    """Último aviso post-agenda: invite YA enviado / gracias / nos vemos.
+
+    NO confundir con pedir mail («¿Te mando la invitación a X@…?»).
+    """
     low = fold_accents((text or "").strip().lower())
     if not low:
+        return False
+    # Pregunta / futuro = todavía pidiendo mail, no cierre de agenda.
+    if re.search(
+        r"("
+        r"\?\s*$|"
+        r"te\s+mando\s+la\s+invitacion|"
+        r"preferis\s+otro\s+mail|"
+        r"me\s+pasas\s+tu\s+mail|"
+        r"cuando\s+me\s+pases\s+el\s+mail"
+        r")",
+        low,
+    ):
         return False
     return bool(
         re.search(
             r"("
             r"te\s+mande\s+la\s+invitacion|"
             r"te\s+envie\s+la\s+invitacion|"
-            r"invitacion\s+a\s+\S+@|"
+            # Presente afirmativo («Te envío la invitación a…») ≠ pregunta «¿Te mando…?».
+            r"te\s+envio\s+la\s+invitacion|"
+            r"listo\b.{0,80}\bte\s+agende|"
+            r"te\s+agende\b.{0,80}\binvitacion|"
             r"nos\s+vemos\s+(ahi|alli|alla)|"
-            r"gracias\b.{0,48}\bnos\s+vemos|"
-            r"listo\b.{0,48}\bte\s+agende"
+            r"gracias\b.{0,48}\bnos\s+vemos"
             r")",
             low,
         )

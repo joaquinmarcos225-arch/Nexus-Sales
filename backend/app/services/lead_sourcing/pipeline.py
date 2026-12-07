@@ -1076,15 +1076,19 @@ def _run_b2c_people(
     except Exception:  # noqa: BLE001
         cached, cache_diag = [], {"error": "lookup_failed"}
 
-    remain = max(0, limit - len(cached))
     people: list = list(cached)
+    if require_mobile:
+        from app.services.lead_sourcing.prospecting_lead import lead_has_whatsapp_signal
+
+        people = [p for p in people if lead_has_whatsapp_signal(p)]
+    remain = max(0, limit - len(people))
     diag: dict = {"nexus_cache": cache_diag}
     try:
         from app.services.lead_sourcing.cogs_runtime_metrics import record_central_repo
 
         record_central_repo(
-            reused=len(cached),
-            provider_calls_avoided=1 if cached and remain == 0 else 0,
+            reused=len(people),
+            provider_calls_avoided=1 if people and remain == 0 else 0,
         )
     except Exception:  # noqa: BLE001
         pass
@@ -1285,10 +1289,25 @@ def _run_role_first_people(
             "Revisá rol ICP o región (LATAM - Brasil = sin Brasil; LATAM + Brasil incluye Brasil)."
         )
         if isinstance(diag, dict):
+            raw = diag.get("raw_hits")
+            if raw is None:
+                exact = diag.get("exact_search") if isinstance(diag.get("exact_search"), dict) else {}
+                equiv = (
+                    diag.get("equivalent_search")
+                    if isinstance(diag.get("equivalent_search"), dict)
+                    else {}
+                )
+                parts = [exact.get("raw_hits"), equiv.get("raw_hits")]
+                nums = [int(x) for x in parts if x is not None]
+                raw = sum(nums) if nums else 0
             hint = (
-                f"Rol-first: 0 importables (search {diag.get('raw_hits', 0)}, "
+                f"Rol-first: 0 importables (search {raw}, "
                 f"enrich {diag.get('enriched', 0)}, rechazados rol {diag.get('role_rejected', 0)}). "
-                "Revisá rol/región."
+                + (
+                    "Sin hits de proveedor para este ICP — ampliá industria/país o usá Explorar."
+                    if int(raw or 0) == 0
+                    else "Revisá rol/región."
+                )
             )[:500]
         meta["last_error"] = hint[:500]
         append_log(
@@ -1420,24 +1439,30 @@ def run_step(
             store.save_meta(row, meta)
             db.commit()
 
-        # Empresa→enrich sin gente: caer a rol-first (misma campaña, no dejar 0 eterno).
+        # Empresa→enrich sin gente importable: caer a rol-first (no dejar 29/30 eterno).
         people_now = store.load_people(row) or []
         from app.services.lead_sourcing.sourcing_route import campaign_has_role_icp
 
+        need_role_fallback = len(people_now) == 0 or bool(meta.get("near_quota_role_fallback"))
         if (
-            step == "full"
+            step in ("full", "enrich")
             and not campaign_is_b2c(campaign)
             and not campaign_uses_role_first_sourcing(campaign)
             and campaign_has_role_icp(campaign)
-            and len(people_now) == 0
+            and need_role_fallback
         ):
             append_log(
                 meta,
                 step="people_direct",
                 stage="searching_people",
                 event="info",
-                message="Sin contactos vía empresas; reintento por rol ICP.",
+                message=(
+                    "Sin contactos vía empresas; reintento por rol ICP."
+                    if len(people_now) == 0
+                    else "Cupo incompleto / pool sin importables; reintento por rol ICP."
+                ),
             )
+            meta.pop("near_quota_role_fallback", None)
             store.save_meta(row, meta)
             db.commit()
             last_count = _execute_substep(

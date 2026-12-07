@@ -121,6 +121,7 @@ def get_or_create_postergados_campaign(db: Session, *, origin: Campaign, seller_
         estimated_avg_cost_per_meeting=0.0,
         post_sequence_followup_enabled=False,
         target_country=origin.target_country,
+        target_company_hq=getattr(origin, "target_company_hq", None),
     )
     for field in _COPY_FIELDS:
         value = getattr(origin, field, None)

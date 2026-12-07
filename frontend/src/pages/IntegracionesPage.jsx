@@ -152,13 +152,17 @@ export default function IntegracionesPage() {
   const googleNeedsReconnect =
     gmailEffective === 'reconnect_required' ||
     calEffective === 'reconnect_required' ||
+    gmailEffective === 'error' ||
+    calEffective === 'error' ||
     Boolean(gmailVerify?.requires_reconnect) ||
     Boolean(calVerify?.requires_reconnect)
 
   const googleConnected =
     !googleNeedsReconnect &&
     gmailEffective !== 'not_connected' &&
-    calEffective !== 'not_connected'
+    calEffective !== 'not_connected' &&
+    gmailEffective !== 'error' &&
+    calEffective !== 'error'
 
   const googleAccount = gmailVerify?.external_email || calVerify?.external_email || gmailRow?.external_email || calRow?.external_email
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 from sqlalchemy import create_engine
@@ -11,6 +12,7 @@ from app.database.base import Base
 from app.models.campaign import Campaign
 from app.models.company import Company
 from app.models.enums import ProspectStatus, UserRole
+from app.models.outreach import OutreachMessage
 from app.models.product import Product
 from app.models.prospect import Prospect
 from app.models.user import User
@@ -29,6 +31,22 @@ def _session():
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     return sessionmaker(bind=engine)()
+
+
+def _seed_nexus_email_thread(db, *, prospect: Prospect, campaign_id: int) -> None:
+    """Gate Gmail: secuencia iniciada + outbound email Nexus."""
+    prospect.sequence_started_at = datetime(2026, 1, 1, tzinfo=UTC)
+    db.add(
+        OutreachMessage(
+            prospect_id=prospect.id,
+            campaign_id=campaign_id,
+            sender_type="system",
+            message="[Gmail enviado · secuencia Día 1]\nHola",
+            channel="email",
+            direction="outbound",
+            gmail_message_id=f"out-{prospect.id}",
+        )
+    )
 
 
 def _bundle(db, *, n_prospects: int = 1):
@@ -65,19 +83,20 @@ def _bundle(db, *, n_prospects: int = 1):
     db.add(campaign)
     db.flush()
     for i in range(n_prospects):
-        db.add(
-            Prospect(
-                company_id=company.id,
-                campaign_id=campaign.id,
-                name=f"P{i}",
-                company_name="Acme",
-                email=f"p{i}@example.com",
-                status=ProspectStatus.compatible.value,
-                compatibility_score=50,
-                interest_probability=50,
-                gmail_thread_id=f"thread{i}" if i == 0 else None,
-            )
+        p = Prospect(
+            company_id=company.id,
+            campaign_id=campaign.id,
+            name=f"P{i}",
+            company_name="Acme",
+            email=f"p{i}@example.com",
+            status=ProspectStatus.compatible.value,
+            compatibility_score=50,
+            interest_probability=50,
+            gmail_thread_id=f"thread{i}" if i == 0 else None,
         )
+        db.add(p)
+        db.flush()
+        _seed_nexus_email_thread(db, prospect=p, campaign_id=campaign.id)
     db.commit()
     return company, user, campaign
 
@@ -278,18 +297,19 @@ def test_three_campaigns_share_one_operator_budget(*_mocks):
         )
         db.add(c)
         db.flush()
-        db.add(
-            Prospect(
-                company_id=company.id,
-                campaign_id=c.id,
-                name=f"P-{name}",
-                company_name="Acme",
-                email=f"{name.lower()}@example.com",
-                status=ProspectStatus.compatible.value,
-                compatibility_score=50,
-                interest_probability=50,
-            )
+        p = Prospect(
+            company_id=company.id,
+            campaign_id=c.id,
+            name=f"P-{name}",
+            company_name="Acme",
+            email=f"{name.lower()}@example.com",
+            status=ProspectStatus.compatible.value,
+            compatibility_score=50,
+            interest_probability=50,
         )
+        db.add(p)
+        db.flush()
+        _seed_nexus_email_thread(db, prospect=p, campaign_id=c.id)
         campaigns.append(c)
     db.commit()
 
@@ -332,6 +352,8 @@ def test_dedupe_gmail_message_id_no_double_import():
 
     db, _, camp, prospect_fn = _seed()
     p = prospect_fn(db, camp, name="Ana", email="ana@empresa.com")
+    _seed_nexus_email_thread(db, prospect=p, campaign_id=camp.id)
+    db.commit()
 
     assert process_gmail_inbound_for_prospect(
         db,

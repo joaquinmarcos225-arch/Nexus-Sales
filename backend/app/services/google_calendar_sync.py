@@ -902,7 +902,7 @@ def sync_calendar_events_for_seller(
                 trace["pipeline_skip_reason"] = f"evento_en_pasado ({start.isoformat()})"
             else:
                 applied = mseq.enforce_meeting_priority_over_sequence(
-                    db, prospect, campaign, silence_chat=True
+                    db, prospect, campaign
                 )
                 pipeline_updated += 1 if applied else 0
                 trace["pipeline_updated"] = bool(applied)

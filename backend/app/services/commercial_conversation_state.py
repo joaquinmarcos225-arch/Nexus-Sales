@@ -69,6 +69,11 @@ def sequence_send_cycle(prospect: Any) -> int:
         return 0
 
 
+def sequence_send_cycle_at(prospect: Any) -> str:
+    """Marca temporal del último bump — parte de la clave Meow para no chocar con envíos viejos."""
+    return str(_root(prospect).get("send_cycle_at") or "").strip()
+
+
 def bump_sequence_send_cycle(prospect: Any) -> int:
     """Nueva tanda (reinsert / otra campaña): permite un toque 1 nuevo, sin reintento doble."""
     root = _root(prospect)
@@ -294,6 +299,16 @@ def inbound_requires_orchestrator(prospect: Prospect, inbound_text: str | None) 
     if extras.pending_slot(prospect) or extras.reserved_slot_for_email_booking(prospect):
         # Pedimos el mail o hay horario en espera: no dejar que el LLM arranque de cero.
         return True
+    # «Dale» / «ok» con intención de reunión en el hilo → orquestar (negociar horario, no pitch).
+    if extras.inbound_is_short_yes(body):
+        block_yes = _commercial(prospect)
+        if block_yes.get("meeting_intent") or block_yes.get("status") in {
+            "collecting_time",
+            "collecting_email",
+            "collecting_details",
+            "ready_to_book",
+        }:
+            return True
     block = _commercial(prospect)
     if block.get("meeting_intent") and block.get("status") in {
         "collecting_time",
@@ -307,6 +322,7 @@ def inbound_requires_orchestrator(prospect: Prospect, inbound_text: str | None) 
             or extras.extract_email(body)
             or inbound_already_gave_data_complaint(body)
             or _INBOUND_PENDING_AGENDA_RE.search(body)
+            or extras.inbound_is_short_yes(body)
         ):
             return True
         return False
@@ -358,15 +374,32 @@ def _stored_slot_phrase_for_reply(prospect: Prospect, campaign: Campaign, timezo
     return _format_slot_for_confirmation(slot, timezone)
 
 
+def _strip_wa_outbound_meta(plain: str) -> str:
+    text = (plain or "").strip()
+    if not text:
+        return ""
+    # Prefijos tipo «[auto-reply-…]» / «[WhatsApp · …]».
+    for marker in ("\n\n", "\n"):
+        if "[WhatsApp" in text or "[auto-reply" in text.lower():
+            text = text.split(marker, 1)[-1].strip()
+    return text
+
+
 def _recover_slot_from_ask_email_outbound(
     db: Session, *, prospect: Prospect, timezone: str
 ) -> datetime | None:
-    """Si el último outbound pidió mail tras confirmar horario, parsea ese horario."""
+    """
+    Si el último outbound pidió mail tras confirmar horario, parsea ese horario.
+    WA suele partir en burbujas («…entonces.» + «¿Te mando la invitación…?»):
+    hay que unir recientes, no exigir ambos en el mismo mensaje.
+    """
     from sqlalchemy import select
 
     from app.models.outreach import OutreachMessage
     from app.services.meeting_slot_parser import parse_meeting_slot
 
+    if not hasattr(db, "scalars"):
+        return None
     rows = db.scalars(
         select(OutreachMessage)
         .where(
@@ -375,21 +408,36 @@ def _recover_slot_from_ask_email_outbound(
             OutreachMessage.channel == "whatsapp",
         )
         .order_by(OutreachMessage.id.desc())
-        .limit(6)
+        .limit(8)
     ).all()
+    plains: list[str] = []
     for row in rows:
-        plain = (getattr(row, "message", None) or "").strip()
-        if not plain:
-            continue
-        low = plain.lower()
-        if "entonces" not in low:
-            continue
-        if "mail" not in low and "invitaci" not in low:
-            continue
-        # Quitar prefijos de auto-reply / meta.
-        for marker in ("\n\n", "\n"):
-            if "[WhatsApp" in plain:
-                plain = plain.split(marker, 1)[-1].strip()
+        plain = _strip_wa_outbound_meta(getattr(row, "message", None) or "")
+        if plain:
+            plains.append(plain)
+    if not plains:
+        return None
+
+    def _looks_like_ask_email(text: str) -> bool:
+        low = text.lower()
+        if "invitaci" in low:
+            return True
+        if "mail" in low and any(
+            k in low for k in ("mando", "envio", "envío", "prefer", "entonces", "pasás", "pasas")
+        ):
+            return True
+        return False
+
+    ask_idx = next((i for i, p in enumerate(plains) if _looks_like_ask_email(p)), None)
+    if ask_idx is None:
+        return None
+    window = plains[ask_idx : ask_idx + 4]
+    candidates: list[str] = list(window)
+    if len(window) >= 2:
+        # Orden cronológico (más viejo → más nuevo) y también el join crudo.
+        candidates.insert(0, "\n\n".join(reversed(window)))
+        candidates.insert(0, "\n\n".join(window))
+    for plain in candidates:
         slot = parse_meeting_slot(plain, timezone=timezone)
         if slot is not None:
             return slot
@@ -476,20 +524,56 @@ def try_advance_meeting_booking(
     if email:
         apply_stated_email(prospect, email)
 
-    parsed_from_message = parse_meeting_slot(body, timezone=tz) if body else None
+    offered = extras.offered_slots(prospect)
+    if not offered and hasattr(db, "scalars"):
+        # «A las 9 está bien» tras una lista Lunes 09:00/09:30: no parsear como «hoy».
+        offered = extras.recover_offered_slots_from_thread(db, prospect, timezone=tz)
+
+    # IA-first: sentido completo del inbound («10am del jueves ¿tenés libre?»),
+    # parser solo como fallback. Calendar sigue decidiendo si está libre.
+    from app.services.inbound_slot_understanding import understand_inbound_slot
+
+    understood = understand_inbound_slot(body, timezone=tz, offered=offered)
+    parsed_from_message = understood.slot
+    if parsed_from_message is None:
+        parsed_from_message = parse_meeting_slot(body, timezone=tz) if body else None
     slot = parsed_from_message
     duration = parse_meeting_duration_minutes(body) if body else 30
     is_reschedule = meeting is not None
 
-    offered = extras.offered_slots(prospect)
-    picked_offered = extras.pick_offered_slot(body, offered, timezone=tz) if offered else None
+    # Pedir NUESTROS huecos sin hora concreta → dejar al orchestrator (offer_hours).
+    if (
+        understood.asks_our_availability
+        and slot is None
+        and understood.confirms_offered_index is None
+    ):
+        return None
+
+    picked_offered = None
+    if understood.confirms_offered_index is not None and offered:
+        idx = understood.confirms_offered_index
+        if 0 <= idx < len(offered):
+            picked_offered = offered[idx]
+    elif slot is None:
+        # Solo si la IA/parser no trajeron horario explícito.
+        picked_offered = (
+            extras.pick_offered_slot(body, offered, timezone=tz) if offered else None
+        )
+
     confirming_mail = bool(
         extras.extract_email(body) or extras.inbound_confirms_proposed_email(prospect, body)
     )
     if picked_offered is not None and not confirming_mail:
-        slot = picked_offered
-        parsed_from_message = picked_offered
-        extras.clear_pending_slot(prospect)
+        # Nunca pisar un horario explícito distinto al ofrecido.
+        if (
+            parsed_from_message is not None
+            and abs((picked_offered - parsed_from_message).total_seconds()) >= 60
+        ):
+            slot = parsed_from_message
+        else:
+            slot = picked_offered
+            parsed_from_message = picked_offered
+            extras.clear_pending_slot(prospect)
     elif offered and parsed_from_message is None and not confirming_mail:
         # Le acabamos de ofrecer horarios: un «dale» no reusa el horario ocupado anterior.
         reserved = None
@@ -526,25 +610,82 @@ def try_advance_meeting_booking(
             )
         slot = stored
 
-    should_check_calendar = bool(
-        slot is not None
-        and (
-            parsed_from_message is not None
-            or email
-            or             extras.extract_email(body)
-            or extras.inbound_confirms_email(body)
-            or extras.inbound_confirms_proposed_email(prospect, body)
-            or extras.inbound_refuses_email(body)
-            or inbound_mentions_scheduling(body)
-        )
+    just_gave_email = bool(extras.extract_email(body)) or extras.inbound_confirms_proposed_email(
+        prospect, body
     )
-    if should_check_calendar:
-        just_gave_email = bool(extras.extract_email(body)) or extras.inbound_confirms_proposed_email(
-            prospect, body
+    confirming_email_now = bool(
+        just_gave_email
+        or (
+            extras.inbound_confirms_email(body)
+            and (
+                extras.proposed_invite_email(prospect)
+                or extras.chat_email_confirmed(prospect)
+            )
         )
+        or extras.inbound_refuses_email(body)
+    )
+    # «si a ese» sin pending (estado pisado): retomar horario del ask-email / commercial.
+    if slot is None and confirming_email_now and not extras.inbound_refuses_email(body):
+        recovered_confirm = _slot_from_commercial_block(prospect, tz)
+        if recovered_confirm is None and hasattr(db, "scalars"):
+            recovered_confirm = _recover_slot_from_ask_email_outbound(
+                db, prospect=prospect, timezone=tz
+            )
+        if recovered_confirm is not None:
+            slot = recovered_confirm
+    concrete_slot_now = bool(
+        parsed_from_message is not None or picked_offered is not None
+    )
+    # Chat (WA/LI): no agendar con solo «sí/agendemos» ni con mail del CRM a ciegas.
+    # Hace falta horario concreto en ESTE mensaje, o mail confirmado + pending ya acordado.
+    if extras.chat_channel_active():
+        if slot is not None and concrete_slot_now:
+            should_check_calendar = True
+        elif slot is not None and confirming_email_now:
+            should_check_calendar = True
+        else:
+            should_check_calendar = False
+            from app.services.inbound_turn_orchestrator import (
+                inbound_asks_for_available_hours as _asks_hours,
+            )
+
+            # Si pide NUESTROS huecos, no repreguntar: deja pasar al offer_hours.
+            if _asks_hours(body):
+                return None
+            if (
+                inbound_mentions_scheduling(body)
+                or inbound_has_meeting_intent(body)
+                or inbound_refers_to_prior_schedule(body)
+            ) and not confirming_email_now:
+                return InboundTurnDecision(
+                    action="ask_slot",
+                    reply_objective="agendar",
+                    response_class="interesado",
+                    reply_body=build_ask_slot_for_meeting_intent(
+                        prospect_name=prospect.name
+                    ),
+                    notes="Chat: falta día/hora concretos antes de agendar",
+                )
+    else:
+        should_check_calendar = bool(
+            slot is not None
+            and (
+                concrete_slot_now
+                or email
+                or confirming_email_now
+                or inbound_mentions_scheduling(body)
+            )
+        )
+    if should_check_calendar:
         if just_gave_email:
             extras.mark_chat_email_confirmed(prospect)
         typed_in_chat = bool(prospect_typed_chat_email(prospect))
+        # En chat: invite solo con mail pasado/confirmado en el hilo (no CRM a ciegas).
+        invite_ready = bool(
+            just_gave_email
+            or typed_in_chat
+            or extras.chat_email_confirmed(prospect)
+        )
         booking = _book_with_calendar_availability(
             db,
             campaign=campaign,
@@ -555,7 +696,8 @@ def try_advance_meeting_booking(
             testing=testing,
             is_reschedule=is_reschedule,
             duration_minutes=duration,
-            invite_just_given=bool(just_gave_email or typed_in_chat),
+            invite_just_given=invite_ready,
+            allow_without_email=bool(extras.inbound_refuses_email(body)),
         )
         decision = _booking_decision(
             booking,
@@ -571,10 +713,20 @@ def try_advance_meeting_booking(
             )
         return decision
 
-    if extras.extract_email(body) and not slot and not reserved:
+    if (
+        (extras.extract_email(body) or extras.inbound_confirms_proposed_email(prospect, body))
+        and not slot
+        and not reserved
+    ):
         if meeting is not None and getattr(meeting, "google_calendar_event_id", None):
             return None
-        em = prospect_booking_email(prospect) or extras.extract_email(body)
+        em = (
+            prospect_booking_email(prospect)
+            or extras.extract_email(body)
+            or extras.proposed_invite_email(prospect)
+            or (getattr(prospect, "email", None) or "").strip()
+            or None
+        )
         if em:
             apply_stated_email(prospect, em)
             extras.mark_chat_email_confirmed(prospect)
@@ -599,7 +751,7 @@ def try_advance_meeting_booking(
                     booking,
                     objective="agendar",
                     response_class="interesado",
-                    notes="Mail recibido: retomé el horario pendiente/comercial",
+                    notes="Mail confirmado: retomé el horario pendiente/comercial",
                 )
                 if decision is not None and decision.action == "booked":
                     mark_meeting_booked_in_state(
@@ -624,11 +776,23 @@ def try_advance_meeting_booking(
         "collecting_details",
         "collecting_time",
     } and not stored_slot and not slot:
-        from app.services.inbound_turn_orchestrator import inbound_mentions_scheduling
+        from app.services.inbound_turn_orchestrator import (
+            inbound_asks_for_available_hours,
+            inbound_mentions_scheduling,
+        )
         from app.services.whatsapp_reply_compose import inbound_is_product_aside
 
         # Pregunta de producto/adopción: no pisar con «¿qué día te queda?»
         if inbound_is_product_aside(body):
+            return None
+        # «¿qué horarios tenés libres?» → lo resuelve el orchestrator con freeBusy.
+        # No espejar «¿qué día te queda?» (regresión Eduardo).
+        from app.services.inbound_slot_understanding import understand_inbound_slot
+
+        _u = understand_inbound_slot(
+            body, timezone=tz, offered=extras.offered_slots(prospect)
+        )
+        if _u.asks_our_availability or inbound_asks_for_available_hours(body):
             return None
         if inbound_mentions_scheduling(body) or inbound_has_meeting_intent(body):
             return InboundTurnDecision(

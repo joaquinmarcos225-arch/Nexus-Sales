@@ -47,10 +47,11 @@ def test_chat_closed_flag_silences():
     assert extras.should_ignore_inbound_after_meeting(p) == "meeting_booked"
 
 
-def test_ignore_inbound_when_commercial_reunion_agendada():
+def test_stale_commercial_reunion_agendada_alone_does_not_silence():
+    """commercial_state pegado tras reiniciar secuencia no debe matar inbound (Mia)."""
     p = _prospect(status="interested", commercial_state="reunion_agendada")
-    assert extras.should_ignore_inbound_after_meeting(p) == "meeting_booked"
-    assert auto_reply_silenced(p) == "meeting_booked"
+    assert extras.should_ignore_inbound_after_meeting(p) is None
+    assert auto_reply_silenced(p) is None
 
 
 def test_ignore_inbound_when_sequence_group_reuniones():

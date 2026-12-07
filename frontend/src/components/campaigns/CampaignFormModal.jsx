@@ -78,6 +78,7 @@ const defaultForm = () => ({
   target_company_size: '',
   target_industry: '',
   target_country: '',
+  target_company_hq: '',
   target_role: '',
   target_area: '',
   target_interests: '',
@@ -97,6 +98,7 @@ function formFromCampaign(c) {
     target_company_size: c.target_company_size ?? '',
     target_industry: c.target_industry ?? '',
     target_country: c.target_country ?? '',
+    target_company_hq: c.target_company_hq ?? '',
     target_role: c.target_role ?? '',
     target_area: c.target_area ?? '',
     target_interests: c.target_interests ?? '',
@@ -119,6 +121,7 @@ function formFromPresetConfig(config, { keepName = false } = {}) {
     target_company_size: config.target_company_size ?? '',
     target_industry: config.target_industry ?? '',
     target_country: config.target_country ?? '',
+    target_company_hq: config.target_company_hq ?? '',
     target_role: config.target_role ?? '',
     target_area: config.target_area ?? '',
     target_interests: config.target_interests ?? '',
@@ -353,6 +356,7 @@ export function CampaignFormModal({
       target_company_size: isB2cCampaign ? null : toApiIcp(form.target_company_size),
       target_industry: isB2cCampaign ? null : toApiIcp(form.target_industry),
       target_country: toApiIcp(form.target_country),
+      target_company_hq: toApiIcp(form.target_company_hq),
       target_language: toApiIcp(form.target_language),
       target_role: toApiIcp(form.target_role),
       target_area: toApiIcp(form.target_area),
@@ -437,7 +441,7 @@ export function CampaignFormModal({
     if (!hasIcp) {
       setError(
         isB2cCampaign
-          ? 'ICP B2C: usá «Posibles clientes» o completá región y quién buscamos a mano.'
+          ? 'ICP B2C: usá «Posibles clientes» o completá ubicación del contacto y quién buscamos a mano.'
           : `Usá «Posibles clientes» o definí el ICP a mano. ${ICP_MISSING_MESSAGE}`,
       )
       setManualIcpOpen(true)
@@ -495,6 +499,7 @@ export function CampaignFormModal({
       target_company_size: isB2cCampaign ? null : toApiIcp(form.target_company_size),
       target_industry: isB2cCampaign ? null : toApiIcp(form.target_industry),
       target_country: toApiIcp(form.target_country),
+      target_company_hq: toApiIcp(form.target_company_hq),
       target_language: toApiIcp(form.target_language),
       target_role: toApiIcp(form.target_role),
       target_area: toApiIcp(form.target_area),
@@ -553,7 +558,8 @@ export function CampaignFormModal({
     form.target_role && `Roles: ${form.target_role}`,
     !isB2cCampaign && form.target_industry && `Industria: ${form.target_industry}`,
     !isB2cCampaign && form.target_company_size && `Tamaño: ${form.target_company_size}`,
-    form.target_country && `Región: ${form.target_country}`,
+    form.target_country && `Contacto: ${form.target_country}`,
+    form.target_company_hq && `Sede/HQ: ${form.target_company_hq}`,
     form.target_area && `${isB2cCampaign ? 'Situación' : 'Área'}: ${form.target_area}`,
     isB2cCampaign && form.target_interests && `Keywords: ${form.target_interests}`,
   ].filter(Boolean)
@@ -812,8 +818,9 @@ export function CampaignFormModal({
               <div className="space-y-3 border-t border-violet-200/80 pt-3">
                 <p className="text-[11px] text-nx-subtle">
                   Opción secundaria. Completá al menos un criterio de búsqueda. Rol, industria y
-                  región sí filtran; el área no. En rol e industria podés poner varios valores
-                  separados por coma. El tamaño solo se usa si Nexus trae headcount.
+                  ubicación del contacto sí filtran; sede/HQ filtra la empresa; el área no. En rol
+                  e industria podés poner varios valores separados por coma. El tamaño solo se usa
+                  si Nexus trae headcount.
                 </p>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <SuggestSelect
@@ -850,10 +857,19 @@ export function CampaignFormModal({
                       />
                       <SuggestSelect
                         id="icp-region"
-                        label="Región / país"
+                        label="Ubicación del contacto"
                         value={form.target_country}
                         onChange={(v) => setForm((f) => ({ ...f, target_country: v }))}
                         suggestions={SUGGEST_REGION}
+                        hint="País o ciudad donde está la persona (no la sede de la empresa)."
+                      />
+                      <SuggestSelect
+                        id="icp-company-hq"
+                        label="Sede / HQ de la empresa"
+                        value={form.target_company_hq}
+                        onChange={(v) => setForm((f) => ({ ...f, target_company_hq: v }))}
+                        suggestions={SUGGEST_REGION}
+                        hint="Filtra por la sede de la empresa, no por dónde vive el contacto."
                       />
                     </>
                   ) : (
@@ -876,10 +892,19 @@ export function CampaignFormModal({
                       />
                       <SuggestSelect
                         id="icp-region"
-                        label="Región"
+                        label="Ubicación del contacto"
                         value={form.target_country}
                         onChange={(v) => setForm((f) => ({ ...f, target_country: v }))}
                         suggestions={SUGGEST_REGION}
+                        hint="País o ciudad donde está la persona (no la sede de la empresa)."
+                      />
+                      <SuggestSelect
+                        id="icp-company-hq"
+                        label="Sede / HQ de la empresa"
+                        value={form.target_company_hq}
+                        onChange={(v) => setForm((f) => ({ ...f, target_company_hq: v }))}
+                        suggestions={SUGGEST_REGION}
+                        hint="Filtra por la sede de la empresa, no por dónde vive el contacto."
                       />
                     </>
                   )}

@@ -34,6 +34,26 @@ def test_busy_in_meeting_is_timing_not_meeting_request():
     assert ci.timing_deferral_should_apply(sig, inbound_text=text)
 
 
+def test_porfavor_question_is_not_timing_hold():
+    """'porfa' no debe matchear como substring de 'porfavor' en pedidos de info."""
+    text = "Buenas,\n\nMe explicas un poco mas porfavor? automatiza la prospección?"
+    norm = ci.normalize_inbound_text_for_classification(text)
+    sig = ci.build_signals_from_keywords(norm, None)
+    assert sig.objection_type != "timing"
+    assert not sig.prospect_timing_hold
+    assert not ci.timing_deferral_should_apply(sig, inbound_text=text)
+    assert sig.asks_concrete_questions
+
+
+def test_closure_reply_accepts_inbound_text_kwarg():
+    body = ci.build_professional_closure_reply(
+        prospect_name="Eduardo Test",
+        closure_kind=ci.CLOSURE_KIND_NOT_PRIORITY,
+        inbound_text="porfavor explicame",
+    )
+    assert "Eduardo" in body
+
+
 def test_defer_ack_only_when_postergado():
     p = SimpleNamespace(name="Bruno Díaz", sequence_group="postergado")
     assert defer_ack_if_postergado(p, "escribime otro día") == "Dale Bruno, sin problema. Te escribo otro día. ¡Gracias!"

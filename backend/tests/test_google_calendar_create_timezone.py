@@ -249,6 +249,16 @@ def test_create_calendar_event_patches_guest_if_google_drops_attendees(monkeypat
                 "hangoutLink": "https://meet.google.com/aaa-bbbb-ccc",
             }
 
+    class FakeGet:
+        status_code = 200
+
+        def json(self):
+            return {
+                "id": "evt-noguest",
+                "htmlLink": "https://cal/evt-noguest",
+                "hangoutLink": "https://meet.google.com/aaa-bbbb-ccc",
+            }
+
     class FakePatch:
         status_code = 200
 
@@ -273,6 +283,9 @@ def test_create_calendar_event_patches_guest_if_google_drops_attendees(monkeypat
         def post(self, url, headers=None, params=None, json=None):
             captured["json"] = json
             return FakePost()
+
+        def get(self, url, headers=None, params=None):
+            return FakeGet()
 
         def patch(self, url, headers=None, params=None, json=None):
             captured["patch"] = json
@@ -301,6 +314,72 @@ def test_create_calendar_event_patches_guest_if_google_drops_attendees(monkeypat
     assert captured["json"]["attendees"][0]["email"] == "ana@acme.com"
     assert captured["patch"]["attendees"][0]["email"] == "ana@acme.com"
     assert captured["patch_params"].get("sendUpdates") == "all"
+
+
+def test_create_calendar_event_keeps_test_gmail_as_guest(monkeypatch):
+    """Mails tipados tipo test@gmail.com deben ir a Invitados (no filtrarlos)."""
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "id": "evt-test",
+                "htmlLink": "https://cal/evt-test",
+                "hangoutLink": "https://meet.google.com/tes-tmeet-lnk",
+                "attendees": [{"email": "test@gmail.com"}],
+            }
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, params=None, json=None):
+            captured["json"] = json
+            captured["params"] = params
+            return FakeResp()
+
+        def get(self, url, headers=None, params=None):
+            return FakeResp()
+
+        def patch(self, *a, **k):
+            raise AssertionError("no patch expected")
+
+    monkeypatch.setattr(
+        "app.services.google_calendar_create.get_valid_google_calendar_connection",
+        lambda *a, **k: ("token", object()),
+    )
+    monkeypatch.setattr("app.services.google_calendar_create.httpx.Client", FakeClient)
+
+    from app.services.google_calendar_create import create_calendar_event
+
+    out = create_calendar_event(
+        db=None,  # type: ignore[arg-type]
+        company_id=1,
+        seller_user_id=1,
+        title="Demo",
+        description=None,
+        start_at=datetime(2026, 7, 28, 18, 0, tzinfo=ZoneInfo("UTC")),
+        duration_minutes=30,
+        attendee_email="test@gmail.com",
+        timezone="America/Argentina/Buenos_Aires",
+        require_guest=True,
+        require_meet=True,
+    )
+    assert captured["json"]["attendees"][0]["email"] == "test@gmail.com"
+    assert captured["params"].get("sendUpdates") == "all"
+    assert out["meet_link"]
+    assert out["attendee_email"] == "test@gmail.com"
 
 
 def test_meet_link_from_event_reads_conference_entry_points():

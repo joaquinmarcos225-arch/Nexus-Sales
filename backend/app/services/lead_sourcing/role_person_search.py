@@ -55,7 +55,12 @@ def build_role_first_filter_variants(
     require_mobile: bool = False,
     titles: list[str] | None = None,
 ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any]]:
-    locations = resolve_canonical_locations(campaign.target_country, max_locations=6)
+    country_raw = (getattr(campaign, "target_country", None) or "").strip()
+    # LATAM / multi-país: más ubicaciones (6 dejaba afuera casi toda la región).
+    max_locations = 10 if "latam" in country_raw.lower() else 6
+    locations = resolve_canonical_locations(
+        campaign.target_country, max_locations=max_locations
+    )
     titles = (
         list(titles)
         if titles is not None
@@ -78,6 +83,17 @@ def build_role_first_filter_variants(
             limit=6,
         )
 
+    # Primer toque LI/WA: priorizar variantes sin filtro email (más hits; enrich lazy).
+    prefer_email_first = True
+    try:
+        from app.services.campaign_sequence_channels import first_touch_channel
+
+        first_ch = (first_touch_channel(campaign) or "").strip().lower()
+        if first_ch in ("linkedin", "li", "whatsapp", "wa", "phone"):
+            prefer_email_first = False
+    except Exception:  # noqa: BLE001
+        prefer_email_first = True
+
     meta = {
         "locations_resolved": locations,
         "titles_resolved": titles,
@@ -87,80 +103,91 @@ def build_role_first_filter_variants(
         # (enrich móvil es lazy al toque WA).
         "require_mobile": False,
         "prefer_free_mobile": bool(require_mobile),
+        "prefer_email_first": prefer_email_first,
+        "max_locations": max_locations,
     }
     variants: list[tuple[str, dict[str, Any]]] = []
     contact_email = contact_details_filter(require_mobile=False, require_email=True)
 
     def _loc() -> dict[str, Any]:
-        if locations:
-            return {"person_location_search": {"include": locations[:6]}}
-        return {}
+        from app.services.lead_sourcing.location_check import company_hq_search_filter
 
-    def _industry() -> dict[str, Any]:
-        if not industry_keywords:
+        out: dict[str, Any] = {}
+        if locations:
+            out["person_location_search"] = {"include": locations[:max_locations]}
+        out.update(
+            company_hq_search_filter(
+                getattr(campaign, "target_company_hq", None),
+                max_locations=max_locations,
+            )
+        )
+        return out
+
+    def _industry(labels: list[str] | None = None) -> dict[str, Any]:
+        labs = list(labels) if labels is not None else list(industry_keywords)
+        if not labs:
             return {}
         # Prospeo ignora en silencio company.industry; el filtro válido es de primer nivel.
-        return {"company_industry": {"include": industry_keywords[:6]}}
+        return {"company_industry": {"include": labs[:6]}}
+
+    def _pair(label_base: str, filt_base: dict[str, Any]) -> None:
+        """Agrega variante con/sin email según el primer canal de la campaña."""
+        with_email = {
+            **filt_base,
+            **contact_email,
+        }
+        if prefer_email_first:
+            variants.append((f"{label_base}+email", with_email))
+            variants.append((label_base, dict(filt_base)))
+        else:
+            variants.append((label_base, dict(filt_base)))
+            variants.append((f"{label_base}+email", with_email))
 
     if titles and locations:
         if industry_keywords:
-            # Con industria ICP: no caer a loc+titles sin industria (traía eventos/pharma/metal).
-            variants.append(
-                (
-                    "loc+titles+industry+email",
-                    {
-                        **_loc(),
-                        **_industry(),
-                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
-                        **contact_email,
-                    },
-                )
-            )
-            variants.append(
-                (
-                    "loc+titles+industry",
-                    {
-                        **_loc(),
-                        **_industry(),
-                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
-                    },
-                )
-            )
-        else:
-            variants.append(
-                (
-                    "loc+titles+email",
-                    {
-                        **_loc(),
-                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
-                        **contact_email,
-                    },
-                )
-            )
-            variants.append(
-                (
-                    "loc+titles",
-                    {
-                        **_loc(),
-                        "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
-                    },
-                )
-            )
-    elif titles:
-        variants.append(
-            (
-                "titles+email",
+            # 1) Industria completa (estricto).
+            _pair(
+                "loc+titles+industry",
                 {
+                    **_loc(),
+                    **_industry(),
                     "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
-                    **contact_email,
                 },
             )
-        )
-        variants.append(
-            (
-                "titles",
-                {"person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"}},
+            # 2) Una industria a la vez (evita INVALID_FILTERS / intersección vacía del lote).
+            for ind in industry_keywords[:3]:
+                _pair(
+                    f"loc+titles+industry:{ind[:24]}",
+                    {
+                        **_loc(),
+                        **_industry([ind]),
+                        "person_job_title": {
+                            "include": titles[:10],
+                            "match_mode": "CONTAINS",
+                        },
+                    },
+                )
+            # 3) Relajación final sin industria: el import gate sigue filtrando ICP.
+            # Sin esto, ICPs retail/LATAM quedaban en 0 hits para siempre (Uber piloto).
+            _pair(
+                "loc+titles+relaxed",
+                {
+                    **_loc(),
+                    "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
+                },
             )
+        else:
+            _pair(
+                "loc+titles",
+                {
+                    **_loc(),
+                    "person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"},
+                },
+            )
+    elif titles:
+        _pair(
+            "titles",
+            {"person_job_title": {"include": titles[:10], "match_mode": "CONTAINS"}},
         )
 
     seen: set[str] = set()
@@ -170,7 +197,8 @@ def build_role_first_filter_variants(
             continue
         seen.add(label)
         unique.append((label, filt))
-    return unique[:10], meta
+    # Más variantes (industria unitaria + relax); tope un poco más alto.
+    return unique[:14], meta
 
 
 FREE_MOBILE_TIEBREAK_POINTS = 4
@@ -408,6 +436,24 @@ def person_dict_to_role_lead(
             return None
         # INCOMPLETE/REVIEW: no se presentan como confirmados; no se descartan acá.
 
+    hq_raw = getattr(campaign, "target_company_hq", None)
+    if hq_raw and not is_icp_token_empty(hq_raw):
+        from app.services.lead_sourcing.location_check import (
+            company_country_from_org,
+            company_hq_matches,
+        )
+
+        # org ya trae _search_company mergeado (_org_blob); domain cubre ccTLD (.pe).
+        domain_for_hq = domain
+        if not domain_for_hq and email and "@" in str(email):
+            domain_for_hq = str(email).rsplit("@", 1)[-1].strip().lower() or None
+        if not company_hq_matches(
+            company_country=company_country_from_org(org if isinstance(org, dict) else None),
+            campaign_hq=hq_raw,
+            company_domain=domain_for_hq,
+        ):
+            return None
+
     size_text = str(company_size) if company_size else None
     industry_origin = "prospeo" if industry else None
     size_origin = "prospeo" if (size_text or employee_count is not None) else None
@@ -597,11 +643,12 @@ def search_role_first_people(
     search_cap = search_cap_for_need(limit=limit, exclude_pressure=exclude_pressure)
     pages = search_pages_for_need(exclude_pressure=exclude_pressure)
 
+    rate_limited = False
     for label, filters in variants:
-        if len(people_raw) >= search_cap:
+        if len(people_raw) >= search_cap or rate_limited:
             break
         for page in pages:
-            if len(people_raw) >= search_cap:
+            if len(people_raw) >= search_cap or rate_limited:
                 break
             diag["filters_tried"] += 1
             hits, err, err_code, status, _preview = _search_person_raw(
@@ -617,6 +664,11 @@ def search_role_first_people(
                     "status": status,
                 }
             )
+            # No quemar el cupo Prospeo: con 429 paramos y usamos lo ya juntado.
+            if int(status or 0) == 429 or "rate limit" in str(err_code or err or "").lower():
+                rate_limited = True
+                diag["rate_limited"] = True
+                break
             if err and not hits:
                 diag["errors"].append({"code": err_code or "ERR", "msg": err[:200]})
                 if err_code and "RATE_LIMIT" in str(err_code).upper():
@@ -829,10 +881,21 @@ def collect_role_first_people_progressive(
     search_leads: list[LeadCandidateRead] = []
 
     def _take(leads: list[Any], *, tier: str) -> bool:
+        from app.services.lead_sourcing.icp_import_gate import is_noisy_prospect
+
         for lead in leads:
             if getattr(lead, "role_match_tier", None) not in (tier, None):
                 if classify_role_tier(campaign.target_role, getattr(lead, "role", None)) != tier:
                     continue
+            # No llenar el cupo de selección con recruiters/staffing: si no, progressive
+            # corta en exact_search y el asiento final (29/30) queda vacío.
+            if is_noisy_prospect(
+                role=getattr(lead, "role", None),
+                company_name=getattr(lead, "company_name", None),
+                company_domain=getattr(lead, "company_domain", None),
+                linkedin_url=getattr(lead, "linkedin_url", None),
+            ):
+                continue
             key = _lead_identity_key(lead)
             if not key or key in seen:
                 continue

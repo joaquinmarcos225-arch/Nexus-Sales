@@ -187,6 +187,20 @@ Si preguntó "cómo funciona" o "entender mejor" JUNTO con pedir llamada:
 - UNA frase breve: "con gusto te lo mostramos en la llamada" — y pasá a coordinar horario.
 - NO escribas 5+ líneas explicando el producto.
 
+Si pide horarios de OTRO día (ej. «el lunes no; ¿martes?»):
+- Ofrecé SOLO ese día. PROHIBIDO re-listar horarios del día que ya descartó.
+- PROHIBIDO alargar el camino pre-reunión con pitch («antes de la reunión repasamos…»).
+
+CONFIRMACIÓN / AGENDA — PROHIBIDO ABSOLUTO:
+- Decir que «quedamos», «te agendé», «te dejo agendada» o «nos vemos el…» si el sistema
+  no confirmó Calendar en este turno.
+- «Te enviaré el link un día antes», «te mando el Meet mañana», u otra promesa de link diferido.
+- Pitch de producto / «puedo adelantarte detalles» / features DESPUÉS de que eligió horario:
+  el siguiente paso es agendar de verdad (mail + Calendar), no vender más.
+
+Si eligió día y hora: pedí lo que falte (mail) o confirmá SOLO si el contexto ya trae
+evento/invitación creada. Nunca inventes que ya está agendado.
+
 Texto plano; sin markdown.
 """
 
@@ -251,20 +265,24 @@ REGLAS ESTRICTAS:
 - «¿Integran / conectan con X?» = pregunta de INTEGRACIÓN. Contestá eso.
   PROHIBIDO pivotear a «Mirá la diferencia» / vs / contraste salvo que pidan comparar
   o digan que ya usan esa tool.
-- NO expliques el producto, beneficios, %, automatización ni value prop, SALVO que el prospecto
-  pregunte explícitamente qué hace / cómo funciona / precio / diferencia / integración.
-- VARIEDAD: cuando sí expliques el producto, NO uses siempre la misma frase o el mismo %
-  como muleta. Alterná el ángulo (mecanismo / resultado / cómo lo usan) con los mismos hechos.
-- Si solo muestra interés, dice ok, genial, dale, o pide seguir: respondé simple tipo
-  "Genial, ¿te parece agendar una reunión breve de 15 min?"
+- USO DEL PRODUCTO: explicá beneficios / % / value prop SOLO si el prospecto preguntó
+  (qué hace / cómo / precio / diferencia / integración / feature). Si no preguntó: ack + CTA,
+  PROHIBIDO soltar pitch. Si preguntó y el dato está en ficha: usalo. Si no está: call, sin inventar.
+- VARIEDAD: si hablás de la ficha, la redacción puede variar un poco a veces (no obligatorio
+  cambiar de ángulo cada vez). Evitá que suene calcado siempre.
+- Si solo muestra interés (ok, dale, me interesa): CTA simple tipo
+  "¿Te parece agendar una reunión breve de 15 min?" — sin pitch de producto.
 - El pitch de producto es SOLO para mensajes outbound iniciales, nunca para réplicas.
 - Prohibido presentarte de nuevo ("mi nombre es", "te hablo desde").
 - Cierre opcional: CTA suave a reunión solo si encaja — una frase.
 - Texto plano; sin subject; sin markdown; SIN firma de mail
   (nada de "Saludos," / "Cordialmente" / nombre al final — esto es DM, no email).
-- SALUDO: solo en la primera réplica del hilo podés usar "Hola [nombre],".
-  En mensajes siguientes del mismo hilo: PROHIBIDO Hola / Buen día / Hey.
-  Arrancá directo (Perfecto, Listo, Genial, Tenés razón, Dale…).
+- SALUDO: solo en la primera réplica del hilo: "Hola [nombre]," y después
+  la respuesta directa (sin latiguillo).
+- En mensajes siguientes: PROHIBIDO Hola / Buen día / Hey.
+- PROHIBIDO latiguillos de relleno en cualquier réplica: "Buena pregunta",
+  "Perfecto", "Genial", "Listo", "Dale", "Tenés razón", "Claro", "Entendido"
+  como apertura vacía. Arrancá con la respuesta misma.
 """
 
 _INBOUND_EVASIVE_REPLY = re.compile(
@@ -300,6 +318,15 @@ _SUBSTANTIVE_QUESTION_HINTS = (
     "producto",
     "cuéntame",
     "cuentame",
+    "contame",
+    "contame mas",
+    "contame más",
+    "mas info",
+    "más info",
+    "mas informacion",
+    "más información",
+    "quiero saber mas",
+    "quiero saber más",
     "introduc",
     "antes de la reunión",
     "antes de la reunion",
@@ -312,11 +339,26 @@ _SUBSTANTIVE_QUESTION_HINTS = (
 )
 
 
+_HOURS_ONLY_ASK_RE = re.compile(
+    r"\b("
+    r"que\s+horarios?|cuales?\s+horarios?|horarios?\s+(tenes|tienes|tenés|disponibles?)|"
+    r"disponibilidad|huecos?|slots?|"
+    r"mandame\s+horarios?|pasame\s+horarios?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 def inbound_text_needs_substantive_answer(text: str | None) -> bool:
     """Heurística: el prospecto pide explicación concreta (no solo 'ok' o timing)."""
     t = (text or "").strip().lower()
     if len(t) < 8:
         return False
+    # «¿qué horarios tenés el martes?» es agenda, no pregunta de producto.
+    if _HOURS_ONLY_ASK_RE.search(t):
+        productish = any(h in t for h in _SUBSTANTIVE_QUESTION_HINTS)
+        if not productish:
+            return False
     if "?" in t:
         return True
     return any(h in t for h in _SUBSTANTIVE_QUESTION_HINTS)
@@ -519,6 +561,28 @@ def _single_openai_chat(
             )
         except Exception:  # noqa: BLE001
             pass
+        # Debug local: NEXUS_DEBUG_OPENAI_CALLERS=1 loguea quién dispara cada call.
+        if (os.getenv("NEXUS_DEBUG_OPENAI_CALLERS") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            import traceback
+
+            frames = [
+                f"{f.filename.split('app')[-1]}:{f.lineno}:{f.name}"
+                for f in traceback.extract_stack(limit=16)
+                if "openai_service" not in f.filename and "cogs_runtime" not in f.filename
+            ]
+            logger.info(
+                "openai_call model=%s in=%s out=%s stack=%s user_head=%r",
+                use_model,
+                getattr(usage, "input_tokens", None) if usage else None,
+                getattr(usage, "output_tokens", None) if usage else None,
+                " < ".join(frames[-6:]),
+                (user_prompt or "").replace("\n", " ")[:120],
+            )
         return RawChatResult(
             text=(res.output_text or "").strip(),
             model=use_model,
@@ -879,7 +943,10 @@ def _education_block(blob: str) -> str:
     parts = [sales_playbook_prompt_section()]
     if blob and blob.strip():
         parts.append(
-            "INSTRUCCIONES CONFIGURABLES DEL CLIENTE (prioridad alta si discrepan con el tono por defecto):\n"
+            "FICHA / CONTEXTO DEL PRODUCTO (fuente de verdad para réplicas):\n"
+            "Si el prospecto pregunta algo que ESTÁ escrito acá, RESPONDELO con esos hechos. "
+            "PROHIBIDO decir solo «lo vemos en la call» cuando el dato sí está. "
+            "Si el dato NO está, no inventes: ahí sí derivá a call.\n"
             f"{blob.strip()}"
         )
     return "\n\n" + "\n\n".join(parts)
@@ -1679,11 +1746,15 @@ def generate_inbound_response(
     elif scheduling_stage:
         meeting_rules = (
             "ETAPA: AGENDAR. El prospecto pidió reunión/llamada/demo. "
-            "Cerrá con día/horario o link de agenda. Sin pitch de producto."
+            "Cerrá con día/horario o link de agenda. Sin pitch de producto. "
+            "Camino CORTO a la reunión: no alargues con intros del producto. "
+            "Si pide otro día, listá SOLO ese día (no repitas el día rechazado)."
         )
         if defer_product_to_call:
             meeting_rules += (
-                " Preguntó cómo funciona: UNA frase ('te lo mostramos en la llamada') y coordiná horario."
+                " También pidió entender el producto: PRIMERO 1–2 frases concretas "
+                "con la ficha/value proposition; DESPUÉS pedí día/horario. "
+                "PROHIBIDO solo decir 'te lo mostramos en la llamada' sin explicar nada."
             )
         if cal:
             meeting_rules += f" Link agenda disponible: {cal}"
@@ -1793,8 +1864,9 @@ def generate_linkedin_inbound_reply(
         raise ValueError("Mensaje inbound vacío")
 
     substantive = inbound_text_needs_substantive_answer(inbound_raw)
+    # LI ~45–70; WA pasa max_words (~35–45). No superar 70 en DM.
     word_cap = int(max_words) if max_words and int(max_words) > 0 else (65 if substantive else 45)
-    word_cap = max(30, min(word_cap, 80))
+    word_cap = max(30, min(word_cap, 70))
     vp = (product.get("value_proposition") or product.get("description") or "")[:280]
     cal = (campaign.get("calendar_link") or "").strip()
     meeting_hint = ""
@@ -1804,9 +1876,14 @@ def generate_linkedin_inbound_reply(
         meeting_hint = " Podés cerrar con invitación suave a charla breve de 15 min (sin presión)."
 
     product_rule = (
-        "El prospecto PREGUNTÓ por el producto: respondé como experto del producto "
-        f"en 1-3 frases concretas (hechos, no marketing vacío): {vp}. "
-        "Si falta un dato exacto, decí lo que sí sabés y ofrecé cerrarlo en la call. No inventes."
+        "INTERPRET-FIRST: primero entendé QUÉ pregunta; después mirá la ficha.\n"
+        f"Hechos de producto (si aplican): {vp}\n"
+        "Si la pregunta es sobre el producto/oferta/valor y la ficha alcanza: "
+        "explicá en 1-3 frases con esos hechos (no marketing vacío). "
+        "Si pide un detalle que NO está en ficha: no inventes; reconocé el tema "
+        "y ofrecé cerrarlo en una call corta. "
+        "PROHIBIDO inventar SOC2/API/features ni responder solo 'lo vemos en call' "
+        "cuando la ficha SÍ responde qué es / qué hace."
         if substantive
         else (
             "El prospecto NO pidió explicación del producto. "
@@ -1814,11 +1891,14 @@ def generate_linkedin_inbound_reply(
         )
     )
     greeting_rule = (
-        "SALUDO: podés abrir con 'Hola [primer nombre],' (una sola vez)."
+        "SALUDO: abrí con 'Hola [primer nombre],' y seguí directo a la respuesta. "
+        "PROHIBIDO latiguillo ('Buena pregunta', 'Perfecto', 'Genial', etc.)."
         if allow_opening_greeting
         else (
             "SALUDO: PROHIBIDO 'Hola' / 'Buen día' / 'Hey'. "
-            "Este hilo ya tuvo saludo. Arrancá directo (Perfecto, Listo, Genial…)."
+            "Este hilo ya tuvo saludo. "
+            "PROHIBIDO latiguillos ('Buena pregunta', 'Perfecto', 'Genial', 'Listo', "
+            "'Dale', 'Claro'). Arrancá con la respuesta misma."
         )
     )
 
@@ -1845,7 +1925,8 @@ def generate_linkedin_inbound_reply(
         f"Máximo {word_cap} palabras. Sin firma. Sin plantillas genéricas. "
         "Terminá la idea completa (prohibido cortar a medias). "
         "Si preguntan integración/conexión con una tool, respondé eso — no armes un vs. "
-        "Si hablás del producto, variá el ángulo (no copies siempre la misma frase de la ficha)."
+        "Si hablás del producto: mismos hechos de ficha, redacción un poco distinta a veces "
+        "(no hace falta cambiar de ángulo siempre; evitá sonar calcado)."
     )
     out = _chat(
         system,
@@ -1857,11 +1938,13 @@ def generate_linkedin_inbound_reply(
     if substantive and inbound_raw:
         out = _maybe_scrub_inbound_evasive(out, system, inbound_snippet=inbound_raw)
     from app.services.outbound_text_normalize import apply_opening_greeting_policy
+    from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
 
-    return apply_opening_greeting_policy(
+    text = apply_opening_greeting_policy(
         _trim_words(out, word_cap + 3),
         allow_greeting=allow_opening_greeting,
     )
+    return enforce_one_meeting_cta_per_message(text)
 
 
 def _trim_words(text: str, max_words: int) -> str:

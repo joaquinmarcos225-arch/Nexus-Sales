@@ -9,7 +9,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from app.services import inbound_auto_reply as iar
-from app.services.inbound_turn_orchestrator import inbound_mentions_scheduling
+from app.services.inbound_turn_orchestrator import (
+    inbound_mentions_scheduling,
+    inbound_text_supports_scheduling_turn,
+)
 from app.services.meeting_scheduling_extras import (
     build_canceled_reply,
     inbound_asks_reschedule,
@@ -59,6 +62,12 @@ def test_reschedule_reply_lists_slots_one_per_line():
     assert text.startswith("Sin problema Joaquin, la movemos.")
     assert "cancelé" not in text
     assert text.count("\n•") == 2
+
+
+def test_numeric_inbound_does_not_support_scheduling_turn():
+    assert not inbound_text_supports_scheduling_turn("15")
+    assert not inbound_text_supports_scheduling_turn("54911 234 5678")
+    assert inbound_text_supports_scheduling_turn("Mañana a las 15hs")
 
 
 def test_product_question_is_not_about_scheduling():

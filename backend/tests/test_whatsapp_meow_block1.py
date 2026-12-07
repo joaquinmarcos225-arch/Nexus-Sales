@@ -303,5 +303,6 @@ def test_meow_sequence_touch_idempotency_stable_across_restarts(db):
 
     bump_sequence_send_cycle(p)
     k4 = meow_sequence_touch_idempotency_key(p, day=1, to_digits="5491128942875", campaign_id=5)
-    assert k4 == "seq-65-c5-d1-5491128942875-n1"
+    # Tras bump: n1 + stamp (-t…) para no reusar filas Meow viejas tras wipe.
+    assert k4.startswith("seq-65-c5-d1-5491128942875-n1-t")
     assert k4 != k1

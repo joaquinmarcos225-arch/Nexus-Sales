@@ -43,6 +43,13 @@ def compute_preferred_channel(prospect: Prospect, campaign: Campaign) -> tuple[s
         if ch == "whatsapp" and has_wa:
             return "whatsapp", "Teléfono disponible para WhatsApp; prioridad según estrategia de campaña."
 
+    # No salir de allowed_channels (evita LinkedIn en campañas solo WhatsApp/email).
+    if order:
+        return (
+            order[0],
+            "Sin datos de contacto claros; se sugiere el primer canal de la campaña para completar datos.",
+        )
+
     if has_mail:
         return "email", "Canal sugerido por datos disponibles (email)."
     if has_li:
@@ -51,6 +58,6 @@ def compute_preferred_channel(prospect: Prospect, campaign: Campaign) -> tuple[s
         return "whatsapp", "Canal sugerido por datos disponibles (WhatsApp)."
 
     return (
-        order[0] if order else "linkedin",
+        "linkedin",
         "Sin datos de contacto claros; se sugiere el primer canal de la campaña para completar datos.",
     )
