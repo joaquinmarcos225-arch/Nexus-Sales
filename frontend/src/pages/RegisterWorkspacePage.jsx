@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext.jsx'
 import { useAuthEnterTransition } from '../context/AuthEnterTransition.jsx'
 import { Button } from '../components/ui/Button.jsx'
 import { NexusBrandHero } from '../components/brand/NexusBrand.jsx'
+import { AuthLegalFooter } from '../components/legal/AuthLegalFooter.jsx'
 
 export default function RegisterWorkspacePage() {
   const { registerWorkspace, error: authError, isAuthenticated } = useAuth()
@@ -146,6 +147,8 @@ export default function RegisterWorkspacePage() {
                 {error || authError}
               </p>
             ) : null}
+
+            <AuthLegalFooter variant="register" />
 
             <Button type="submit" disabled={submitting || isMorphing} className="w-full py-2.5 text-sm">
               {isMorphing ? 'Entrando…' : submitting ? 'Creando…' : 'Crear empresa y entrar'}

@@ -7,6 +7,7 @@ import {
   requestPasswordReset,
   verifyPasswordResetCode,
 } from '../utils/api.js'
+import { AuthLegalFooter } from '../components/legal/AuthLegalFooter.jsx'
 
 export default function ForgotPasswordPage() {
   const navigate = useNavigate()
@@ -202,6 +203,9 @@ export default function ForgotPasswordPage() {
               Volver al inicio de sesión
             </Link>
           </p>
+          <div className="mt-4 border-t border-nx-border pt-4">
+            <AuthLegalFooter variant="login" />
+          </div>
         </div>
       </div>
     </div>

@@ -8,6 +8,7 @@ import {
   getStoredLoginDisplayName,
   setStoredLoginDisplayName,
 } from '../utils/loginDisplayName.js'
+import { AuthLegalFooter } from '../components/legal/AuthLegalFooter.jsx'
 
 export default function LoginPage() {
   const { login, error: authError, isAuthenticated } = useAuth()
@@ -173,6 +174,9 @@ export default function LoginPage() {
               ¿Olvidaste tu contraseña?
             </Link>
           </p>
+          <div className="mt-4 border-t border-nx-border pt-4">
+            <AuthLegalFooter variant="login" />
+          </div>
         </div>
       </div>
     </div>
