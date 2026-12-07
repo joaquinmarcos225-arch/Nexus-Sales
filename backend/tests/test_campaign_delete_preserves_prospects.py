@@ -4,9 +4,33 @@ from sqlalchemy import func, select
 
 from app.models.campaign import Campaign
 from app.models.prospect import Prospect
-from app.routes.campaigns import delete_campaign
+from app.routes.campaigns import delete_campaign, list_company_campaigns
 from app.services.campaign_delete import relocate_prospects_when_campaign_deleted
 from app.services.prospect_base_campaign import PROSPECT_BASE_NAME
+
+
+def test_prospect_base_container_hidden_from_campaign_list():
+    from tests.test_explorar import _session, _setup as base
+
+    from app.models.company import Company
+    from app.models.product import Product
+    from app.models.user import User
+    from app.services.prospect_base_campaign import get_or_create_prospect_base_container
+
+    db = _session()
+    company_id, user_id = base(db)
+    user = db.get(User, user_id)
+    company = db.get(Company, company_id)
+    product = Product(company_id=company_id, name="P", description="x", is_active=True)
+    db.add(product)
+    db.flush()
+    get_or_create_prospect_base_container(
+        db, company_id=company_id, product=product, operator=user
+    )
+    db.commit()
+    out = list_company_campaigns(company_id=company_id, db=db, _company=company, user=user)
+    names = {c.name for c in out}
+    assert PROSPECT_BASE_NAME not in names
 
 
 def test_relocate_prospects_on_campaign_delete():

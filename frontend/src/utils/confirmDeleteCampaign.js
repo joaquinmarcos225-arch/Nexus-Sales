@@ -28,7 +28,7 @@ export function confirmDeleteCampaign(campaign, opts = {}) {
     return window.confirm(
       `¿Seguro que querés eliminar «${name}»?\n\n` +
         `Tiene actividad: ${bits.join(', ')}.\n` +
-        `La campaña desaparece de la lista; los contactos pasan a la base de prospectos de la cuenta (secuencia en pausa).\n` +
+        `La campaña desaparece de la lista; los contactos pasan a Base en Explorar (secuencia en pausa).\n` +
         `Los créditos de cupo no usados se liberan.\n\n` +
         `Esta acción no se puede deshacer.`,
     )

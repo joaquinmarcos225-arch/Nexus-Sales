@@ -889,6 +889,12 @@ export async function fetchCampaignProspects(campaignId, { compact = true } = {}
   return request(`/campaigns/${campaignId}/prospects${qs}`)
 }
 
+/** Explorar → Base: revelados y contactos al borrar campaña (no aparece como campaña). */
+export async function fetchProspectBaseProspects(companyId, { compact = true } = {}) {
+  const qs = compact ? '?compact=1' : ''
+  return request(`/companies/${companyId}/prospect-base/prospects${qs}`)
+}
+
 export async function createCampaignProspect(campaignId, payload) {
   return request(`/campaigns/${campaignId}/prospects`, {
     method: 'POST',

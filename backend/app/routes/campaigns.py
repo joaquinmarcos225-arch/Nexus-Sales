@@ -293,7 +293,10 @@ def list_company_campaigns(
             INDIVIDUAL_CAMPAIGN_NAME,
             INDIVIDUAL_CAMPAIGN_PREFIX,
         )
+        from app.services.prospect_base_campaign import is_prospect_base_campaign
 
+        if is_prospect_base_campaign(r):
+            return False
         name = str(r.name or "").strip()
         if name == INDIVIDUAL_CAMPAIGN_NAME:
             return True

@@ -202,7 +202,8 @@ export default function CampanasPage() {
     if (teamCampaignView) return campaigns
     return campaigns.filter(
       (c) =>
-        Number(c.seller_id) === Number(viewerId) || isIndividualContainerCampaign(c),
+        !isProspectBaseCampaign(c) &&
+        (Number(c.seller_id) === Number(viewerId) || isIndividualContainerCampaign(c)),
     )
   }, [campaigns, teamCampaignView, viewerId])
 

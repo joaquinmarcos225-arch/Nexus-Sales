@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.auth.deps import get_current_user
-from app.deps import get_campaign, get_prospect
+from app.deps import get_campaign, get_company, get_prospect
 from app.models import Campaign
 from app.models.enums import CampaignStatus, PipelineStage, ProspectStatus
 from app.models.prospect import Prospect
@@ -631,6 +631,36 @@ def _persist_new_prospect(
     row.preferred_channel = ch
     row.channel_reason = rr
     return row
+
+
+@router.get("/companies/{company_id}/prospect-base/prospects", response_model=list[ProspectRead])
+def list_prospect_base_prospects(
+    company_id: int,
+    db: Session = Depends(get_db),
+    _company=Depends(get_company),
+    user: User = Depends(get_current_user),
+    compact: bool = Query(default=False),
+) -> list[ProspectRead]:
+    """Prospectos en el contenedor interno «Base» (revelados / baja de campaña). No es una campaña en UI."""
+    from app.services.prospect_base_campaign import PROSPECT_BASE_KIND
+
+    base = db.scalars(
+        select(Campaign).where(
+            Campaign.company_id == company_id,
+            Campaign.kind == PROSPECT_BASE_KIND,
+        )
+    ).first()
+    if base is None:
+        return []
+    from app.services.campaign_visibility import filter_prospects_for_viewer
+
+    rows = db.scalars(
+        select(Prospect)
+        .where(Prospect.campaign_id == base.id)
+        .order_by(Prospect.created_at.desc())
+    ).all()
+    rows = filter_prospects_for_viewer(user, base, list(rows))
+    return [_serialize(r, base, compact=compact) for r in rows]
 
 
 @router.get("/campaigns/{campaign_id}/prospects", response_model=list[ProspectRead])
