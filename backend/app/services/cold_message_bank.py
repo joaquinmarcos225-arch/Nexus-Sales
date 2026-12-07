@@ -1298,6 +1298,32 @@ def _product_name(product: dict[str, Any] | None, *, brand: str) -> str:
     return name or brand or "nuestra solución"
 
 
+_FILLER_WORDS = (
+    r"en\s+pocas\s+palabras|b[aá]sicamente|en\s+resumen|resumiendo|en\s+s[ií]ntesis|"
+    r"b[aá]sicamente\s+hablando|dicho\s+simple|para\s+que\s+te\s+des\s+una\s+idea|"
+    r"la\s+verdad\s+es\s+que|simplemente|concretamente"
+)
+_FILLER_MID_RE = re.compile(rf",\s*(?:{_FILLER_WORDS})\s*,", re.I)
+_FILLER_START_RE = re.compile(rf"(^|(?<=[.!?]\s)|(?<=\n))(?:{_FILLER_WORDS})\s*,?\s+", re.I)
+
+
+def strip_filler_phrases(text: str | None) -> str:
+    """Muletillas que alargan sin decir nada («, en pocas palabras,», «Básicamente, …»)."""
+    t = _FILLER_MID_RE.sub("", text or "")
+
+    def _start(m: re.Match[str]) -> str:
+        return m.group(1)
+
+    stripped = _FILLER_START_RE.sub(_start, t)
+    if stripped != t:
+        stripped = re.sub(
+            r"(^|(?<=[.!?]\s)|(?<=\n))([a-záéíóúñ])",
+            lambda m: m.group(1) + m.group(2).upper(),
+            stripped,
+        )
+    return re.sub(r"[ \t]{2,}", " ", stripped).strip()
+
+
 def _valor_one_liner(
     product: dict[str, Any] | None,
     *,
@@ -1325,11 +1351,12 @@ def _valor_one_liner(
         )
         or ""
     ).strip()
+    blurb = strip_filler_phrases(blurb)
     if blurb and len(blurb) >= 12:
         return blurb if blurb.endswith((".", "!", "?")) else f"{blurb}."
     if market == "b2c":
-        return f"Con {product_name} podemos ayudarte de forma concreta."
-    return f"Con {product_name} podemos ayudar de forma concreta."
+        return f"Con {product_name} podemos ayudarte en esto."
+    return f"Con {product_name} podemos ayudar en esto."
 
 
 def _lowercase_first(text: str) -> str:
@@ -1343,7 +1370,7 @@ def _valor_clause(valor: str) -> str:
     """Para unir tras 'porque' / similar — sin dos puntos."""
     t = (valor or "").strip()
     if not t:
-        return "podemos aportar valor de forma concreta."
+        return "podemos aportar valor en una reunión breve."
     t = _lowercase_first(t)
     return t if t.endswith((".", "!", "?")) else f"{t}."
 

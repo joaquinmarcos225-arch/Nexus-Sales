@@ -2072,6 +2072,64 @@ def _touch_from_approved_fallback(
     return data
 
 
+def _ensure_short_product_named_once(
+    body: str,
+    *,
+    product_name: str,
+    product: dict[str, str] | None = None,
+) -> str:
+    """En 1º toque: si la IA omitió el nombre comercial, lo inserta una sola vez (sin coletilla fija)."""
+    from app.services.linkedin_copy_quality import mention_count
+
+    text = (body or "").strip()
+    name = re.sub(r"\s+", " ", (product_name or "").strip())
+    if not text or not name or mention_count(text, [name]) >= 1:
+        return text
+    replaced, n = re.subn(
+        r"(?i)\b(nosotros|desde)\s+",
+        f"Con {name} ",
+        text,
+        count=1,
+    )
+    if n:
+        return replaced
+    replaced, n = re.subn(
+        r"(?i)\bcon\s+(esto|esta\s+soluci[oó]n)\b",
+        f"con {name}",
+        text,
+        count=1,
+    )
+    if n:
+        return replaced
+    line = ""
+    if product:
+        from app.services.cold_message_bank import _valor_one_liner
+
+        line = (
+            _valor_one_liner(
+                product,
+                product_name=name,
+                market="b2b",
+                channel="whatsapp",
+                explain_more=False,
+                seed=name,
+            )
+            or ""
+        ).strip()
+    if not line or mention_count(line, [name]) < 1:
+        if line and not re.search(rf"(?i)\b{re.escape(name)}\b", line):
+            lead = line[0].lower() + line[1:] if line and line[0].isupper() else line
+            line = f"Con {name}, {lead}".strip()
+        elif not line:
+            line = f"Con {name}, podemos ver si encaja en una reunión breve."
+    if not line.endswith((".", "!", "?")):
+        line = f"{line}."
+    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    insert_at = max(len(paras) - 1, 1) if len(paras) >= 2 else len(paras)
+    paras.insert(insert_at, line)
+    return "\n\n".join(paras)
+
+
 def generate_sdr_playbook_touch(
     *,
     channel: Channel,
