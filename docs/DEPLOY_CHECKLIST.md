@@ -77,6 +77,16 @@ NEXUS_JWT_SECRET=<string-largo-aleatorio>
 
 Tiempo objetivo: **≤ 90 min** desde cero hasta los 3 flujos E2E verdes.
 
+## Deploy de código (3-2-1)
+
+Antes de probar esto en prod con clientes:
+
+1. `.\scripts\deploy-321.ps1` en local (blindaje).
+2. `git push origin main` → CI verde.
+3. Vercel + Railway auto (o `.\scripts\deploy-321.ps1 -Deploy` si falló el hook).
+
+Detalle: `docs/nexus-blindaje/DEPLOY-3-2-1.md`
+
 ## Referencias
 
 - Deploy: `docs/PRODUCTION.md`

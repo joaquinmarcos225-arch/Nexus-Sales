@@ -31,6 +31,8 @@ chmod +x scripts/run-blindaje.sh
 
 Si algo falla, **exit distinto de cero** — no mergear / no deployar hasta arreglar o ampliar el paquete con cuidado.
 
+**Regla del equipo:** si el blindaje falla, se arregla y se deja verde antes de seguir; los fixes entran al manifiesto cuando corresponda para que no vuelva a romper.
+
 ## Agregar tests al gate
 
 Editá `scripts/blindaje-tests.txt` (una ruta por línea, relativa a `backend/`). Corré blindaje y actualizá `BASELINE-SNAPSHOT.md` si cambia el conteo esperado.
@@ -39,6 +41,12 @@ Editá `scripts/blindaje-tests.txt` (una ruta por línea, relativa a `backend/`)
 
 Ver `BASELINE-SNAPSHOT.md` para el estado **antes** del harness y la checklist post-montaje.
 
-## Prod
+## Deploy prod (3-2-1)
 
-No hay deploy automático desde este script. Railway/prod solo cuando el equipo lo pida explícitamente.
+Rutina: **push `main` → blindaje verde (CI) → Vercel + Railway**.
+
+- Doc: [DEPLOY-3-2-1.md](./DEPLOY-3-2-1.md)
+- Local (portero antes de push): `.\scripts\deploy-321.ps1`
+- Emergencia: `.\scripts\deploy-321.ps1 -Deploy` (solo con blindaje OK)
+
+`run-blindaje` no despliega solo; `deploy-321` orquesta blindaje + opcional prod.
