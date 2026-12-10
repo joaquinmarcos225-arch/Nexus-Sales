@@ -148,6 +148,38 @@ def test_individual_whatsapp_only_does_not_force_linkedin():
     assert effective_channel_for_day(campaign, 4) == "whatsapp"
 
 
+def test_bootstrap_real_mode_wa_day1_does_not_require_gmail(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import multichannel_sequence as mseq
+
+    camp = SimpleNamespace(
+        id=1,
+        seller_id=14,
+        company_id=1,
+        allowed_channels=["whatsapp"],
+        sequence_plan={
+            "mode": "fixed",
+            "steps": [{"day": 1, "channel": "whatsapp"}],
+        },
+    )
+    monkeypatch.setattr(mseq.om, "is_real_mode", lambda: True)
+    monkeypatch.setattr(
+        "app.services.campaign_activation.seller_has_gmail",
+        lambda *a, **k: False,
+    )
+
+    class _Db:
+        def scalars(self, *a, **k):
+            return []
+
+    out = mseq.bootstrap_on_start(
+        _Db(), camp, channels_allowed=["whatsapp"], education_blob=""
+    )
+    assert out.get("deferred_assisted_kickoff") is True
+    assert int(out.get("errors") or 0) == 0
+
+
 def test_plan_email_day_remapped_when_email_not_allowed():
     campaign = SimpleNamespace(
         allowed_channels=["whatsapp", "linkedin"],

@@ -1096,8 +1096,8 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                             )
                         else:
                             hint = (
-                                "Cupo listo pero el día 1 no arrancó. "
-                                "Revisá Gmail/WhatsApp en Integraciones o reintentá Iniciar."
+                                f"Cupo listo pero el día 1 ({ch1}) no arrancó. "
+                                "Revisá WhatsApp/LinkedIn/Gmail en Integraciones o reintentá Iniciar."
                             )
                         mseq._append_log(campaign, hint, kind="sequence")
                     db.commit()

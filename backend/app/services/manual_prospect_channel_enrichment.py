@@ -169,11 +169,15 @@ def format_channel_find_summary(
             )
             bits.append("Gmail encontrado" if ok else "Gmail no encontrado")
         elif k == "phone":
+            from app.services.whatsapp_phone_validation import sanitize_whatsapp_mobile
+
+            # Solo móvil/WhatsApp cuenta: un fijo en filled NO es «WhatsApp encontrado».
             ok = bool(
-                sanitize_stored_phone(prospect.phone) or sanitize_stored_phone(prospect.whatsapp)
+                sanitize_whatsapp_mobile(prospect.phone)
+                or sanitize_whatsapp_mobile(prospect.whatsapp)
             )
             if not ok and k in filled:
-                ok = bool(sanitize_stored_phone(str(filled.get(k) or "")))
+                ok = bool(sanitize_whatsapp_mobile(str(filled.get(k) or "")))
             bits.append("WhatsApp encontrado" if ok else "WhatsApp no encontrado")
         elif k == "linkedin":
             ok = (k in filled) or is_personal_linkedin_url(prospect.linkedin_url)
@@ -820,10 +824,11 @@ def _try_prospeo_enrich(
         if mobile:
             _apply_phone(prospect, mobile)
             filled["phone"] = mobile
+            missing.discard("phone")
         elif landline:
+            # Fijo ≠ WhatsApp: guardar landline pero seguir buscando móvil.
             _apply_phone(prospect, landline, landline=landline)
-            filled["phone"] = landline
-        missing.discard("phone")
+            filled["landline"] = landline
 
     if filled:
         filled["source"] = "prospeo"

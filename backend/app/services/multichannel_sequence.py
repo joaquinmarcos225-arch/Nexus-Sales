@@ -278,20 +278,25 @@ def bootstrap_on_start(
     use_gmail = bool(campaign.seller_id) and seller_has_gmail(
         db, int(campaign.company_id), int(campaign.seller_id)
     )
-    if use_gmail or om.is_real_mode():
-        if not use_gmail and om.is_real_mode():
-            return {
-                "day1_sent": 0,
-                "drafts": 0,
-                "sent": 0,
-                "skipped": 0,
-                "errors": 1,
-                "error_messages": [
-                    "Conectá Gmail del vendedor asignado para enviar el primer contacto real."
-                ],
-                "used_gmail": False,
-            }
-        if use_gmail:
+    from app.services.campaign_sequence_channels import effective_channel_for_day
+
+    day1_ch = (effective_channel_for_day(campaign, 1) or "").strip().lower()
+    gmail_day1 = day1_ch == "email"
+
+    if om.is_real_mode():
+        if gmail_day1:
+            if not use_gmail:
+                return {
+                    "day1_sent": 0,
+                    "drafts": 0,
+                    "sent": 0,
+                    "skipped": 0,
+                    "errors": 1,
+                    "error_messages": [
+                        "Conectá Gmail del vendedor asignado para enviar el primer contacto real."
+                    ],
+                    "used_gmail": False,
+                }
             batch = int(os.getenv("NEXUS_INITIAL_OUTREACH_BATCH_SIZE", "500"))
             batch = max(1, min(batch, 500))
             out = process_campaign_initial_outreach(
@@ -299,6 +304,26 @@ def bootstrap_on_start(
             )
             out["used_gmail"] = True
             return out
+        # Día 1 WhatsApp / LinkedIn: lo hace kickoff_assisted_day1 (no exigir Gmail).
+        return {
+            "day1_sent": 0,
+            "drafts": 0,
+            "sent": 0,
+            "skipped": 0,
+            "errors": 0,
+            "error_messages": [],
+            "used_gmail": False,
+            "deferred_assisted_kickoff": True,
+        }
+
+    if use_gmail and gmail_day1:
+        batch = int(os.getenv("NEXUS_INITIAL_OUTREACH_BATCH_SIZE", "500"))
+        batch = max(1, min(batch, 500))
+        out = process_campaign_initial_outreach(
+            db, campaign, education_blob, max_batch=batch
+        )
+        out["used_gmail"] = True
+        return out
     now = datetime.now(UTC)
 
     from app.core import sequence_templates as _seqt

@@ -137,30 +137,63 @@ def kickoff_assisted_day1_for_prospect(
     }
     if actor is None:
         out["error"] = "Sin vendedor asignado."
+        out["skipped"] = True
         return out
     if getattr(prospect, "sequence_paused", False):
         out["skipped"] = True
+        out["error"] = "Prospecto con secuencia pausada."
         return out
     if (prospect.status or "") in _TERMINAL:
         out["skipped"] = True
+        out["error"] = f"Prospecto en estado terminal ({prospect.status})."
         return out
 
     if product is None and campaign.product_id:
         product = db.get(Product, int(campaign.product_id))
 
+    # Campaña ICP: arrancar como post-claim (igual que kickoff individual).
+    # El gate manual «Tomado» / readiness bloqueaba el día 1 en silencio agregado.
     try:
-        if prospect.sequence_started_at is None:
+        from datetime import UTC, datetime
+
+        from app.models.enums import ProspectOwnershipStatus
+
+        if not getattr(prospect, "owner_user_id", None):
+            prospect.owner_user_id = int(actor.id)
+            prospect.claimed_at = datetime.now(UTC)
+        owner_id = int(getattr(prospect, "owner_user_id", None) or 0)
+        if owner_id == int(actor.id):
+            own_st = (getattr(prospect, "ownership_status", None) or "").strip()
+            if own_st not in (
+                ProspectOwnershipStatus.tomado.value,
+                ProspectOwnershipStatus.en_secuencia.value,
+            ):
+                try:
+                    prospect.ownership_status = ProspectOwnershipStatus.tomado.value
+                except Exception:  # noqa: BLE001
+                    pass
+        need_scaffold = prospect.sequence_started_at is None or not (
+            getattr(prospect, "sequence_playbook_draft", None) or ""
+        ).strip()
+        if need_scaffold:
             seq.bootstrap_sequence_scaffold_fast(
                 db,
                 prospect=prospect,
                 campaign=campaign,
                 product=product,
             )
-            seq.start_prospect_sequence(db, user=actor, prospect=prospect)
+        if prospect.sequence_started_at is None:
+            seq.start_prospect_sequence(
+                db,
+                user=actor,
+                prospect=prospect,
+                continuation_after_claim=True,
+            )
             db.refresh(prospect)
     except Exception as exc:  # noqa: BLE001
         detail = getattr(exc, "detail", None) or str(exc)
         out["error"] = str(detail)[:400]
+        out["skipped"] = True
         return out
 
     planned = list(seq._planned_days(prospect, campaign)) or [1]
@@ -169,20 +202,41 @@ def kickoff_assisted_day1_for_prospect(
     for day in planned:
         day_i = int(day)
         if day_i in done:
-            continue
+            # Día 1 omitido / falso completo → reintentar kickoff real del canal del plan.
+            if day_i == 1:
+                entry = seq._touch_log(prospect).get(str(day_i), {})
+                status = entry.get("status")
+                if status == seq.TOUCH_OMITIDO or seq._touch_entry_lacks_real_delivery_meta(
+                    prospect, day_i, entry
+                ):
+                    seq._reset_touch_for_retry(prospect, day_i)
+                    done = seq._completed_days(prospect, campaign)
+                else:
+                    continue
+            else:
+                continue
         channel = _day_channel(campaign, day_i)
         out["channel"] = channel
 
-        # Foco D: no adelantar días futuros del playbook en el kickoff.
-        # Tras omitir día 1 (sin dato), el día 4/7 queda para el scheduler.
-        if not is_touch_calendar_due(prospect.sequence_started_at, day_i):
+        # Día 1 del kickoff siempre se intenta ya (primer toque al iniciar).
+        # Foco D solo para días futuros: no adelantar 4/7/… desde el kickoff.
+        if day_i != 1 and not is_touch_calendar_due(prospect.sequence_started_at, day_i):
             next_at, _ = seq.compute_next_touch(prospect, campaign)
             prospect.next_touch_at = next_at
             db.flush()
             out["waiting_calendar"] = True
             out["next_day"] = day_i
-            if out["omitted_days"] and not out["started"]:
-                out["skipped"] = True
+            out["skipped"] = True
+            if out["omitted_days"] and not out.get("error"):
+                out["error"] = (
+                    f"Día 1 omitido por falta de dato; el día {day_i} queda "
+                    "para el calendario de la secuencia."
+                )
+            elif not out.get("error"):
+                out["error"] = (
+                    f"El toque del día {day_i} queda programado según el calendario "
+                    "de la secuencia (no se adelanta desde el kickoff)."
+                )
             return out
 
         if channel == "linkedin" and day_i == 1:
@@ -208,6 +262,34 @@ def kickoff_assisted_day1_for_prospect(
             out["held"] = True
             out["block"] = block
             return out
+
+        # Día 1: si falta el dato del canal, enriquecer YA (evita omitir por carrera
+        # con el job de enrich / fijo confundido con WhatsApp).
+        if day_i == 1 and channel and not seq._channel_ready(prospect, channel):
+            try:
+                from app.services.manual_prospect_channel_enrichment import (
+                    enrich_missing_channels,
+                )
+
+                needed = {"phone"} if channel == "whatsapp" else {channel}
+                enrich_missing_channels(
+                    db,
+                    prospect,
+                    needed_channels=needed,
+                    sequence_plan=getattr(campaign, "sequence_plan", None),
+                    campaign=campaign,
+                    force_mobile=(channel == "whatsapp"),
+                    first_touch_only=True,
+                )
+                db.flush()
+                db.refresh(prospect)
+            except Exception as enrich_exc:  # noqa: BLE001
+                _logger.info(
+                    "assisted day1 pre-enrich skipped campaign=%s prospect=%s: %s",
+                    campaign.id,
+                    prospect.id,
+                    str(enrich_exc)[:200],
+                )
 
         try:
             result = seq.execute_sequence_touch(
@@ -295,6 +377,17 @@ def kickoff_assisted_day1_for_prospect(
             "Sin canales disponibles para este prospecto "
             f"(días omitidos: {', '.join(str(d) for d in out['omitted_days'])})."
         )
+    elif (
+        not out["started"]
+        and not out["held"]
+        and not out.get("queued_linkedin")
+        and not out.get("queued_whatsapp")
+    ):
+        out["skipped"] = True
+        out["error"] = (
+            "No se pudo ejecutar el primer toque (secuencia sin entrega ni cola). "
+            "Revisá Integraciones o reintentá Iniciar."
+        )
     return out
 
 
@@ -347,6 +440,37 @@ def kickoff_assisted_day1_for_prospects(
             .limit(max(1, min(max_batch, 200)))
         ).all()
 
+    if not rows:
+        total_n = len(
+            db.scalars(
+                select(Prospect.id).where(Prospect.campaign_id == campaign.id)
+            ).all()
+        )
+        if total_n > 0:
+            out["errors"].append(
+                {
+                    "detail": (
+                        f"Hay {total_n} prospecto(s) en la campaña pero ninguno elegible "
+                        "para día 1 (estado terminal o filtro). Revisá el estado del prospecto."
+                    )
+                }
+            )
+        else:
+            out["errors"].append(
+                {
+                    "detail": (
+                        "No hay prospectos persistidos en la campaña para arrancar el día 1. "
+                        "Reintentá Iniciar o esperá a que termine la importación."
+                    )
+                }
+            )
+        _logger.warning(
+            "assisted day1 kickoff empty rows campaign=%s total=%s",
+            campaign.id,
+            total_n,
+        )
+        return out
+
     held_block: dict[str, Any] | None = None
     held_count = 0
     for prospect in rows:
@@ -363,11 +487,6 @@ def kickoff_assisted_day1_for_prospects(
             if held_block is None and result.get("block"):
                 held_block = dict(result["block"])
             continue
-        if result.get("error") and not result.get("started") and not result.get("skipped"):
-            out["errors"].append(
-                {"prospect_id": prospect.id, "detail": result["error"]}
-            )
-            continue
         if result.get("omitted_days"):
             out["omitted_to_next"] += len(result["omitted_days"])
         if (
@@ -381,6 +500,10 @@ def kickoff_assisted_day1_for_prospects(
             if result.get("queued_whatsapp"):
                 out["queued_whatsapp"] += 1
             continue
+        if result.get("error") and not result.get("started"):
+            out["errors"].append(
+                {"prospect_id": prospect.id, "detail": result["error"]}
+            )
         if result.get("skipped") and not result.get("started"):
             out["skipped"] += 1
             continue
