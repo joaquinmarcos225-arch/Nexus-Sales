@@ -123,9 +123,14 @@ def mark_session_needs_qr_reconnect(
     row: WhatsappMeowSession,
     exc: Exception | str,
     *,
-    disconnect_engine: bool = True,
+    disconnect_engine: bool = False,
 ) -> None:
-    """Marca la sesión como reconectar QR (ORM + commit durable + disconnect Go)."""
+    """Marca la sesión como reconectar QR (ORM + commit durable).
+
+    Por defecto NO desconecta el motor Go: un ``engine.disconnect`` al fallar un
+    send/validación del día 1 mataba el vínculo del celu justo al iniciar la
+    secuencia. Solo desconectar el motor si el caller lo pide explícito.
+    """
     err = exc if isinstance(exc, Exception) else RuntimeError(str(exc))
     apply_sync_failure(row, err)
     if disconnect_engine:

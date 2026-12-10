@@ -1206,22 +1206,23 @@ def deliver_sequence_whatsapp_touch_native(
         raise
     except Exception as exc:  # noqa: BLE001
         from app.services.whatsapp_meow_reconcile import (
-            apply_sync_failure,
             meow_needs_qr_reconnect,
             reconnect_detail_for_engine_error,
         )
 
         if meow_needs_qr_reconnect(exc):
-            from app.services.whatsapp_meow_reconcile import mark_session_needs_qr_reconnect
-
-            mark_session_needs_qr_reconnect(session, exc)
-            db.flush()
+            # No tocar status de la sesión: disconnect/DB acá sacaba el WA al iniciar.
             raise HTTPException(
                 status_code=409,
                 detail=reconnect_detail_for_engine_error(exc),
             ) from exc
-        apply_sync_failure(session, exc)
-        db.flush()
+        import logging as _logging
+
+        _logging.getLogger(__name__).info(
+            "meow pre-send sync soft-fail session=%s: %s",
+            getattr(session, "session_uuid", None),
+            str(exc)[:200],
+        )
 
     if int(user.id) != seller_id and int(prospect.owner_user_id or 0) != int(user.id):
         raise HTTPException(

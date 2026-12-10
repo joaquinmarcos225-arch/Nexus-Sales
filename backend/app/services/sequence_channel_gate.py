@@ -109,14 +109,25 @@ def seller_channel_block(
         try:
             from app.models.whatsapp_meow import WhatsappMeowSession
 
+            # Preferir una sesión connected (no la más nueva si esa está caída).
             meow = db.scalars(
                 select(WhatsappMeowSession)
                 .where(
                     WhatsappMeowSession.company_id == company_id,
                     WhatsappMeowSession.user_id == seller_id,
+                    WhatsappMeowSession.status == "connected",
                 )
                 .order_by(WhatsappMeowSession.id.desc())
             ).first()
+            if meow is None:
+                meow = db.scalars(
+                    select(WhatsappMeowSession)
+                    .where(
+                        WhatsappMeowSession.company_id == company_id,
+                        WhatsappMeowSession.user_id == seller_id,
+                    )
+                    .order_by(WhatsappMeowSession.id.desc())
+                ).first()
             meow_status = (meow.status if meow else "") or ""
             meow_status = meow_status.strip().lower()
             if meow is not None and meow_status in (

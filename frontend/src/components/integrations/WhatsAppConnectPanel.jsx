@@ -248,8 +248,7 @@ export function WhatsAppConnectPanel({ companyId, userId }) {
         <div>
           <h2 className="text-sm font-semibold text-nx-ink">WhatsApp (tu número)</h2>
           <p className="mt-1 text-xs text-nx-muted">
-            Vinculá uno o más números con QR. Sesiones aisladas por usuario. Basado en WhatsApp Web
-            (whatsmeow) — no es la API oficial de Meta; hay riesgo de límites o suspensión.
+            Vinculá tu número con QR para enviar WhatsApp desde Nexus.
           </p>
         </div>
         <button

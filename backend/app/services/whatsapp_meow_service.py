@@ -259,6 +259,21 @@ def create_pairing_session(
 
     assert_pairing_engine_allowed()
 
+    # Si ya hay sesión conectada, no crear otra (otro QR suele tumbar el vínculo anterior).
+    already = db.scalars(
+        select(WhatsappMeowSession)
+        .where(
+            WhatsappMeowSession.company_id == company_id,
+            WhatsappMeowSession.user_id == user_id,
+            WhatsappMeowSession.status == "connected",
+        )
+        .order_by(WhatsappMeowSession.id.desc())
+    ).first()
+    if already is not None:
+        if label and not (already.label or "").strip():
+            already.label = (label or "").strip() or None
+        return already
+
     existing = find_active_pairing_session(db, company_id=company_id, user_id=user_id)
     if existing is not None:
         if label and not (existing.label or "").strip():
@@ -415,32 +430,14 @@ def _deliver_outbound_row(
     except Exception as exc:
         msg_row.status = "failed"
         msg_row.error = str(exc)
-        from app.services.whatsapp_meow_reconcile import (
-            mark_session_needs_qr_reconnect,
-            meow_needs_qr_reconnect,
-        )
-
-        if meow_needs_qr_reconnect(exc):
-            mark_session_needs_qr_reconnect(row, exc)
-        else:
-            from app.services.whatsapp_meow_reconcile import apply_sync_failure
-
-            apply_sync_failure(row, exc)
-        db.flush()
+        # Fallo de send: no marcar la sesión disconnected ni desvincular el QR.
         logger.warning("whatsapp meow send failed session=%s: %s", row.session_uuid, exc)
+        db.flush()
         return msg_row
 
     if result.status != "sent":
         msg_row.status = "failed"
         msg_row.error = result.error or "send not confirmed"
-        err = msg_row.error or ""
-        from app.services.whatsapp_meow_reconcile import (
-            mark_session_needs_qr_reconnect,
-            meow_needs_qr_reconnect,
-        )
-
-        if meow_needs_qr_reconnect(err):
-            mark_session_needs_qr_reconnect(row, RuntimeError(err))
     else:
         msg_row.status = "sent"
         msg_row.whatsapp_msg_id = result.whatsapp_msg_id or None
