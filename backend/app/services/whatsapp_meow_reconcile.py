@@ -10,9 +10,31 @@ from app.models.whatsapp_meow import WhatsappMeowSession
 _logger = logging.getLogger(__name__)
 
 
+def meow_is_recipient_unreachable(exc: Exception | str) -> bool:
+    """True si el fallo es del número destino (no de la sesión QR del vendedor)."""
+    text = str(exc).lower()
+    return any(
+        token in text
+        for token in (
+            "not on whatsapp",
+            "no lid found",
+            "recipient is not",
+            "no whatsapp user",
+            # Mensaje humano: "El número {digits} no tiene WhatsApp…"
+            "no tiene whatsapp",
+            "no se puede contactar por wa",
+            "prospeo/dato inválido",
+            "prospeo/dato invalido",
+        )
+    )
+
+
 def classify_engine_error(exc: Exception | str) -> str:
     """Retorna ``definitive`` o ``transient``."""
     text = str(exc).lower()
+    # Destino sin WhatsApp: NO es caída de sesión del vendedor.
+    if meow_is_recipient_unreachable(text):
+        return "transient"
     if "403" in text or "forbidden" in text or "tenant mismatch" in text:
         return "definitive"
     if "404" in text or "not found" in text or "session not found" in text:
@@ -47,6 +69,8 @@ def classify_engine_error(exc: Exception | str) -> str:
 
 def meow_needs_qr_reconnect(exc: Exception | str) -> bool:
     text = str(exc).lower()
+    if meow_is_recipient_unreachable(text):
+        return False
     # Mensaje amigable ya persistido en last_error (post apply_sync_failure).
     if (
         "escaneá el qr" in text
@@ -58,6 +82,19 @@ def meow_needs_qr_reconnect(exc: Exception | str) -> bool:
     ):
         return True
     return classify_engine_error(exc) == "definitive"
+
+
+def recipient_unreachable_detail(exc: Exception | str, *, digits: str | None = None) -> str:
+    num = (digits or "").strip()
+    if num:
+        return (
+            f"El número {num} no tiene WhatsApp (Prospeo/dato inválido). "
+            "Tu sesión sigue conectada; este prospecto no se puede contactar por WA."
+        )
+    return (
+        "Ese número no tiene WhatsApp. "
+        "Tu sesión sigue conectada; este prospecto no se puede contactar por WA."
+    )
 
 
 def reconnect_detail_for_engine_error(exc: Exception | str) -> str:
@@ -75,6 +112,9 @@ def reconnect_detail_for_engine_error(exc: Exception | str) -> str:
 
 def apply_sync_failure(row: WhatsappMeowSession, exc: Exception) -> None:
     """Actualiza fila cuando no se pudo sincronizar con Go (sin borrar credenciales en Go)."""
+    # Destino sin WhatsApp: la sesión del vendedor sigue viva. Nunca tocar status.
+    if meow_is_recipient_unreachable(exc):
+        return
     kind = classify_engine_error(exc)
     now = datetime.now(UTC)
     msg = str(exc).strip()[:500] or "Error de sincronización con motor WhatsApp"
@@ -132,6 +172,8 @@ def mark_session_needs_qr_reconnect(
     secuencia. Solo desconectar el motor si el caller lo pide explícito.
     """
     err = exc if isinstance(exc, Exception) else RuntimeError(str(exc))
+    if meow_is_recipient_unreachable(err):
+        return
     apply_sync_failure(row, err)
     if disconnect_engine:
         try:

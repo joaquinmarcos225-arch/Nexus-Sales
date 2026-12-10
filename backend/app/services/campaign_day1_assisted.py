@@ -344,10 +344,26 @@ def kickoff_assisted_day1_for_prospect(
             if (channel or "") == "whatsapp":
                 try:
                     from app.services.whatsapp_meow_reconcile import (
+                        meow_is_recipient_unreachable,
                         meow_needs_qr_reconnect,
                         reconnect_detail_for_engine_error,
                     )
 
+                    if meow_is_recipient_unreachable(detail_s):
+                        # Número destino sin WA: omitir toque, NO bloquear la sesión.
+                        try:
+                            seq._auto_omit_sequence_touch(
+                                db,
+                                prospect=prospect,
+                                day=day_i,
+                                reason="whatsapp_numero_sin_cuenta",
+                            )
+                            out["omitted_days"].append(day_i)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        out["skipped"] = True
+                        out["error"] = detail_s[:400]
+                        return out
                     meow_reconnect = meow_needs_qr_reconnect(detail_s)
                     if meow_reconnect:
                         detail_s = reconnect_detail_for_engine_error(detail_s)

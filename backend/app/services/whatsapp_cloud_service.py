@@ -90,6 +90,10 @@ def normalize_whatsapp_digits(phone: str | None, whatsapp: str | None) -> str | 
     if digits.startswith("0") and len(digits) >= 10:
         digits = "54" + digits.lstrip("0")
     digits = normalize_local_ar_to_e164(digits)
+    # MX: WhatsApp / whatsmeow suelen exigir el "1" de móvil (52 + 1 + 10 dígitos).
+    # Prospeo a menudo trae 52XXXXXXXXXX (12) sin el 1 → "no LID / not on WhatsApp".
+    if re.match(r"^52(?!1)\d{10}$", digits):
+        digits = "521" + digits[2:]
     if not is_whatsapp_mobile_digits(digits):
         return None
     return digits
@@ -105,6 +109,12 @@ def meta_api_recipient_candidates(phone: str | None, whatsapp: str | None) -> li
     for value in (primary, digits):
         if value and value not in candidates:
             candidates.append(value)
+    # MX: 521XXXXXXXXXX ↔ 52XXXXXXXXXX (por si el destino está registrado sin el 1).
+    mx = re.match(r"^52(1?)(\d{10})$", digits)
+    if mx:
+        alt = f"52{mx.group(2)}" if mx.group(1) else f"521{mx.group(2)}"
+        if alt not in candidates:
+            candidates.append(alt)
     # +54 9 11 XXXXXXXX → también 54 11 XXXXXXXX (sin 9 ni 15)
     m = re.match(r"^54911(\d{8})$", digits)
     if m:

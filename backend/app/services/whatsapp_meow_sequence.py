@@ -710,6 +710,31 @@ def _record_sequence_outbound_history(
     return msg
 
 
+def _raise_if_meow_send_failed(meow_msg: WhatsappMeowMessage, *, to_digits: str) -> None:
+    """Traduce fallo de send: destino sin WA ≠ sesión QR caída."""
+    if (meow_msg.status or "").strip().lower() == "sent":
+        return
+    err = meow_msg.error or "WhatsApp nativo no confirmó el envío."
+    from app.services.whatsapp_meow_reconcile import (
+        meow_is_recipient_unreachable,
+        meow_needs_qr_reconnect,
+        recipient_unreachable_detail,
+        reconnect_detail_for_engine_error,
+    )
+
+    if meow_is_recipient_unreachable(err):
+        raise HTTPException(
+            status_code=400,
+            detail=recipient_unreachable_detail(err, digits=to_digits),
+        )
+    if meow_needs_qr_reconnect(err):
+        raise HTTPException(
+            status_code=409,
+            detail=reconnect_detail_for_engine_error(err),
+        )
+    raise HTTPException(status_code=502, detail=err)
+
+
 def meow_sequence_touch_idempotency_key(
     prospect: Prospect, *, day: int, to_digits: str, campaign_id: int | None = None
 ) -> str:
@@ -775,6 +800,64 @@ def _can_legitimately_reuse_meow_row(
 def _digits_to_jid(digits: str) -> str:
     d = "".join(ch for ch in digits if ch.isdigit())
     return f"{d}@s.whatsapp.net"
+
+
+def _meow_to_digit_candidates(digits: str) -> list[str]:
+    """Orden de intento: preferir MX 521…; si falla, variante sin el 1."""
+    import re
+
+    d = "".join(ch for ch in str(digits or "") if ch.isdigit())
+    if not d:
+        return []
+    out = [d]
+    mx = re.match(r"^52(1?)(\d{10})$", d)
+    if mx:
+        alt = f"52{mx.group(2)}" if mx.group(1) else f"521{mx.group(2)}"
+        if alt not in out:
+            if mx.group(1):
+                out.append(alt)
+            else:
+                out = [alt, d]
+    return out
+
+
+def _send_meow_text_trying_recipients(
+    db: Session,
+    *,
+    session: WhatsappMeowSession,
+    to_digits: str,
+    body: str,
+    idempotency_key: str,
+) -> tuple[Any, str]:
+    """Envía por Meow; si el destino no tiene WA, prueba variante MX 52↔521 una vez."""
+    from app.services.whatsapp_meow_reconcile import meow_is_recipient_unreachable
+
+    candidates = _meow_to_digit_candidates(to_digits)
+    last_msg = None
+    for i, dig in enumerate(candidates):
+        key = idempotency_key if i == 0 else f"{idempotency_key}-alt{i}"
+        meow_msg = send_text_message(
+            db,
+            row=session,
+            to=_digits_to_jid(dig),
+            body=body,
+            idempotency_key=key,
+        )
+        last_msg = meow_msg
+        if (meow_msg.status or "").strip().lower() == "sent":
+            return meow_msg, dig
+        err = meow_msg.error or ""
+        if meow_is_recipient_unreachable(err) and i + 1 < len(candidates):
+            logger.info(
+                "meow recipient unreachable digits=%s; retrying alt=%s",
+                dig,
+                candidates[i + 1],
+            )
+            continue
+        _raise_if_meow_send_failed(meow_msg, to_digits=dig)
+    if last_msg is not None:
+        _raise_if_meow_send_failed(last_msg, to_digits=to_digits)
+    raise HTTPException(status_code=502, detail="WhatsApp nativo no confirmó el envío.")
 
 
 def seller_connected_meow_session(
@@ -921,30 +1004,14 @@ def _deliver_one_sequence_bubble(
             effective_key,
         )
 
-    meow_msg = send_text_message(
+    meow_msg, used_digits = _send_meow_text_trying_recipients(
         db,
-        row=session,
-        to=_digits_to_jid(to_digits),
+        session=session,
+        to_digits=to_digits,
         body=bubble,
         idempotency_key=effective_key,
     )
-    if meow_msg.status != "sent":
-        err = meow_msg.error or "WhatsApp nativo no confirmó el envío."
-        from app.services.whatsapp_meow_reconcile import (
-            meow_needs_qr_reconnect,
-            reconnect_detail_for_engine_error,
-        )
-
-        if meow_needs_qr_reconnect(err):
-            raise HTTPException(
-                status_code=409,
-                detail=reconnect_detail_for_engine_error(err),
-            )
-        raise HTTPException(
-            status_code=502,
-            detail=err,
-        )
-    expected_peer = _digits_to_jid(to_digits)
+    expected_peer = _digits_to_jid(used_digits)
     if _normalize_meow_peer(meow_msg.peer) != _normalize_meow_peer(expected_peer):
         raise HTTPException(
             status_code=502,
@@ -1392,30 +1459,14 @@ def deliver_sequence_whatsapp_touch_native(
             text,
             set_typing=lambda state: set_chat_presence(row=session, to=to_jid, state=state),
         )
-    meow_msg = send_text_message(
+    meow_msg, used_digits = _send_meow_text_trying_recipients(
         db,
-        row=session,
-        to=to_jid,
+        session=session,
+        to_digits=to_digits,
         body=text,
         idempotency_key=effective_key,
     )
-    if meow_msg.status != "sent":
-        err = meow_msg.error or "WhatsApp nativo no confirmó el envío."
-        from app.services.whatsapp_meow_reconcile import (
-            meow_needs_qr_reconnect,
-            reconnect_detail_for_engine_error,
-        )
-
-        if meow_needs_qr_reconnect(err):
-            raise HTTPException(
-                status_code=409,
-                detail=reconnect_detail_for_engine_error(err),
-            )
-        raise HTTPException(
-            status_code=502,
-            detail=err,
-        )
-    expected_peer = _digits_to_jid(to_digits)
+    expected_peer = _digits_to_jid(used_digits)
     if _normalize_meow_peer(meow_msg.peer) != _normalize_meow_peer(expected_peer):
         raise HTTPException(
             status_code=502,
@@ -1441,7 +1492,7 @@ def deliver_sequence_whatsapp_touch_native(
         prospect_id=int(prospect.id),
         campaign_id=int(campaign.id),
         outreach_message_id=int(msg.id),
-        destination_digits=to_digits,
+        destination_digits=used_digits,
         dest_country=str(gate.get("country") or "")[:2] or None,
         category="marketing",
         provider="meow",

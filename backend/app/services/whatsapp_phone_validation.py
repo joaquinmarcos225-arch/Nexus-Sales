@@ -26,7 +26,8 @@ _AR_LOCAL_MOBILE = re.compile(r"^(?:9\d{10}|11\d{8}|15\d{8})$")
 _INTL_MOBILE = (
     re.compile(r"^1\d{10}$"),  # US/CA
     re.compile(r"^55\d{10,11}$"),  # BR
-    re.compile(r"^52\d{10}$"),  # MX
+    re.compile(r"^521\d{10}$"),  # MX móvil (con 1)
+    re.compile(r"^52\d{10}$"),  # MX 12 dígitos (se normaliza a 521…)
     re.compile(r"^56\d{9}$"),  # CL
     re.compile(r"^57\d{10}$"),  # CO
     re.compile(r"^51\d{9}$"),  # PE

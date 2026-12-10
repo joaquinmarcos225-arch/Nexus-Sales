@@ -21,6 +21,110 @@ def test_device_jid_error_is_definitive_reconnect():
     assert "QR" in detail
 
 
+def test_mx_prospeo_digits_get_mobile_1():
+    from app.services.whatsapp_cloud_service import normalize_whatsapp_digits
+    from app.services.whatsapp_meow_sequence import _meow_to_digit_candidates
+
+    # Prospeo MX sin el 1 → WhatsApp espera 521…
+    assert normalize_whatsapp_digits("525541430842", None) == "5215541430842"
+    cands = _meow_to_digit_candidates("5215541430842")
+    assert cands[0] == "5215541430842"
+    assert "525541430842" in cands
+
+
+def test_recipient_no_lid_is_not_session_reconnect():
+    from app.services.whatsapp_meow_reconcile import (
+        meow_is_recipient_unreachable,
+        recipient_unreachable_detail,
+    )
+
+    err = 'whatsapp meow 400: {"error":"no LID found for 525541430842 (not on WhatsApp)"}'
+    assert meow_is_recipient_unreachable(err) is True
+    assert meow_needs_qr_reconnect(err) is False
+    # No puede caer en el catch-all "whatsapp meow 400" → definitive.
+    assert classify_engine_error(err) == "transient"
+    detail = recipient_unreachable_detail(err, digits="525541430842")
+    assert "no tiene WhatsApp" in detail
+    assert "sigue conectada" in detail
+
+
+def test_apply_sync_keeps_connected_on_recipient_error():
+    err = RuntimeError(
+        'whatsapp meow 400: {"error":"no LID found for 525541430842 (not on WhatsApp)"}'
+    )
+    row = SimpleNamespace(
+        status="connected",
+        last_error=None,
+        disconnected_at=None,
+    )
+    apply_sync_failure(row, err)
+    assert row.status == "connected"
+    assert row.last_error is None
+    assert row.disconnected_at is None
+
+
+def test_raise_if_meow_send_failed_recipient_is_400_not_409():
+    from app.services.whatsapp_meow_sequence import _raise_if_meow_send_failed
+
+    meow_msg = SimpleNamespace(
+        status="failed",
+        error='whatsapp meow 400: {"error":"no LID found for 525541430842 (not on WhatsApp)"}',
+    )
+    try:
+        _raise_if_meow_send_failed(meow_msg, to_digits="525541430842")
+        assert False, "expected HTTPException"
+    except HTTPException as exc:
+        assert exc.status_code == 400
+        assert "no tiene WhatsApp" in str(exc.detail)
+        assert "QR" not in str(exc.detail)
+
+
+def test_day1_omits_on_recipient_unreachable_without_hold():
+    from app.services import campaign_day1_assisted as day1
+
+    campaign = SimpleNamespace(id=37, seller_id=6, product_id=None, playbook=None)
+    prospect = SimpleNamespace(
+        id=192,
+        status="active",
+        sequence_started_at="2026-11-16T12:00:00+00:00",
+        sequence_paused=False,
+        linkedin_assist_status=None,
+        whatsapp_assist_status=None,
+        next_touch_at=None,
+    )
+    actor = SimpleNamespace(id=6)
+
+    with (
+        patch.object(day1, "seller_channel_block", return_value=None),
+        patch.object(day1, "_day_channel", return_value="whatsapp"),
+        patch.object(day1, "is_touch_calendar_due", return_value=True),
+        patch.object(day1, "_whatsapp_day_already_queued", return_value=False),
+        patch.object(day1, "_linkedin_day1_already_queued", return_value=False),
+        patch.object(day1.seq, "_planned_days", return_value=[1]),
+        patch.object(day1.seq, "_completed_days", return_value=set()),
+        patch.object(
+            day1.seq,
+            "execute_sequence_touch",
+            side_effect=HTTPException(
+                status_code=400,
+                detail="El número 525541430842 no tiene WhatsApp (Prospeo/dato inválido). Tu sesión sigue conectada; este prospecto no se puede contactar por WA.",
+            ),
+        ),
+        patch.object(day1.seq, "_auto_omit_sequence_touch", return_value={"omitted": True}) as omit,
+    ):
+        out = day1.kickoff_assisted_day1_for_prospect(
+            MagicMock(),
+            campaign,
+            prospect,
+            actor=actor,
+            product=None,
+        )
+    assert out.get("held") is not True
+    assert out.get("skipped") is True
+    assert "no tiene WhatsApp" in (out.get("error") or "")
+    omit.assert_called_once()
+
+
 def test_apply_sync_marks_connected_session_disconnected():
     row = SimpleNamespace(
         status="connected",
