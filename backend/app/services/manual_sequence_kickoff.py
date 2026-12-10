@@ -617,6 +617,13 @@ def kickoff_individual_sequence_for_prospect(
         campaign=campaign,
         product=product,
     )
+    from app.services.linkedin_assisted_service import (
+        _purge_template_linkedin_touch_log,
+        purge_invalid_linkedin_assisted_draft,
+    )
+
+    purge_invalid_linkedin_assisted_draft(prospect)
+    _purge_template_linkedin_touch_log(db, prospect, campaign)
     db.refresh(prospect)
     operator = db.get(User, operator.id) or operator
     campaign = db.get(Campaign, campaign.id) or campaign

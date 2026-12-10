@@ -128,6 +128,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.get("/")
+def api_root() -> dict[str, str]:
+    """Raíz: el navegador no usa /api; la app va en 5173 y llama a /health, /docs, etc."""
+    return {
+        "status": "ok",
+        "service": "Nexus Sales API",
+        "health": "/health",
+        "docs": "/docs",
+    }
+
+
 _diag_logger = logging.getLogger("lead_sourcing.diag")
 
 

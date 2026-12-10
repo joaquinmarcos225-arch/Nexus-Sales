@@ -216,6 +216,8 @@ def inbound_wants_immediate_booking(text: str | None) -> bool:
     t = fold_accents(base)
     if not t:
         return False
+    if inbound_insists_info_before_meeting(text):
+        return False
     if any(
         x in t
         for x in (
@@ -313,6 +315,17 @@ def inbound_wants_immediate_booking(text: str | None) -> bool:
 
 def _apply_booking_priority_to_signals(text: str, sig: InboundSignals) -> InboundSignals:
     """Si hay booking inmediato y no rechazo duro, prioriza cierre de agenda sobre timing/postergación."""
+    if inbound_insists_info_before_meeting(text):
+        return InboundSignals(
+            objection_type=sig.objection_type or "send_info",
+            interest_level=merge_interest_level(sig.interest_level, "medium", "send_info"),
+            prospect_wants_meeting=False,
+            explicit_meeting_commitment=False,
+            asks_concrete_questions=True,
+            is_brushoff=False,
+            prospect_timing_hold=sig.prospect_timing_hold,
+            defer_resume_at_iso=sig.defer_resume_at_iso,
+        )
     if not inbound_wants_immediate_booking(text):
         return sig
     if sig.objection_type == "not_interested":
@@ -431,8 +444,16 @@ def build_signals_from_keywords(text: str, prior_interest: str | None) -> Inboun
     iq = pick_interest_from_keywords(text, prior_interest)
     if objection == "send_info":
         iq = merge_interest_level(iq, "medium", objection)
-    asks_q = "?" in text and len(text) > 15
+    from app.services.openai_service import inbound_text_needs_substantive_answer
+
+    asks_q = inbound_text_needs_substantive_answer(text) or ("?" in text and len(text) > 15)
+    if inbound_insists_info_before_meeting(text):
+        wants_meeting = False
+        if objection is None:
+            objection = "send_info"
     explicit = _explicit_meeting_commitment_heuristic(text)
+    if inbound_insists_info_before_meeting(text):
+        explicit = False
     defer_iso: str | None = None
     if timing_hold or objection == "timing":
         defer_iso = infer_defer_resume_utc(
@@ -1019,8 +1040,47 @@ def should_book_meeting_from_inbound(
     return False
 
 
+def inbound_insists_info_before_meeting(text: str | None) -> bool:
+    """
+    Pide entender el producto/tema antes de aceptar reunión.
+    No es pedido de agenda (aunque mencione «reunión» o «agendar»).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    from app.services.openai_service import inbound_text_needs_substantive_answer
+
+    if not inbound_text_needs_substantive_answer(raw):
+        return False
+    norm = fold_accents(normalize_inbound_text_for_classification(raw))
+    if re.search(
+        r"\b(antes|previo|previa)\b.{0,55}\b(reunion|llamada|call|demo|charla|agendar)\b",
+        norm,
+    ):
+        return True
+    if any(
+        p in norm
+        for p in (
+            "antes de decirte que si",
+            "antes de confirmar",
+            "saber de que se trata",
+            "saber de qué se trata",
+            "de que se trata antes",
+            "de qué se trata antes",
+            "no a la llamada",
+            "no a la reunion",
+        )
+    ):
+        return True
+    if re.search(r"\b(nono|no)\b.{0,40}\b(llamada|reunion|agendar)\b", norm):
+        return True
+    return False
+
+
 def inbound_requests_meeting_or_demo(text: str | None) -> bool:
     """El prospecto pide llamada, reunión, demo o coordinar horario (no solo curiosidad genérica)."""
+    if inbound_insists_info_before_meeting(text):
+        return False
     norm = fold_accents(normalize_inbound_text_for_classification(text or ""))
     if not norm:
         return False
@@ -1110,6 +1170,8 @@ def resolve_reply_objective(
     ) and not inbound_requests_meeting_or_demo(text):
         return "timing"
 
+    if inbound_insists_info_before_meeting(text):
+        return "informar"
     if inbound_has_explicit_meeting_slot(text):
         return "agendar"
     if inbound_requests_meeting_or_demo(text):

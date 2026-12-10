@@ -209,6 +209,10 @@ def build_sdr_playbook_fallback_json(
     prior_touches: list[dict[str, Any]] | None = None,
 ) -> str:
     """Fallback = mismo banco determinístico (sin inventar industria)."""
+    from app.services.openai_outbound_free import block_outbound_template_fallback
+
+    block_outbound_template_fallback(channel=channel)
+
     from app.services.cold_message_bank import first_touch_on_channel, render_cold_bank_touch
 
     campaign = campaign or {}

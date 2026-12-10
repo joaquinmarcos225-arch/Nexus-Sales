@@ -29,7 +29,8 @@ _OFFER_NOUN_RE = re.compile(
     r"plantillas?|flujos?|aprobaciones?|trazabilidad|ciclo|"
     r"outbound|prospecci[oó]n|entregas?|stock|inventario|automatizaci[oó]n|"
     r"plataforma|software|herramienta|gesti[oó]n\s+documental|"
-    r"identidad|resguardo|pendientes"
+    r"identidad|resguardo|pendientes|"
+    r"servicios?|soluci[oó]n|producto|propuesta|clientes?|marcas?|resultados?"
     r")\b"
 )
 
@@ -39,6 +40,7 @@ _PROBLEM_FRAME_RE = re.compile(
     r"desaf[ií]o|el problema|lo dif[ií]cil|cuesta|duele|"
     r"no est[aá] solamente|sino en todo lo que sucede|"
     r"sabemos que|entendemos que|conocemos que|"
+    r"sabemos lo valioso|"
     r"suele\s+(?:costar|pasar|haber)|muchas\s+veces\s+cuesta"
     r")\b"
 )

@@ -900,6 +900,8 @@ def _generate_reply_content(
     )
     if reply_objective == "rechazo" or response_class in ("no_interesado", "contactar_mas_adelante"):
         booking_priority = False
+    if ci.inbound_insists_info_before_meeting(norm_in or body):
+        booking_priority = False
     if meeting_booked:
         booking_priority = False
     timing_soft = (
@@ -1559,6 +1561,8 @@ def deliver_auto_reply_for_inbound(
         interest_level=sig.interest_level,
     )
     if reply_objective == "rechazo" or response_class in ("no_interesado", "contactar_mas_adelante"):
+        booking_priority = False
+    if ci.inbound_insists_info_before_meeting(norm_in or body):
         booking_priority = False
     if _prospect_has_meeting(db, prospect):
         booking_priority = False

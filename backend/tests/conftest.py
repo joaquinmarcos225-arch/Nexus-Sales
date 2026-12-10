@@ -34,6 +34,8 @@ def _no_real_paid_providers(monkeypatch):
     monkeypatch.setenv("NEXUS_SEND_WINDOW_ENABLED", "0")
     # El bloqueo por falta de pago depende de la fecha real; los tests que lo prueban lo reactivan.
     monkeypatch.setenv("NEXUS_CREDIT_BLOCK_FROM", "2999-01")
+    # Tests del banco cold / guards legacy (suite sin OPENAI_API_KEY).
+    monkeypatch.setenv("NEXUS_ALLOW_COLD_BANK", "1")
     # backend/.env local puede tener REAL_MODE o AUTO_SEND; la suite asume simulación salvo patch explícito.
     for key in (
         "NEXUS_REAL_MODE",

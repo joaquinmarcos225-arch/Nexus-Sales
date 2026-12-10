@@ -574,6 +574,7 @@ export function CampaignOutreachSection({
         queue && typeof queue === 'object'
           ? {
               tasks: Array.isArray(queue.tasks) ? queue.tasks : [],
+              days: Array.isArray(queue.days) ? queue.days : [],
               total_pending: liPending,
               invites_remaining: queue.invites_remaining ?? null,
               invites_limit: queue.invites_limit ?? null,
@@ -582,7 +583,7 @@ export function CampaignOutreachSection({
               hidden_by_cap: queue.hidden_by_cap ?? 0,
               pending_verify: Number(queue.pending_verify) || 0,
             }
-          : { tasks: [], total_pending: 0, pending_verify: 0 },
+          : { tasks: [], days: [], total_pending: 0, pending_verify: 0 },
       )
       setWaQueue(
         waQ && typeof waQ === 'object'

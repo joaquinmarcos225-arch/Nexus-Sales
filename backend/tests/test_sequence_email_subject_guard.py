@@ -63,3 +63,16 @@ def test_build_subject_includes_hook():
     subj = build_value_email_subject(product=_NEXUS, company="Acme", seed="x")
     assert subj
     assert len(subj) <= 72
+    assert "acme" not in subj.lower()
+    assert "×" not in subj
+
+
+def test_brand_x_company_is_weak():
+    assert is_weak_email_subject("CostGuard × Andes Retail")
+    assert is_weak_email_subject("Nexus Sales x Acme")
+
+
+def test_nexus_hook_can_be_impact_style():
+    hook = short_value_subject_hook(_NEXUS)
+    assert "automatiz" in hook.lower()
+    assert "andes" not in hook.lower()

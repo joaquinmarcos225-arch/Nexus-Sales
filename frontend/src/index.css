@@ -1144,3 +1144,5 @@ html.nx-route-enter #root {
     opacity: 0 !important;
   }
 }
+
+@import './styles/ui-v2.css';

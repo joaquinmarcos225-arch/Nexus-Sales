@@ -32,8 +32,14 @@ _VALUE_SIGNAL_RE = re.compile(
     r"automatiz|outbound|prospecci|ahorr|reduc|tarea|manual|"
     r"secuen|multicanal|pipeline|conversi|entreg|env[ií]o|"
     r"log[ií]stic|costo|eficienc|agend|whatsapp|linkedin|"
-    r"integr|orquest|centraliz|roi"
+    r"integr|orquest|centraliz|roi|simplific|aceler|digitaliz|"
+    r"medible|firmas?|contratos?|hasta el \d+%|\d+\s*%"
     r")\b"
+)
+
+# Marca × empresa / «Producto para Empresa» sin beneficio claro.
+_BRAND_X_COMPANY_RE = re.compile(
+    r"(?i)(?:^|\s)[\wÁÉÍÓÚÑ][\wÁÉÍÓÚÑ.\-]{0,40}\s*[×x]\s*[\wÁÉÍÓÚÑ]"
 )
 
 _HOOK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -46,9 +52,9 @@ _HOOK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)costo|ahorr|reduc\w*\s+gasto"), "Bajá costos operativos"),
 )
 
+# Sin «Marca × empresa» ni «gancho para {empresa}»: el impacto es el beneficio.
 _SUBJECT_SHAPES: tuple[str, ...] = (
     "{hook}",
-    "{hook} para {empresa}",
     "Propuesta breve: {hook}",
     "Idea: {hook}",
 )
@@ -68,33 +74,77 @@ def _product_blob(product: dict | None) -> str:
     return "\n".join(p for p in parts if p.strip())
 
 
+def _vos_imperative_from_vp(vp: str) -> str | None:
+    """Extrae un imperativo voseo corto desde la VP (cualquier vertical)."""
+    text = re.sub(r"\s+", " ", (vp or "").strip())
+    if not text:
+        return None
+
+    pct_hi = 0
+    for m in re.finditer(r"(?i)(\d+)\s*%", text):
+        pct_hi = max(pct_hi, int(m.group(1)))
+    verb = re.search(
+        r"(?i)\b(automatiz\w*|centraliz\w*|reduc\w*|aceler\w*|digitaliz\w*|"
+        r"simplific\w*|integr\w*|orquest\w*)\w*",
+        text,
+    )
+    if verb and pct_hi >= 50:
+        stem = verb.group(1).lower()
+        if stem.startswith("automatiz"):
+            return f"Automatizá tu outbound hasta el {pct_hi}%"
+        if stem.startswith("reduc"):
+            return f"Reducí costos hasta un {pct_hi}%"
+        if stem.startswith("centraliz"):
+            return f"Centralizá tu operación hasta el {pct_hi}%"
+
+    m = re.match(r"(?i)ayudamos a .+? a (.+?)(?:\.|,|;|$)", text)
+    if m:
+        tail = m.group(1).strip()
+        tail = re.sub(r"(?i)^llegar\b", "Llegá", tail)
+        tail = re.sub(r"(?i)^centralizar\b", "Centralizá", tail)
+        tail = re.sub(r"(?i)^automatizar\b", "Automatizá", tail)
+        tail = re.sub(r"(?i)^reducir\b", "Reducí", tail)
+        tail = re.sub(r"(?i)^acelerar\b", "Acelerá", tail)
+        return tail[:48] if tail else None
+
+    if verb:
+        stem = verb.group(1).lower()
+        if stem.startswith("automatiz"):
+            return "Automatizá tu outbound al 100%" if pct_hi >= 90 else "Automatizá tu outbound"
+        if stem.startswith("centraliz"):
+            return "Centralizá tu operación en un solo lugar"
+        if stem.startswith("simplific"):
+            return "Simplificá tu operación diaria"
+
+    return None
+
+
 def short_value_subject_hook(product: dict | None) -> str:
-    """Gancho corto de valor para asunto (máx ~48 chars)."""
+    """Gancho corto de valor para asunto (máx ~48 chars), desde la ficha."""
     blob = _product_blob(product)
     for pat, hook in _HOOK_RULES:
         if pat.search(blob):
             return hook[:48]
-    # Fallback: primeras palabras útiles de la VP / description.
-    raw = (
-        str((product or {}).get("value_proposition") or "")
-        or str((product or {}).get("description") or "")
-        or str((product or {}).get("name") or "Una idea breve")
-    )
+    vp = str((product or {}).get("value_proposition") or "").strip()
+    imp = _vos_imperative_from_vp(vp)
+    if imp:
+        return imp[:48]
+    # Fallback: primeras palabras útiles de la VP / description (no nombre de producto solo).
+    raw = vp or str((product or {}).get("description") or "").strip()
+    if not raw or raw == str((product or {}).get("name") or "").strip():
+        raw = str((product or {}).get("description") or "") or "Una idea breve"
     raw = re.sub(r"\s+", " ", raw).strip()
-    # Sacar muleta inicial.
     raw = re.sub(
-        r"(?i)^(con\s+\w+\s+|nosotros\s+|desde\s+\w+\s+|nuestra\s+plataforma\s+)",
+        r"(?i)^(con\s+\w+\s+|nosotros\s+|desde\s+\w+\s+|nuestra\s+plataforma\s+|ayudamos a .+? a )",
         "",
         raw,
     ).strip()
     words = raw.split()
     if not words:
         return "Una idea breve"
-    # Imperativo suave si empieza con verbo en infinitivo / 3ª persona.
     clip = " ".join(words[:7])
     if len(clip) > 48:
         clip = clip[:45].rstrip() + "…"
-    # Capitalizar primera letra.
     return clip[:1].upper() + clip[1:] if clip else "Una idea breve"
 
 
@@ -119,6 +169,10 @@ def is_weak_email_subject(subject: str | None, *, allow_re_thread: bool = False)
     # "{Algo} para {Empresa}" sin señal de valor → débil
     if _PRODUCT_FOR_COMPANY_RE.match(s):
         return True
+    if "×" in s or _BRAND_X_COMPANY_RE.search(s):
+        return True
+    if re.match(r"(?i)^[\wÁÉÍÓÚÑ][\w\s\-]{1,42}\s+x\s+[\wÁÉÍÓÚÑ]", s):
+        return True
     return False
 
 
@@ -129,17 +183,11 @@ def build_value_email_subject(
     seed: str = "",
 ) -> str:
     hook = short_value_subject_hook(product)
-    empresa = (company or "").strip() or "tu equipo"
-    if len(empresa) > 42:
-        empresa = empresa.split()[0][:42]
     idx = int(hashlib.md5((seed or hook).encode("utf-8")).hexdigest()[:8], 16) % len(
         _SUBJECT_SHAPES
     )
     shape = _SUBJECT_SHAPES[idx]
-    # Si no hay empresa útil, no usar shape «para {empresa}».
-    if "{empresa}" in shape and empresa.lower() in {"tu equipo", "tu empresa", ""}:
-        shape = "{hook}" if idx % 2 == 0 else "Propuesta breve: {hook}"
-    out = shape.format(hook=hook, empresa=empresa).strip()
+    out = shape.format(hook=hook).strip()
     return out[:72]
 
 
@@ -168,10 +216,10 @@ def enforce_value_email_subject(
 def email_subject_rules_for_prompt(product: dict | None) -> str:
     hook = short_value_subject_hook(product)
     return (
-        "REGLA DURA ASUNTO EMAIL: el subject debe llevar un ángulo corto de VALOR "
-        "del producto (ej. estilo «Automatizá tu outbound»), no solo "
-        "«Propuesta breve para {empresa}» / «Una idea para…». "
+        "REGLA DURA ASUNTO EMAIL: el subject es el beneficio más fuerte de la ficha "
+        "(imperativo corto, impactante), ej. «Automatizá tu outbound al 100%». "
+        "PROHIBIDO: «Marca × empresa», «Producto para Empresa», solo nombre del producto, "
+        "«Propuesta breve para {empresa}» sin valor. "
         f"Gancho sugerido desde la ficha: «{hook}». "
-        "Variantes OK: el gancho solo, «Propuesta breve: {gancho}», "
-        "«{gancho} para {empresa}».\n"
+        "Variantes OK: el gancho solo, «Propuesta breve: {gancho}», «Idea: {gancho}».\n"
     )

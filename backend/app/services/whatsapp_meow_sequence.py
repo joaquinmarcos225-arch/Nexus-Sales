@@ -35,6 +35,62 @@ MEOW_OUTBOUND_NOTE = (
     "[WhatsApp · secuencia · enviado al dispositivo — entrega no confirmada por Meta]"
 )
 
+
+def _product_dict_for_wa_guard(campaign: Campaign) -> dict[str, Any]:
+    prod = getattr(campaign, "product", None)
+    if prod is None:
+        return {}
+    return {
+        "name": (getattr(prod, "name", None) or "").strip(),
+        "description": (getattr(prod, "description", None) or "").strip(),
+        "value_proposition": (getattr(prod, "value_proposition", None) or "").strip(),
+    }
+
+
+def ensure_whatsapp_cold_first_touch_body(
+    text: str,
+    *,
+    product: dict[str, Any] | None,
+) -> str:
+    """Red de seguridad al enviar: nunca frío con solo ancla + CTA."""
+    from app.services.lead_sourcing.sdr_playbook_outreach import (
+        compact_whatsapp_first_touch_body,
+    )
+    from app.services.sequence_anchor_bridge_guard import enforce_anchor_value_bridge
+    from app.services.sequence_first_touch_value_guard import (
+        body_has_clear_product_offer,
+        enforce_first_touch_product_offer,
+    )
+
+    t = (text or "").strip()
+    if not t:
+        return t
+    from app.services.sequence_anchor_bridge_guard import (
+        repair_dangling_product_bridges_in_body,
+    )
+
+    t = repair_dangling_product_bridges_in_body(t)
+    if not body_has_clear_product_offer(t):
+        t = enforce_first_touch_product_offer(
+            body=t,
+            product=product,
+            sequence_first_touch=True,
+            seed="wa-meow-cold-send",
+        )
+        t = enforce_anchor_value_bridge(
+            body=t,
+            sequence_first_touch=True,
+            seed="wa-meow-cold-bridge",
+        )
+    else:
+        t = enforce_anchor_value_bridge(
+            body=t,
+            sequence_first_touch=True,
+            seed="wa-meow-cold-bridge",
+        )
+    return t
+
+
 _WA_BUBBLE_SPLIT_RE = re.compile(r"\n\s*\n")
 # Cold outbound: saludo+soy | ancla | oferta corta | CTA → ideal 4, techo 5.
 _WA_BUBBLE_MAX = 5
@@ -64,7 +120,13 @@ _WA_OPENING_KEEP_SEPARATE_RE = re.compile(
 )
 
 
-_WA_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[¿¡\"«A-ZÁÉÍÓÚÑ])")
+# No partir «…email. LinkedIn y WhatsApp…» (lista de canales; no es fin de oración).
+_WA_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<=[.!?…])\s+(?="
+    r"(?!LinkedIn\b|WhatsApp\b|Whatsapp\b|Email\b)"
+    r"[¿¡\"«A-ZÁÉÍÓÚÑ])"
+)
+_WA_CHANNEL_CONTINUATION_NEXT_RE = re.compile(r"(?i)^(linkedin|whatsapp|email)\b")
 # Párrafos de explicación (sin \n\n) que no deben ir en una sola burbuja.
 _WA_LONG_BUBBLE_SOFT = 170
 
@@ -127,6 +189,46 @@ def _split_single_long_clause(raw: str, *, soft_max: int) -> list[str]:
     return [text]
 
 
+def _should_merge_channel_list_edge(prev: str, nxt: str) -> bool:
+    nxt = (nxt or "").strip()
+    prev = (prev or "").rstrip()
+    if not prev or not nxt or not _WA_CHANNEL_CONTINUATION_NEXT_RE.match(nxt):
+        return False
+    return bool(
+        re.search(
+            r"(?i)\b(email|mail|linkedin|whatsapp|combinar|integrando|multicanal|outbound)\b",
+            prev,
+        )
+    )
+
+
+def _merge_channel_list_sentence_chunks(chunks: list[str]) -> list[str]:
+    if not chunks:
+        return []
+    out: list[str] = [chunks[0].strip()]
+    for raw in chunks[1:]:
+        nxt = (raw or "").strip()
+        if not nxt:
+            continue
+        prev = out[-1].rstrip()
+        if _should_merge_channel_list_edge(prev, nxt):
+            prev_clean = prev
+            if re.search(r"(?i)\b(email|mail)\.\s*$", prev_clean):
+                prev_clean = re.sub(r"\.\s*$", ", ", prev_clean)
+            out[-1] = f"{prev_clean}{nxt}".strip()
+        else:
+            out.append(nxt)
+    return out
+
+
+def wa_split_sentences(text: str) -> list[str]:
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    parts = [s.strip() for s in _WA_SENTENCE_SPLIT_RE.split(raw) if s.strip()]
+    return _merge_channel_list_sentence_chunks(parts) if len(parts) > 1 else parts
+
+
 def _split_long_explanation_sentences(text: str, *, soft_max: int = _WA_LONG_BUBBLE_SOFT) -> list[str]:
     """
     Parte choclos de valor/explicación en 2–3 burbujas por oración completa.
@@ -138,7 +240,7 @@ def _split_long_explanation_sentences(text: str, *, soft_max: int = _WA_LONG_BUB
     # «Hola X,» solo → no partir. «Hola X, sobre el precio… ¿coordinamos?» sí.
     if _is_opening_keep_separate(raw) and len(raw) <= 80:
         return [raw]
-    sents = [s.strip() for s in _WA_SENTENCE_SPLIT_RE.split(raw) if s and s.strip()]
+    sents = wa_split_sentences(raw)
     if len(sents) <= 1:
         return _split_single_long_clause(raw, soft_max=soft_max)
     # Empaquetar oraciones hasta soft_max; CTA (¿…?) casi siempre sola al final.
@@ -213,11 +315,15 @@ def _bubble_edge_is_broken(prev_s: str, nxt_s: str) -> bool:
     if not prev_s or not nxt_s:
         return False
     if prev_s.endswith((".", "!", "?", "…", ":", ";")):
+        if _should_merge_channel_list_edge(prev_s, nxt_s):
+            return True
         return False
     dangling_m = _WA_DANGLING_TAIL_RE.search(prev_s)
     # Exigir minúsculas reales («la»), no stubs «A»/«B» del split de prueba.
     dangling = bool(dangling_m) and dangling_m.group(1).islower()
     continues_lower = nxt_s[0].islower() and not nxt_s.startswith(("¿", "¡"))
+    if nxt_s.lower().startswith(("lo que ", "lo cual ", "esto ", "eso ")):
+        return True
     if dangling or continues_lower:
         return True
     # Fragmento corto tipo «Genial la» sin artículo detectado; no tocar «Hola Mia,» ni «A».
@@ -301,6 +407,17 @@ def _pack_whatsapp_cold_bubbles(parts: list[str]) -> list[str]:
             anchor, offer = _whatsapp_first_touch_anchor_and_offer(mids)
         except Exception:
             anchor, offer = " ".join(mids).strip(), ""
+        if anchor and not offer:
+            try:
+                from app.services.lead_sourcing.sdr_playbook_outreach import (
+                    _wa_anchor_is_role_only_without_offer,
+                )
+
+                if _wa_anchor_is_role_only_without_offer(anchor):
+                    out.append(" ".join(mids).strip())
+                    anchor = ""
+            except Exception:
+                pass
         if anchor:
             out.append(anchor)
         if offer:
@@ -323,6 +440,143 @@ def _looks_like_whatsapp_cold(parts: list[str]) -> bool:
     )
 
 
+def _looks_like_whatsapp_cold_raw(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    parts = [p.strip() for p in _WA_BUBBLE_SPLIT_RE.split(raw) if p.strip()]
+    if _looks_like_whatsapp_cold(parts):
+        return True
+    return bool(re.search(r"(?im)^(hola\b|soy\s+\S)", raw))
+
+
+def _normalize_whatsapp_join_key(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").replace("\n", " ").strip()).lower()
+
+
+def _split_opening_paragraph(p: str) -> tuple[list[str], str]:
+    """Separa Hola/Soy del valor si vinieron en el mismo párrafo."""
+    text = (p or "").strip()
+    if not text:
+        return [], ""
+    soy_only = _SOY_PRESENTATION_HEAD_RE.match(text)
+    if soy_only and (soy_only.group(2) or "").strip():
+        return [soy_only.group(1).strip()], (soy_only.group(2) or "").strip()
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    opening_lines: list[str] = []
+    rest_lines: list[str] = []
+    for ln in lines:
+        if not rest_lines and (
+            _is_opening_keep_separate(ln) or bool(re.match(r"(?i)^Soy\s+\S", ln))
+        ):
+            opening_lines.append(ln)
+            continue
+        rest_lines.append(ln)
+    if rest_lines:
+        return opening_lines, "\n".join(rest_lines)
+    soy = _SOY_PRESENTATION_HEAD_RE.match(text)
+    if soy:
+        return [soy.group(1).strip()], (soy.group(2) or "").strip()
+    return opening_lines, ""
+
+
+def merge_channel_list_paragraphs_in_body(body: str) -> str:
+    """Une párrafos «…email.» + «LinkedIn…» antes de planificar burbujas."""
+    paras = [p.strip() for p in _WA_BUBBLE_SPLIT_RE.split((body or "").strip()) if p.strip()]
+    if len(paras) < 2:
+        return (body or "").strip()
+    out: list[str] = []
+    i = 0
+    while i < len(paras):
+        cur = paras[i]
+        if i + 1 < len(paras) and _should_merge_channel_list_edge(cur, paras[i + 1]):
+            nxt = paras[i + 1]
+            head = cur.rstrip()
+            if re.search(r"(?i)\b(email|mail)\.\s*$", head):
+                head = re.sub(r"\.\s*$", ", ", head)
+            out.append(f"{head}{nxt}".strip())
+            i += 2
+            continue
+        out.append(cur)
+        i += 1
+    return "\n\n".join(out).strip()
+
+
+def plan_whatsapp_cold_bubbles(text: str) -> list[str]:
+    """
+    Secuencia fría: saludo+soy | valor completo (1 bloque) | CTA.
+    No parte oraciones (email/LinkedIn/WhatsApp quedan juntos).
+    """
+    raw = merge_channel_list_paragraphs_in_body((text or "").strip())
+    if not raw:
+        return []
+    paras = [p.strip() for p in _WA_BUBBLE_SPLIT_RE.split(raw) if p.strip()]
+    openings: list[str] = []
+    mids: list[str] = []
+    ctas: list[str] = []
+    for p in paras:
+        if _is_whatsapp_cta_bubble(p):
+            ctas.append(p)
+            continue
+        if not mids and not ctas and (
+            _is_opening_keep_separate(p) or bool(re.match(r"(?i)^Soy\s+\S", p))
+        ):
+            open_lines, rest = _split_opening_paragraph(p)
+            if open_lines:
+                openings.extend(open_lines)
+            if rest:
+                mids.append(rest)
+            elif open_lines:
+                pass
+            else:
+                mids.append(p)
+            continue
+        mids.append(p)
+    out: list[str] = []
+    if openings:
+        out.append("\n".join(openings).strip())
+    if mids:
+        out.append("\n\n".join(mids).strip())
+    if ctas:
+        out.append("\n\n".join(ctas).strip())
+    if len(out) <= 1:
+        return [raw]
+    return out
+
+
+def finalize_whatsapp_sequence_bubbles(
+    body: str,
+    ai_bubbles: list[str] | None,
+) -> list[str]:
+    """Tras guards: siempre plan estable (no confiar en burbujas IA si el texto cambió)."""
+    del ai_bubbles
+    return plan_whatsapp_cold_bubbles(body)
+
+
+def _ensure_whatsapp_outbound_cta(text: str) -> str:
+    from app.services.sequence_close_guard import ensure_meeting_cta
+    from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
+
+    t = (text or "").strip()
+    if not t:
+        return t
+    t = ensure_meeting_cta(t, prior_touches=None)
+    return enforce_one_meeting_cta_per_message(t)
+
+
+def bubbles_for_sequence_whatsapp_send(text: str) -> list[str]:
+    """Al enviar secuencia: cold-shaped → plan 3 burbujas; réplicas → split suave."""
+    raw = _ensure_whatsapp_outbound_cta(text)
+    raw = merge_channel_list_paragraphs_in_body(raw)
+    if _looks_like_whatsapp_cold_raw(raw):
+        planned = plan_whatsapp_cold_bubbles(raw)
+        if planned and not _is_whatsapp_cta_bubble(planned[-1]):
+            raw = _ensure_whatsapp_outbound_cta(raw)
+            planned = plan_whatsapp_cold_bubbles(raw)
+        return planned
+    return split_whatsapp_default_bubbles(raw, pack_cold=False)
+
+
 def split_whatsapp_default_bubbles(
     text: str,
     *,
@@ -334,7 +588,7 @@ def split_whatsapp_default_bubbles(
     Cold outbound: ideal 4 — saludo+soy | ancla | oferta corta | CTA (techo 5).
     Réplicas inbound: pack_cold=False (no rearmar como cold; solo partir oraciones).
     """
-    raw = (text or "").strip()
+    raw = merge_channel_list_paragraphs_in_body((text or "").strip())
     if not raw:
         return []
     cap = int(max_bubbles) if max_bubbles is not None else _WA_BUBBLE_MAX
@@ -916,6 +1170,7 @@ def deliver_sequence_whatsapp_touch_native(
     prospect: Prospect,
     day: int,
     body: str,
+    whatsapp_bubbles: list[str] | None = None,
 ) -> dict[str, Any]:
     """Envía toque de secuencia por el número Meow conectado del vendedor."""
     resolved = resolve_meow_seller_for_sequence_touch(
@@ -1017,40 +1272,60 @@ def deliver_sequence_whatsapp_touch_native(
     from app.services.whatsapp_meow_service import set_chat_presence
     from app.services.campaign_outreach_context import company_brand_name
 
-    text = prepare_outbound_text((body or "").strip(), prospect=prospect, cold=True)
-    if not text:
-        raise HTTPException(status_code=400, detail="Mensaje vacío.")
-
     from app.models.company import Company
 
     company = db.get(Company, campaign.company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Empresa no encontrada.")
 
-    brand = company_brand_name(campaign) or (getattr(company, "name", None) or "").strip()
-    sdr_first = (
-        (getattr(user, "first_name", None) or "").strip()
-        or ((getattr(user, "name", None) or "").strip().split() or [""])[0]
-    )
-    text = ensure_sdr_brand_presentation(text, sdr_first=sdr_first, brand=brand)
-    if not text:
-        raise HTTPException(status_code=400, detail="Mensaje vacío.")
-    try:
-        from app.services.outreach_display_names import scrub_piped_product_title_in_body
+    passthrough_raw = [
+        str(b).strip() for b in (whatsapp_bubbles or []) if str(b).strip()
+    ]
+    if passthrough_raw:
+        joined = merge_channel_list_paragraphs_in_body("\n\n".join(passthrough_raw))
+        joined = _ensure_whatsapp_outbound_cta(joined)
+        planned = plan_whatsapp_cold_bubbles(joined)
+        bubble_src = planned if planned and len(planned) >= 2 else passthrough_raw
 
-        prod = getattr(campaign, "product", None)
-        pname = (getattr(prod, "name", None) or "").strip()
-        if pname:
-            text = scrub_piped_product_title_in_body(text, product_name=pname)
-    except Exception:
-        pass
+        def _prep_bubble(chunk: str) -> str:
+            return prepare_outbound_text((chunk or "").strip(), prospect=prospect, cold=True)
+
+        bubbles = [_prep_bubble(b) for b in bubble_src]
+        bubbles = [b for b in bubbles if b]
+        text = joined if planned and len(planned) >= 2 else "\n\n".join(bubbles)
+        if not text:
+            raise HTTPException(status_code=400, detail="Mensaje vacío.")
+    else:
+        text = prepare_outbound_text((body or "").strip(), prospect=prospect, cold=True)
+        if not text:
+            raise HTTPException(status_code=400, detail="Mensaje vacío.")
+
+        brand = company_brand_name(campaign) or (getattr(company, "name", None) or "").strip()
+        sdr_first = (
+            (getattr(user, "first_name", None) or "").strip()
+            or ((getattr(user, "name", None) or "").strip().split() or [""])[0]
+        )
+        text = ensure_sdr_brand_presentation(text, sdr_first=sdr_first, brand=brand)
+        if not text:
+            raise HTTPException(status_code=400, detail="Mensaje vacío.")
+        try:
+            from app.services.outreach_display_names import scrub_piped_product_title_in_body
+
+            prod = getattr(campaign, "product", None)
+            pname = (getattr(prod, "name", None) or "").strip()
+            if pname:
+                text = scrub_piped_product_title_in_body(text, product_name=pname)
+        except Exception:
+            pass
+
+        text = merge_channel_list_paragraphs_in_body(text)
+        text = _ensure_whatsapp_outbound_cta(text)
+        bubbles = split_whatsapp_default_bubbles(text, pack_cold=True)
 
     try:
         gate = assert_can_send_whatsapp_meow(db, company, digits=to_digits)
     except WhatsAppCommercialError as exc:
         raise HTTPException(status_code=exc.http_status, detail=exc.detail) from exc
-
-    bubbles = split_whatsapp_default_bubbles(text)
     if len(bubbles) > 1:
         return _deliver_sequence_whatsapp_bubbles(
             db,

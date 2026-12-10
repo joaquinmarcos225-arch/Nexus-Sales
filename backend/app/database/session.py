@@ -796,6 +796,14 @@ def _apply_sqlite_light_migrations(bind) -> None:
             )
             cols.pop("products", None)
 
+        if "products" in names and "offering_kind" not in _cols("products"):
+            conn.execute(
+                text(
+                    "ALTER TABLE products ADD COLUMN offering_kind VARCHAR(24) NOT NULL DEFAULT 'product'"
+                )
+            )
+            cols.pop("products", None)
+
         if "products" in names:
             prod_cols = _cols("products")
             if "potential_filters" not in prod_cols:

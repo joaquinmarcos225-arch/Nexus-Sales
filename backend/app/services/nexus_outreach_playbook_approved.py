@@ -35,40 +35,32 @@ Reglas Día 1 Email:
 
 # Día 1 · LinkedIn — primer contacto (si el plan arranca en LI o toque LI sin historial)
 DAY1_LINKEDIN_REFERENCE = """
-Estructura OBLIGATORIA LinkedIn primer contacto:
+Estructura LinkedIn DM (NO es un mail — sin asunto):
 
-Hola [Nombre], ¿cómo estás?
+Hola [Nombre],
 Soy [SDR] de [Tuempresa].
 
-[Una línea de contexto humano: empresa y/o rol — variada, natural, sin plantilla fija.]
+Vi que sos [rol] en [Empresa], y [una oración de valor del Producto — beneficio, no ficha pegada].
 
-[1–2 oraciones con lo MÁS impactante del Producto — beneficio concreto, NO la ficha completa.]
-
-¿Te queda bien una videollamada corta esta semana?
-
-Con research confirmado: en la frase de valor podés anclar 1 dato real del brief (sin inventar).
-Sin research: rol + empresa CRM alcanzan. NUNCA inventes crecimiento ni news.
+¿Coordinamos una llamada breve esta o la próxima semana?
 
 Reglas:
-- OBLIGATORIO: «¿cómo estás?» (o «¿cómo va?») en el mismo renglón del saludo, tras una coma
-- OBLIGATORIO: nombrar rol y empresa del prospecto
-- Largo INTERMEDIO: ~260-420 caracteres (máx ~480). Más corto que email, más largo que WhatsApp.
-- Párrafos cortos (línea en blanco). PROHIBIDO pegar description/value_proposition literales.
-- Enfoque: lo más impactante del producto (reuniones, menos manual, multicanal), no features.
+- subject JSON = null. PROHIBIDO «Subject:» en el body.
+- Exactamente 4 párrafos cortos (~260–420 caracteres total).
+- PROHIBIDO plantilla «¿cómo va?» / «Te escribo por tu rol».
+- Más corto que email; más largo que WhatsApp.
 """
 
 # Día 1 · WhatsApp — primer contacto ultra breve
 DAY1_WHATSAPP_REFERENCE = """
-Hola [Nombre], ¿cómo va?
+3 burbujas de chat (NO mail, NO LinkedIn largo):
 
-Soy [SDR] de [Tuempresa].
+1) Hola [Nombre], Soy [SDR] de [Tuempresa].
+2) Vi que sos [rol]… + [oferta corta del Producto en 1–2 oraciones].
+3) ¿Charlamos esta semana o la próxima?
 
-Te escribo porque ayudamos a empresas de tu sector a [beneficio concreto del Producto].
-
-¿Tenés 5 minutos esta semana para una llamada rápida?
-
-Reglas: MÁS corto que LinkedIn. Informal, chill. Ideal 20–35 palabras.
-OBLIGATORIO 2–3 micro-párrafos (no un solo bloque).
+Reglas: subject null; whatsapp_bubbles en JSON; ~35–70 palabras total.
+PROHIBIDO Subject/Asunto y firma «Saludos,» de email.
 """
 
 # Día 4 · LinkedIn — seguimiento sin culpa

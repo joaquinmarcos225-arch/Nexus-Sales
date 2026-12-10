@@ -1248,6 +1248,20 @@ def generate_gmail_draft_email(
     )
     inbound_raw = (last_prospect_inbound or "").strip()
     substantive = prospect_substantive_questions or inbound_text_needs_substantive_answer(inbound_raw)
+    from app.services.openai_inbound_free import (
+        EMAIL_INBOUND_BODY_FORMAT,
+        INBOUND_PRODUCT_FINAL_BANNER,
+        email_inbound_product_passthrough,
+        product_brief_for_inbound_prompt,
+    )
+
+    inbound_product_passthrough = email_inbound_product_passthrough(
+        inbound_raw=inbound_raw,
+        substantive=substantive,
+        prospect_timing_soft=prospect_timing_soft,
+        prospect_booking_priority=prospect_booking_priority,
+        meeting_already_booked=meeting_already_booked,
+    )
     # Precio sin ficha: respuesta determinística (no dejar que el LLM invente “por usuario”).
     from app.services.linkedin_reply_compose import (
         build_price_unknown_email_reply,
@@ -1398,10 +1412,18 @@ def generate_gmail_draft_email(
         temp = 0.5
     else:
         body_lines = _inbound_body_line_hint(policy, substantive=substantive)
+        free_block = ""
+        if inbound_product_passthrough:
+            free_block = (
+                "\n\n"
+                + INBOUND_PRODUCT_FINAL_BANNER
+                + EMAIL_INBOUND_BODY_FORMAT
+            )
         system = (
             resolve_voice_inbound_consultative(campaign)
             + behavior_block
             + _education_block(education)
+            + free_block
             + "\n\nRol: redactás UN correo en español (B2B) como respuesta en un hilo existente (borrador Gmail). "
             "Always answer the user's actual question first before pushing for a meeting. "
             "Meeting advancement is secondary to being genuinely useful. "
@@ -1415,7 +1437,7 @@ def generate_gmail_draft_email(
             "cierre opcional SUAVE (una frase) hacia charla o reunión solo al final si encaja; "
             "sin presión ni repetir CTA de agenda; PROHIBIDO un solo bloque sin saltos.\n"
         )
-        max_tokens = 580 if substantive else 460
+        max_tokens = 680 if inbound_product_passthrough else (580 if substantive else 460)
         temp = 0.62
 
     if _campaign_is_b2c(campaign):
@@ -1468,16 +1490,25 @@ def generate_gmail_draft_email(
         )
     else:
         cal_line = ""
+    if inbound_product_passthrough:
+        product_block = (
+            "Producto — ficha para contestar (reescribí en voz humana; no pegues literal):\n"
+            f"{product_brief_for_inbound_prompt(product if isinstance(product, dict) else {})}\n\n"
+        )
+    else:
+        product_block = (
+            "Producto (mención mínima, sin datasheet):\n"
+            f"- nombre: {product.get('name')}\n"
+            f"- propuesta de valor (no copiar literal): {(product.get('value_proposition') or '')[:420]}\n"
+            f"- contexto léxico opcional: {(product.get('description') or '')[:320]}\n\n"
+        )
     user_prompt = (
         f"Campaña: {campaign.get('name')}\n"
         f"Tono pedido: {tone_use}\n"
         f"Canales permitidos (contexto): {campaign.get('preferred_channel_hint', '')}\n"
         f"{cal_line}"
         f"{icp_block}\n"
-        "Producto (mención mínima, sin datasheet):\n"
-        f"- nombre: {product.get('name')}\n"
-        f"- propuesta de valor (no copiar literal): {(product.get('value_proposition') or '')[:420]}\n"
-        f"- contexto léxico opcional: {(product.get('description') or '')[:320]}\n\n"
+        f"{product_block}"
         "Prospecto destinatario:\n"
         f"- nombre completo: {pname}\n"
         f"- primer nombre: {pname_first}\n"
@@ -1507,7 +1538,7 @@ def generate_gmail_draft_email(
     body = str(data.get("body") or "").strip()
     if len(subject) < 2 or len(body) < 20:
         raise HTTPException(status_code=502, detail="OpenAI devolvió asunto o cuerpo demasiado vacíos.")
-    if inbound_raw and not prospect_timing_soft:
+    if inbound_raw and not prospect_timing_soft and not inbound_product_passthrough:
         body = _maybe_scrub_inbound_evasive(body, system, inbound_snippet=inbound_raw)
     # Cinturón: si preguntó precio y no hay ficha, nunca dejar un invento del LLM.
     if (
@@ -1854,6 +1885,8 @@ def generate_linkedin_inbound_reply(
     allow_soft_meeting_close: bool = True,
     allow_opening_greeting: bool = True,
     max_words: int | None = None,
+    inbound_channel: str | None = None,
+    inbound_product_passthrough: bool = False,
 ) -> str:
     """
     Réplica LinkedIn/WhatsApp inbound: personalizada, breve, anclada al mensaje.
@@ -1867,7 +1900,14 @@ def generate_linkedin_inbound_reply(
     # LI ~45–70; WA pasa max_words (~35–45). No superar 70 en DM.
     word_cap = int(max_words) if max_words and int(max_words) > 0 else (65 if substantive else 45)
     word_cap = max(30, min(word_cap, 70))
-    vp = (product.get("value_proposition") or product.get("description") or "")[:280]
+    if inbound_product_passthrough:
+        from app.services.openai_inbound_free import product_brief_for_inbound_prompt
+
+        vp = product_brief_for_inbound_prompt(product)
+        word_cap = max(word_cap, int(max_words or 55))
+        word_cap = min(word_cap, 95)
+    else:
+        vp = (product.get("value_proposition") or product.get("description") or "")[:280]
     cal = (campaign.get("calendar_link") or "").strip()
     meeting_hint = ""
     if allow_soft_meeting_close and cal:
@@ -1903,13 +1943,28 @@ def generate_linkedin_inbound_reply(
     )
 
     system = VOICE_LINKEDIN_INBOUND_DM + _education_block(education)
+    if inbound_product_passthrough:
+        from app.services.openai_inbound_free import (
+            INBOUND_PRODUCT_FINAL_BANNER,
+            WA_INBOUND_BUBBLE_FORMAT,
+        )
+
+        system = system + "\n\n" + INBOUND_PRODUCT_FINAL_BANNER
+        ch = (inbound_channel or "").strip().lower()
+        if ch == "whatsapp" or "whatsapp" in str(campaign.get("name") or "").lower():
+            system = system + "\n" + WA_INBOUND_BUBBLE_FORMAT
     from app.services.outreach_language import language_from_campaign_dict, language_prompt_block
 
     system = system + language_prompt_block(
         language_from_campaign_dict(campaign),
         country=(campaign or {}).get("seller_country") or (campaign or {}).get("style_country"),
     )
-    channel_label = "WhatsApp" if "whatsapp" in str(campaign.get("name") or "").lower() else "LinkedIn"
+    channel_label = (
+        "WhatsApp"
+        if (inbound_channel or "").lower() == "whatsapp"
+        or "whatsapp" in str(campaign.get("name") or "").lower()
+        else "LinkedIn"
+    )
     user_prompt = (
         f"Escribí UN solo mensaje de {channel_label} como réplica al prospecto.\n\n"
         f"Prospecto: {prospect.get('name')} | {prospect.get('company_name')} | {prospect.get('role')}\n"
@@ -1928,20 +1983,26 @@ def generate_linkedin_inbound_reply(
         "Si hablás del producto: mismos hechos de ficha, redacción un poco distinta a veces "
         "(no hace falta cambiar de ángulo siempre; evitá sonar calcado)."
     )
+    token_cap = 140 if substantive or word_cap >= 60 else 70
+    if inbound_product_passthrough:
+        token_cap = max(token_cap, 320)
     out = _chat(
         system,
         user_prompt,
         temperature=random.uniform(0.62, 0.76),
-        max_output_tokens=140 if substantive or word_cap >= 60 else 70,
+        max_output_tokens=token_cap,
         model=MODEL_INBOUND,
     )
-    if substantive and inbound_raw:
+    if substantive and inbound_raw and not inbound_product_passthrough:
         out = _maybe_scrub_inbound_evasive(out, system, inbound_snippet=inbound_raw)
     from app.services.outbound_text_normalize import apply_opening_greeting_policy
     from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
 
+    trimmed = (out or "").strip()
+    if not inbound_product_passthrough:
+        trimmed = _trim_words(trimmed, word_cap + 3)
     text = apply_opening_greeting_policy(
-        _trim_words(out, word_cap + 3),
+        trimmed,
         allow_greeting=allow_opening_greeting,
     )
     return enforce_one_meeting_cta_per_message(text)

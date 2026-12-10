@@ -31,10 +31,13 @@ const PILLARS = [
 
 export function SdrConsolePillars() {
   return (
-    <section className="nx-surface-panel rounded-2xl p-5 lg:p-6" data-tour="sdr-pillars">
+    <section className="nx-console-hero nx-surface-panel rounded-2xl p-5 lg:p-6" data-tour="sdr-pillars">
       <div className="max-w-2xl">
-        <p className="text-[11px] font-semibold uppercase tracking-wider text-nx-brand">Nexus automatiza</p>
-        <h2 className="mt-1 text-lg font-semibold text-nx-ink">Consola</h2>
+        <p className="nx-kicker">
+          <span className="nx-kicker-dot" aria-hidden />
+          Nexus automatiza
+        </p>
+        <h2 className="nx-section-title mt-1 text-lg font-semibold text-nx-ink">Consola</h2>
         <p className="mt-2 text-sm leading-relaxed text-nx-muted">
           Elegí el paso del día: contactar, agendar o entrar a una campaña. Al iniciar una campaña
           Nexus busca los leads por vos; acá ves colas, secuencias y borradores.

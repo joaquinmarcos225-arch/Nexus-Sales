@@ -36,6 +36,11 @@ def render_style_guided_linkedin(
     Borrador LinkedIn basado en ejemplos del SDR + slots actuales.
     Retorna None si no hay ejemplos LinkedIn.
     """
+    from app.services.openai_outbound_free import outbound_openai_mandatory
+
+    if outbound_openai_mandatory():
+        return None
+
     examples = examples_for_channel(style, "linkedin")
     if not examples:
         return None

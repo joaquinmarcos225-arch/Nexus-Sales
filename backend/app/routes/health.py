@@ -26,6 +26,8 @@ def health() -> dict[str, str | bool]:
     return {
         "status": "ok" if prod_ready or not real_mode else "degraded",
         "service": "Nexus Sales API",
+        # Marcador para confirmar que el worker carga código reciente (cola LinkedIn).
+        "linkedin_queue_rev": "2026-12-10-reconcile-commit",
         "google_oauth_configured": goauth.oauth_is_configured(),
         "prod_ready": prod_ready,
         "jwt_secret_configured": jwt_ok,

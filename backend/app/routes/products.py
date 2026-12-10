@@ -145,6 +145,7 @@ def create_company_product(
         value_proposition=payload.value_proposition,
         target_notes=payload.target_notes,
         market_scope=payload.market_scope.value,
+        offering_kind=payload.offering_kind.value,
     )
     db.add(product)
     db.commit()
@@ -166,6 +167,9 @@ def update_product(
     if "market_scope" in data and data["market_scope"] is not None:
         scope = data["market_scope"]
         data["market_scope"] = scope.value if hasattr(scope, "value") else str(scope)
+    if "offering_kind" in data and data["offering_kind"] is not None:
+        kind = data["offering_kind"]
+        data["offering_kind"] = kind.value if hasattr(kind, "value") else str(kind)
     text_keys = ("name", "description", "value_proposition", "target_notes")
     before = {k: getattr(product, k) for k in text_keys}
     for k, v in data.items():

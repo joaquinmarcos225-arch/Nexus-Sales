@@ -829,8 +829,13 @@ def _execute_meow_auto_reply_delivery(
 
     from app.services.whatsapp_meow_sequence import _WA_BUBBLE_MAX_INBOUND
 
+    from app.services.openai_inbound_free import whatsapp_inbound_bubbles_from_text
+
+    preset = whatsapp_inbound_bubbles_from_text(text, max_bubbles=_WA_BUBBLE_MAX_INBOUND)
     bubbles = (
-        split_whatsapp_default_bubbles(
+        preset
+        if preset
+        else split_whatsapp_default_bubbles(
             text,
             max_bubbles=_WA_BUBBLE_MAX_INBOUND,
             pack_cold=False,

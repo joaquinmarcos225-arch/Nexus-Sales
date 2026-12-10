@@ -29,18 +29,14 @@ Market = Literal["b2b", "b2c"]
 # ---------------------------------------------------------------------------
 
 _EMAIL_SUBJECTS_B2B = (
-    "{producto} para {empresa}",
-    "Idea para {nombre}",
-    "{marca} × {empresa}",
-    "Propuesta breve: {producto}",
-    "Propuesta breve para {empresa}",
+    "{subject_hook}",
+    "Propuesta breve: {subject_hook}",
+    "Idea: {subject_hook}",
 )
 _EMAIL_SUBJECTS_B2C = (
-    "{producto} para vos",
-    "Idea para {nombre}",
-    "{marca} · {producto}",
-    "Propuesta breve: {producto}",
-    "Un espacio para hablar de {producto}",
+    "{subject_hook}",
+    "Propuesta breve: {subject_hook}",
+    "Idea: {subject_hook}",
 )
 
 # ---------------------------------------------------------------------------
@@ -226,21 +222,23 @@ Saludos,
 {sdr}""",
     """Hola {nombre},
 
-Soy {sdr} de {marca}. Te escribo porque me interesa entender el día a día de {empresa} y ver si desde {producto} podemos facilitarles algo concreto.
+Soy {sdr} de {marca}.
 
-{valor}
+Vi que sos {rol} en {empresa}, y {valor_clause}
 
-Si te parece, ¿podemos charlar un rato para ver en qué les ayudaría de verdad?
+¿Podemos agendar una llamada breve esta semana o la próxima?
 
 Saludos,
 {sdr}""",
     """Hola {nombre},
 
-Soy {sdr} de {marca}. No te escribo solo para presentarte {producto}. Me interesa conocer un poco el contexto de {empresa} y ver si hay alguna forma en la que podamos ayudar de manera concreta, sin forzar un encaje que no exista.
+Soy {sdr} de {marca}.
+
+Vi que sos {rol} en {empresa}.
 
 {valor}
 
-Si te resulta útil, ¿te parece una videollamada en algún momento de la semana para explorarlo con calma?
+¿Preferís coordinar una llamada esta semana o la próxima?
 
 Saludos,
 {sdr}""",
@@ -810,21 +808,21 @@ Saludos,
 {sdr}""",
     """Hola {nombre},
 
-Soy {sdr} de {marca}. Te escribo porque me interesa entender tu día a día y ver si desde {producto} podemos facilitarte algo concreto.
+Soy {sdr} de {marca}.
 
-{valor}
+Vi que sos {rol} en {empresa}, y {valor_clause}
 
-Si te parece, ¿podemos charlar un rato para ver en qué te ayudaría de verdad?
+¿Podemos agendar una llamada breve esta semana o la próxima?
 
 Saludos,
 {sdr}""",
     """Hola {nombre},
 
-Soy {sdr} de {marca}. No te escribo solo para presentarte {producto}. Me interesa conocer un poco tu contexto y ver si hay alguna forma en la que podamos ayudar de manera concreta, sin forzar un encaje que no exista.
+Soy {sdr} de {marca}.
 
 {valor}
 
-Si te resulta útil, ¿te parece una videollamada en algún momento de la semana para explorarlo con calma?
+¿Preferís coordinar una llamada esta semana o la próxima?
 
 Saludos,
 {sdr}""",
@@ -1401,9 +1399,9 @@ def _hook_line(*, market: Market, empresa: str, rol: str, seed: str) -> str:
     """Enganche humano ANTES del producto (nunca pitch de entrada)."""
     if market == "b2c":
         opts = (
-            "Te escribo porque me interesa entender un poco tu contexto antes de proponerte nada.",
-            "Quería saludarte y ver si tiene sentido charlar un momento.",
-            "Te contacto con una idea corta, pero primero quería conectar.",
+            "Te contacto con una idea concreta sobre lo que ofrecemos.",
+            "Quería compartirte una propuesta breve.",
+            "Te escribo con un mensaje corto y al punto.",
         )
     else:
         if rol and rol != "tu rol":
@@ -1503,6 +1501,10 @@ def _slots(
     if retomo:
         retomo = f"{retomo} "
 
+    from app.services.sequence_email_subject_guard import short_value_subject_hook
+
+    subject_hook = short_value_subject_hook(product)
+
     return {
         "nombre": nombre,
         "empresa": empresa,
@@ -1511,6 +1513,7 @@ def _slots(
         "sdr": sdr,
         "marca": brand,
         "producto": producto,
+        "subject_hook": subject_hook,
         "valor": valor,
         "valor_clause": _valor_clause(valor),
         "te_escribo_por": te_escribo_por,
@@ -1651,14 +1654,17 @@ def render_cold_bank_touch(
     step_day: int = 0,
     outreach_mode: str | None = None,
 ) -> ColdBankRender:
+    from app.services.openai_outbound_free import block_outbound_template_fallback
+
+    block_outbound_template_fallback(channel=channel)
+
     ch = _norm_channel(channel)
     market = _norm_market(campaign, explicit=outreach_mode)
     prior = list(prior_touches or [])
     # Nº de mensaje en la secuencia (1 = primero del prospecto, sin importar canal).
     touch_n = len(prior) + 1
-    if first_touch is None:
-        first_touch = first_touch_on_channel(prior, ch)
-    kind = "cold" if first_touch else "fu"
+    kind = resolve_bank_kind(prior_touches=prior, first_touch=first_touch)
+    first_touch = kind == "cold"
     bank = _BANKS[(market, ch, kind)]
     pid = prospect.get("id")
     cid = campaign.get("id") or campaign.get("campaign_id")
@@ -1672,8 +1678,8 @@ def render_cold_bank_touch(
     )
     seed = f"{pid or 0}|{cid or 0}|{ch}|{market}|{kind}|{idx}|n{touch_n}"
     explain_more = touch_n == 1
-    # Mínimo 1 vez por secuencia: en el 1.er toque; si no quedó, en el 2.º.
-    ask_how = (not _prior_asked_how_are_you(prior)) and touch_n <= 2
+    # Outbound: sin «¿cómo estás?» (no inbound).
+    ask_how = False
     retomo_strength: Literal["soft", "strong"] = "strong" if touch_n >= 3 else "soft"
 
     slots = _slots(
@@ -1722,6 +1728,9 @@ def render_cold_bank_touch(
 
     # Guardrail: nunca empezar el pitch de producto justo después del saludo corto.
     body = _ensure_hook_before_product(body, slots=slots, channel=ch)
+    from app.services.sequence_bank_copy_guard import enforce_bank_outbound_quality
+
+    body = enforce_bank_outbound_quality(body)
 
     subject: str | None = None
     if ch == "email" and kind == "cold":
@@ -1730,6 +1739,18 @@ def render_cold_bank_touch(
         subject = _fill(subjects[s_idx], slots)
     elif ch == "email" and kind == "fu":
         subject = f"Re: {slots['producto']}"
+
+    if ch == "email" and kind == "cold" and subject:
+        from app.services.sequence_email_subject_guard import enforce_value_email_subject
+
+        subject = enforce_value_email_subject(
+            subject=subject,
+            product=product,
+            company=str(prospect.get("company_name") or ""),
+            seed=seed,
+            sequence_first_touch=True,
+            channel="email",
+        )
 
     tid = f"{market}-{ch}-{kind}-{idx + 1:02d}"
     reasoning = SdrReasoningRead(
@@ -1753,6 +1774,75 @@ def render_cold_bank_touch(
         leverage_used=bool(lev) or bool(slots.get("retomo", "").strip()),
         reasoning=reasoning,
     )
+
+
+_PLACEHOLDER_FILLERS = ("tu equipo", "tu rol")
+
+
+def _ensure_role_and_company(body: str, *, slots: dict[str, str]) -> str:
+    """Regla: el primer mensaje nombra rol y empresa del prospecto cuando los tenemos."""
+    text = (body or "").strip()
+    emp = (slots.get("empresa") or "").strip()
+    rol = (slots.get("rol") or "").strip()
+    emp = "" if emp.lower() in _PLACEHOLDER_FILLERS else emp
+    rol = "" if rol.lower() in _PLACEHOLDER_FILLERS else rol
+    marca = re.escape((slots.get("marca") or "").strip()) or r"\w+"
+    soy = re.search(rf"(?:Soy [^.\n]+|Te escribo desde [^.\n]+|[^.\n]*\({marca}\))\.[ \t]*", text)
+    low = (text[: soy.start()] + text[soy.end():]).lower() if soy else text.lower()
+    low = re.sub(r"¿[^¿?]*\?", " ", low)
+    paras = [p for p in low.split("\n\n") if p.strip()]
+    closing = re.compile(r"^\s*(saludos|un saludo|abrazo|gracias|slds|atte)")
+    while paras and (closing.match(paras[-1]) or len(paras[-1].split()) <= 2):
+        paras.pop()
+    if paras and re.search(r"\b(call|llamada|reuni[oó]n|charla|videollamada|minutos)\b", paras[-1]):
+        low = low.replace(paras[-1], " ")
+
+    def _mentions(term: str) -> bool:
+        return bool(re.search(rf"(?<!\w){re.escape(term.lower())}(?!\w)", low))
+
+    missing_emp = bool(emp) and not _mentions(emp)
+    missing_rol = bool(rol) and not _mentions(rol)
+    if not text or not (missing_emp or missing_rol):
+        return text
+    if "vi que sos" in text.lower() or "vi que estás en" in text.lower() or "vi que estas en" in text.lower():
+        return text
+    if rol and emp:
+        full = f"Vi que sos {rol} de {emp}."
+    elif rol:
+        full = f"Vi que sos {rol}."
+    else:
+        full = f"Vi que estás en {emp}."
+    if missing_emp and missing_rol:
+        line = full
+    elif missing_rol:
+        line = f"Vi que sos {rol}."
+    else:
+        line = f"Vi que estás en {emp}."
+
+    if soy:
+        head = text[: soy.end()].rstrip(" \t")
+        tail = text[soy.end():]
+        nxt = re.match(r"[^.!?\n]*[.!?][ \t]*", tail)
+        if nxt:
+            nxt_low = nxt.group(0).lower()
+            if (
+                any(f in nxt_low for f in _PLACEHOLDER_FILLERS)
+                or (emp and emp.lower() in nxt_low)
+                or (rol and rol.lower() in nxt_low)
+                or nxt_low.lstrip().startswith("te escribo")
+            ):
+                tail = tail[nxt.end():]
+                line = full
+        if line.lower().startswith("te escribo") and "te escribo" in (head + tail).lower():
+            line = re.sub(r"^Te escribo por tu lugar como", "Vi que sos", line)
+            line = re.sub(r"^Te escribo por tu trabajo en", "Vi que estás en", line)
+        if tail and not tail.startswith("\n"):
+            tail = " " + tail.lstrip(" \t")
+        return f"{head} {line}{tail}".rstrip()
+    first, sep, rest = text.partition("\n")
+    if not sep:
+        return f"{first} {line}"
+    return f"{first}\n\n{line} {rest.lstrip()}".rstrip()
 
 
 def _ensure_hook_before_product(

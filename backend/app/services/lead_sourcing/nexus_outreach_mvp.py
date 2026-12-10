@@ -65,6 +65,7 @@ def _product_dict(campaign: Campaign) -> dict[str, str]:
             "name": "",
             "description": "",
             "value_proposition": "",
+            "offering_kind": "product",
             "pain_points": "",
             "benefits": "",
             "target_notes": "",
@@ -78,10 +79,13 @@ def _product_dict(campaign: Campaign) -> dict[str, str]:
     benefits = _extract_target_notes_section(notes, "Beneficios principales")
     description = (p.description or "").strip()
     value_prop = (p.value_proposition or "").strip()
+    from app.services.product_offering import normalize_offering_kind
+
     return {
         "name": p.name or "",
         "description": description[:4000],
         "value_proposition": value_prop[:2000],
+        "offering_kind": normalize_offering_kind(getattr(p, "offering_kind", None)).value,
         "pain_points": pain[:2000],
         "benefits": benefits[:2000],
         "target_notes": notes[:3000],

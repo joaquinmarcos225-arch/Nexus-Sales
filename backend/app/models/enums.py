@@ -111,6 +111,14 @@ class MarketScope(str, Enum):
     both = "both"
 
 
+class OfferingKind(str, Enum):
+    """Qué se vende: cómo debe redactar la IA el outbound."""
+
+    product = "product"
+    service = "service"
+    sponsorship = "sponsorship"
+
+
 class OutreachMode(str, Enum):
     """Modo concreto de una campaña (siempre B2B o B2C; nunca híbrido)."""
 

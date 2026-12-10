@@ -24,6 +24,8 @@ class Product(Base):
     target_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # b2b | b2c | both — define qué tipos de campaña admite el producto
     market_scope: Mapped[str] = mapped_column(String(16), nullable=False, default="b2b")
+    # product | service | sponsorship — redacción outbound (prompt OpenAI)
+    offering_kind: Mapped[str] = mapped_column(String(24), nullable=False, default="product")
     # Foto de «Posibles clientes» (cargos/región). Se arma al crear/editar el producto, no al buscar.
     potential_filters: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     potential_filters_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)

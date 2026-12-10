@@ -165,6 +165,19 @@ export default function DashboardSectionGoLive() {
 
       {!loading && data ? (
         <div className="space-y-6">
+          <section className="rounded-2xl border border-nx-brand/30 bg-nx-brand/5 p-5">
+            <h2 className="text-sm font-semibold text-nx-ink">Guía 48 h (primer cliente)</h2>
+            <p className="mt-1 text-xs text-nx-muted">
+              Checklist día 0–2 para acompañar el arranque. Marcá ítems en el navegador mientras F1 / sponsors operan.
+            </p>
+            <Link
+              to="/ayuda/48h"
+              className="mt-3 inline-flex items-center rounded-lg bg-nx-brand px-4 py-2 text-sm font-semibold text-white hover:opacity-90"
+            >
+              Abrir checklist →
+            </Link>
+          </section>
+
           <section className="nx-card rounded-2xl border border-nx-border p-5">
             <h2 className="text-sm font-semibold text-nx-ink">Empresa</h2>
             <ul className="mt-3 space-y-2">

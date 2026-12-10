@@ -152,6 +152,8 @@ _TIME_HINT_RE = re.compile(
 
 _WA_REPLY_RULES = (
     "REGLAS WHATSAPP (réplica, NO primer contacto): "
+    "ENTREGA FINAL: tu texto es lo que envía Nexus (micro-párrafos = burbujas WA); "
+    "no lo reescribimos después salvo agenda con Calendar.\n"
     "Sos un vendedor experto del producto: respondé como un ChatGPT especializado "
     "en ESE producto (ficha, educación, contraste buscado), no como un bot de frases fijas. "
     "respondé SOLO al último mensaje del prospecto. "
@@ -213,6 +215,7 @@ _WA_REPLY_RULES = (
 )
 
 _WA_PRODUCT_QA_MAX_WORDS = 55
+_WA_PRODUCT_QA_FREE_MAX_WORDS = 78
 
 # Pedido abierto de info (no feature puntual): se responde reescribiendo la ficha (nunca pegarla).
 _OPEN_ENDED_MORE_INFO_RE = re.compile(
@@ -864,6 +867,15 @@ def draft_claims_unverified_booking(text: str | None) -> bool:
     """True si el borrador afirma que ya se agendó (sin pasar por Calendar real)."""
     raw = (text or "").strip()
     if not raw:
+        return False
+    low = raw.lower()
+    # Offline honesto: anotó horario y cruza con Calendar — no es «ya agendado».
+    if re.search(
+        r"lo cruzo con el calendario|si est[aá] libre|cruzo con (?:mi )?calendario",
+        low,
+    ):
+        return False
+    if re.search(r"^anot[eé]\s+[\d:.]|^anot[eé]\s+las?\s+\d", low, re.M):
         return False
     return bool(_FAKE_BOOKED_RE.search(raw))
 
@@ -2352,7 +2364,14 @@ def compose_whatsapp_inbound_reply(
         _inbound_reply_angle(inbound_text)
         in ("how_it_works", "differentiation", "substantive")
     )
-    word_cap = _WA_PRODUCT_QA_MAX_WORDS if product_qa else _WHATSAPP_REPLY_MAX_WORDS
+    inbound_product_free = bool(product_qa)
+    word_cap = (
+        _WA_PRODUCT_QA_FREE_MAX_WORDS
+        if inbound_product_free
+        else _WA_PRODUCT_QA_MAX_WORDS
+        if product_qa
+        else _WHATSAPP_REPLY_MAX_WORDS
+    )
     if product_qa:
         education = (
             f"{education}\n\n"
@@ -2389,15 +2408,73 @@ def compose_whatsapp_inbound_reply(
                 allow_soft_meeting_close=True,
                 allow_opening_greeting=False,
                 max_words=word_cap,
+                inbound_channel="whatsapp",
+                inbound_product_passthrough=inbound_product_free,
             )
             from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
 
-            draft = _trim_words((draft or "").strip(), max_words=word_cap)
+            draft = (draft or "").strip()
+            if not inbound_product_free:
+                draft = _trim_words(draft, max_words=word_cap)
             draft = strip_whatsapp_email_signature(draft)
             # WA casi nunca saluda; igual sacamos latiguillos (Buena pregunta / Perfecto…).
             allow_greet = conversation_allows_opening_greeting(messages)
             draft = apply_opening_greeting_policy(draft, allow_greeting=allow_greet)
             draft = enforce_one_meeting_cta_per_message(draft)
+
+            if inbound_product_free and draft:
+                from app.services.whatsapp_humanize import strip_chat_name_vocative
+
+                if utterance_looks_truncated(draft):
+                    logger.warning(
+                        "whatsapp inbound openai truncated (free) prospect_id=%s — offline",
+                        prospect.id,
+                    )
+                elif draft_claims_unverified_booking(draft):
+                    logger.warning(
+                        "whatsapp inbound openai fake-booking (free) prospect_id=%s — offline",
+                        prospect.id,
+                    )
+                elif draft_invents_integration_answer(inbound_text, draft):
+                    logger.warning(
+                        "whatsapp inbound openai invented integration (free) "
+                        "prospect_id=%s — defer",
+                        prospect.id,
+                    )
+                    safe = unknown_fact_defer_to_meeting(
+                        topic=_feature_topic_label(inbound_text),
+                        booked_when=None,
+                        inbound_text=inbound_text,
+                        avoid_repeat=draft,
+                    )
+                    return strip_chat_name_vocative(safe, prospect)
+                elif draft_invents_undocumented_claim(campaign, inbound_text, draft):
+                    logger.warning(
+                        "whatsapp inbound openai invented claim (free) "
+                        "prospect_id=%s — defer",
+                        prospect.id,
+                    )
+                    safe = unknown_fact_defer_to_meeting(
+                        topic=_feature_topic_label(inbound_text),
+                        booked_when=None,
+                        inbound_text=inbound_text,
+                        avoid_repeat=draft,
+                    )
+                    return strip_chat_name_vocative(safe, prospect)
+                elif draft_wrong_contrast_for_integration(inbound_text, draft):
+                    logger.warning(
+                        "whatsapp inbound openai contrast-for-integration (free) "
+                        "prospect_id=%s — offline",
+                        prospect.id,
+                    )
+                elif _looks_like_cold_open(draft):
+                    logger.warning(
+                        "whatsapp inbound openai cold-open (free) prospect_id=%s — offline",
+                        prospect.id,
+                    )
+                else:
+                    return strip_chat_name_vocative(draft, prospect)
+
             if draft and utterance_looks_truncated(draft):
                 logger.warning(
                     "whatsapp inbound openai truncated prospect_id=%s — offline",

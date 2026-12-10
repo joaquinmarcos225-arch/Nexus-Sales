@@ -27,7 +27,6 @@ import { useWhatsAppPending } from '../../hooks/useWhatsAppPending.js'
 import { useMeetingsPending } from '../../hooks/useMeetingsPending.js'
 import { useResponderPending } from '../../hooks/useResponderPending.js'
 import { formatLocalDateTime } from '../../utils/instantFormat.js'
-import { RecommendedActionsSection } from '../../components/dashboard/RecommendedActionsSection.jsx'
 import { downloadAnalyticsCsv } from '../../utils/api.js'
 
 function pct(x) {
@@ -217,21 +216,6 @@ export default function DashboardOverview() {
               />
             </div>
           </PageSection>
-
-          <RecommendedActionsSection
-            companyId={companyId}
-            title="Acciones prioritarias"
-            limit={5}
-            showConversationLink
-          />
-
-          <RecommendedActionsSection
-            companyId={companyId}
-            title="Prospectos enfriados"
-            taskKind="silent_reactivation_review"
-            limit={24}
-            showConversationLink
-          />
 
           {showManagerPipeline ? (
             <PageSection

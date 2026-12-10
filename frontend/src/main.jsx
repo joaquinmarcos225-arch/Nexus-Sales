@@ -10,6 +10,11 @@ applyDocumentLocale()
 applyAppViewportSize()
 void registerSalesServiceWorker()
 
+/** Estética v2 (tokens en ui-v2.css). Opt-out: localStorage nexus_ui_v2 = '0' */
+if (localStorage.getItem('nexus_ui_v2') !== '0') {
+  document.documentElement.classList.add('nx-ui-v2')
+}
+
 try {
   document.getElementById('nx-boot-fail')?.remove()
 } catch {

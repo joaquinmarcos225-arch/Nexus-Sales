@@ -60,6 +60,14 @@ class SdrReasoningRead(BaseModel):
     # A/B tracking (opcional): plantilla del banco + estructura asignada.
     bank_template_id: str | None = Field(default=None, max_length=64)
     structure_variant: str | None = Field(default=None, max_length=64)
+    sequence_guards_complete: bool = Field(
+        default=False,
+        description="True si generate_sdr_playbook_touch ya aplicó la cadena completa de guards.",
+    )
+    whatsapp_bubbles: list[str] | None = Field(
+        default=None,
+        description="Cold WA: burbujas finales (3–4) tras guards; se envían tal cual por Meow.",
+    )
 
 
 class RoleAlignmentRead(BaseModel):

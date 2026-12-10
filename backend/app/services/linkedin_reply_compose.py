@@ -1064,6 +1064,13 @@ def compose_linkedin_inbound_reply(
     )
     prior = prior_touches_from_history(messages)
     allow_greeting = conversation_allows_opening_greeting(messages)
+    from app.services.whatsapp_reply_compose import inbound_is_info_question
+
+    angle = _inbound_reply_angle(inbound_text)
+    inbound_product_free = inbound_is_info_question(inbound_text) or _inbound_asks_about_product(
+        inbound_text
+    ) or angle in ("how_it_works", "differentiation", "substantive")
+    li_word_cap = 75 if inbound_product_free else None
 
     if openai_service.openai_configured():
         try:
@@ -1077,14 +1084,45 @@ def compose_linkedin_inbound_reply(
                 interest_level=getattr(prospect, "interest_level", None) or "medium",
                 allow_soft_meeting_close=True,
                 allow_opening_greeting=allow_greeting,
+                max_words=li_word_cap,
+                inbound_channel="linkedin",
+                inbound_product_passthrough=inbound_product_free,
             )
             from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
 
-            draft = _trim_words((draft or "").strip())
+            draft = (draft or "").strip()
+            if not inbound_product_free:
+                draft = _trim_words(draft)
             draft = apply_opening_greeting_policy(draft, allow_greeting=allow_greeting)
             draft = strip_linkedin_chat_signoff(draft)
             draft = enforce_one_meeting_cta_per_message(draft)
             allow_pitch = _inbound_asks_about_product(inbound_text)
+            if inbound_product_free and draft:
+                if utterance_looks_truncated(draft):
+                    logger.warning(
+                        "linkedin inbound openai truncated (free) prospect_id=%s — fallback",
+                        prospect.id,
+                    )
+                elif draft_wrong_contrast_for_integration(inbound_text, draft):
+                    logger.warning(
+                        "linkedin inbound openai contrast-for-integration (free) "
+                        "prospect_id=%s — fallback",
+                        prospect.id,
+                    )
+                elif (not allow_pitch) and _looks_like_unsolicited_product_pitch(draft):
+                    logger.warning(
+                        "linkedin inbound openai pitched without ask (free) "
+                        "prospect_id=%s — fallback",
+                        prospect.id,
+                    )
+                elif _looks_like_cold_email_template(draft):
+                    logger.warning(
+                        "linkedin inbound openai cold/email template (free) "
+                        "prospect_id=%s — fallback",
+                        prospect.id,
+                    )
+                else:
+                    return draft
             if draft and utterance_looks_truncated(draft):
                 logger.warning(
                     "linkedin inbound openai truncated prospect_id=%s — fallback",

@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import re
 
-from app.services.message_structure_variants import connect_prospect_anchor_to_value
-
 _ANCHOR_PARA_RE = re.compile(
     r"(?is)^\s*("
     r"Vi que sos\b[^.!?\n]*[.!]?"
@@ -27,8 +25,18 @@ _VALUE_OPEN_RE = re.compile(
     r"la\s+idea\b|"
     r"hoy\b|"
     r"lo\s+que\s+buscamos\b|"
-    r"habilitamos\b|automatizamos\b|ayudamos\b|centralizamos\b|orquestamos\b"
+    r"(?:nosotros\s+)?(?:habilitamos|automatizamos|ayudamos|centralizamos|orquestamos|facilitamos|unificamos|integrando)\b"
     r")"
+)
+
+# «Vi que sos X. Con Producto…» en el mismo párrafo (típico tras split_linkedin).
+_INLINE_VI_QUE_VALUE_RE = re.compile(
+    r"(?is)(\bVi que sos\b[^.!?\n]+[.!])\s+((?:nosotros\s+)?(?:con|desde)\b.+)$"
+)
+
+# «…, y con Nexus Sales.» sin verbo de oferta — tira la oferta al piso en el split WA.
+_DANGLING_Y_CON_TAIL_RE = re.compile(
+    r"(?is)(?:,\s*y\s+quer[ií]a\s+comentarte[^.!?]*)?\s*,\s*y\s+(?:con|desde)\s+[^.!?]+\.\s*$"
 )
 
 
@@ -45,13 +53,45 @@ def has_disconnected_anchor_value(body: str) -> bool:
     for i in range(len(paras) - 1):
         if _ANCHOR_PARA_RE.match(paras[i]) and _VALUE_OPEN_RE.match(paras[i + 1]):
             return True
-    # Misma línea: «Vi que sos X. Con Producto…» (punto + valor, sin conector)
+    # Misma línea / mismo párrafo: «Vi que sos X. Con Producto…» (punto + valor, sin conector)
+    for para in paras:
+        if _INLINE_VI_QUE_VALUE_RE.search(para):
+            return True
     if re.search(
         r"(?i)\bVi que sos\b[^.!?\n]+[.!]\s+(?:nosotros\s+)?(?:con|desde)\b",
         body or "",
     ):
         return True
     return False
+
+
+def _comma_bridge_anchor_value(anchor: str, value: str) -> str:
+    """Puente fijo regla 3b: «…, y con/desde…» (sin inventar dolor del rol)."""
+    a = (anchor or "").rstrip(".!? ").strip()
+    v = (value or "").strip()
+    if not a:
+        return v
+    if not v:
+        return anchor.strip()
+    if v[0].isupper():
+        v = v[0].lower() + v[1:]
+    return f"{a}, y {v}"
+
+
+def _bridge_inline_vi_que_in_paragraphs(text: str, *, seed: str) -> str:
+    """Une «Vi que sos…». + «Con Producto…» dentro del mismo párrafo."""
+    paras = _paras(text)
+    if not paras:
+        return text
+    out: list[str] = []
+    for para in paras:
+        m = _INLINE_VI_QUE_VALUE_RE.search(para)
+        if not m:
+            out.append(para)
+            continue
+        bridged = _comma_bridge_anchor_value(m.group(1).strip(), m.group(2).strip())
+        out.append((para[: m.start()] + bridged + para[m.end() :]).strip())
+    return "\n\n".join(out).strip()
 
 
 def bridge_anchor_to_value_in_body(
@@ -64,21 +104,11 @@ def bridge_anchor_to_value_in_body(
     if not text:
         return text
 
+    # Primero: cortes dentro del mismo párrafo (no los detecta _ANCHOR_PARA_RE).
+    text = _bridge_inline_vi_que_in_paragraphs(text, seed=seed or "inline")
+
     paras = _paras(text)
     if len(paras) < 2:
-        # Caso «Vi que sos X. Con Y…» en el mismo párrafo
-        m = re.search(
-            r"(?is)(\bVi que sos\b[^.!?\n]+[.!])\s+((?:nosotros\s+)?(?:con|desde)\b.+)$",
-            text,
-        )
-        if m:
-            bridged = connect_prospect_anchor_to_value(
-                m.group(1).strip(),
-                m.group(2).strip(),
-                seed=seed or "bridge1",
-                separate_paragraphs=False,
-            )
-            return (text[: m.start()] + bridged + text[m.end() :]).strip()
         return text
 
     out: list[str] = []
@@ -89,25 +119,36 @@ def bridge_anchor_to_value_in_body(
             and _ANCHOR_PARA_RE.match(paras[i])
             and _VALUE_OPEN_RE.match(paras[i + 1])
         ):
-            bridged = connect_prospect_anchor_to_value(
-                paras[i],
-                paras[i + 1],
-                seed=f"{seed}|{i}" if seed else f"bridge|{i}",
-                separate_paragraphs=False,
-            )
-            # Si connect devolvió dos párrafos (no continuable), forzar un puente suave.
-            if "\n\n" in bridged:
-                a = paras[i].rstrip(".!? ").strip()
-                v = paras[i + 1].strip()
-                if v and v[0].isupper():
-                    v = v[0].lower() + v[1:]
-                bridged = f"{a}, y {v}"
+            bridged = _comma_bridge_anchor_value(paras[i], paras[i + 1])
             out.append(bridged)
             i += 2
             continue
         out.append(paras[i])
         i += 1
     return "\n\n".join(out).strip()
+
+
+def strip_dangling_y_con_product_tail(text: str) -> str:
+    """Quita «, y con Producto.» colgante si el párrafo aún no tiene oferta clara."""
+    from app.services.sequence_first_touch_value_guard import body_has_clear_product_offer
+
+    t = (text or "").strip()
+    if not t or body_has_clear_product_offer(t):
+        return t
+    if not _DANGLING_Y_CON_TAIL_RE.search(t):
+        return t
+    new = _DANGLING_Y_CON_TAIL_RE.sub("", t).rstrip(" ,;")
+    if new and not new.endswith((".", "!", "?")):
+        new += "."
+    return new.strip() or t
+
+
+def repair_dangling_product_bridges_in_body(body: str) -> str:
+    """Párrafo por párrafo: sin puentes muertos antes de compactar/partir burbujas."""
+    paras = _paras(body)
+    if not paras:
+        return (body or "").strip()
+    return "\n\n".join(strip_dangling_y_con_product_tail(p) for p in paras).strip()
 
 
 def enforce_anchor_value_bridge(
@@ -120,9 +161,14 @@ def enforce_anchor_value_bridge(
     text = (body or "").strip()
     if not text or not sequence_first_touch:
         return text
+    text = repair_dangling_product_bridges_in_body(text)
     if not has_disconnected_anchor_value(text):
         return text
-    return bridge_anchor_to_value_in_body(text, seed=seed)
+    bridged = bridge_anchor_to_value_in_body(text, seed=seed)
+    # Idempotente: una pasada extra por si quedó corte tras reordenar párrafos.
+    if has_disconnected_anchor_value(bridged):
+        bridged = bridge_anchor_to_value_in_body(bridged, seed=f"{seed}|2")
+    return bridged
 
 
 def anchor_bridge_rules_for_prompt(*, sequence_first_touch: bool) -> str:

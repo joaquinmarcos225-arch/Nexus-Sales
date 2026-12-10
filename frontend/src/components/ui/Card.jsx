@@ -31,9 +31,11 @@ export function Card({
  */
 export function StatCard({ label, value, hint, className = '' }) {
   return (
-    <Card className={className} padding="md">
-      <p className="nx-kicker text-nx-muted">{label}</p>
-      <p className="mt-2 text-2xl font-semibold tracking-tight text-nx-ink tabular-nums">{value}</p>
+    <Card className={['nx-stat-card', className].filter(Boolean).join(' ')} padding="md">
+      <p className="nx-stat-label">{label}</p>
+      <p className="nx-stat-value mt-2 text-2xl font-semibold tracking-tight text-nx-ink tabular-nums">
+        {value}
+      </p>
       {hint ? <p className="mt-1.5 text-xs leading-relaxed text-nx-muted">{hint}</p> : null}
     </Card>
   )

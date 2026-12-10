@@ -501,12 +501,20 @@ def _campaign_dict(campaign: Campaign, seller: User | None) -> dict[str, str]:
 
 
 def _product_dict(product: Product | None) -> dict[str, str]:
+    from app.services.product_offering import normalize_offering_kind
+
     if product is None:
-        return {"name": "", "description": "", "value_proposition": ""}
+        return {
+            "name": "",
+            "description": "",
+            "value_proposition": "",
+            "offering_kind": "product",
+        }
     return {
         "name": product.name or "",
         "description": product.description or "",
         "value_proposition": product.value_proposition or "",
+        "offering_kind": normalize_offering_kind(getattr(product, "offering_kind", None)).value,
     }
 
 
@@ -854,6 +862,10 @@ def _reset_sequence_for_regenerate(db: Session, *, prospect: Prospect) -> None:
     prospect.sequence_paused = False
     prospect.sequence_fired_milestones = "[]"
     prospect.next_touch_at = None
+    prospect.linkedin_assisted_draft = None
+    prospect.linkedin_assist_status = None
+    prospect.linkedin_assist_session_id = None
+    prospect.whatsapp_assisted_draft = None
     if prospect.sequence_started_at is not None and (sent == 0 or testing_reset):
         prospect.sequence_started_at = None
         if prospect.ownership_status == ProspectOwnershipStatus.en_secuencia.value:
@@ -1599,28 +1611,20 @@ def _build_preview_touch_body(
                 return body
             except HTTPException:
                 raise
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "generate_sequence_preview day1_openai_fallback prospect_id=%s",
+                    "generate_sequence_preview day1_openai_failed prospect_id=%s",
                     prospect.id,
                     exc_info=True,
                 )
-        from app.services.openai_fallback import apply_fallback_marker_to_body, build_sdr_playbook_fallback_json
-
-        raw = build_sdr_playbook_fallback_json(
-            channel=channel,
-            prospect=p_dict,
-            campaign=c_dict,
-            product=pr_dict,
-            step_day=step_day,
-            step_objective=step_objective,
-            prior_touches=prior,
+                raise HTTPException(
+                    status_code=503,
+                    detail="OpenAI no generó la vista previa; no usamos plantilla.",
+                ) from exc
+        raise HTTPException(
+            status_code=503,
+            detail="OpenAI no está configurada. Definí OPENAI_API_KEY para la vista previa.",
         )
-        data = json.loads(raw)
-        body = apply_fallback_marker_to_body((data.get("body") or "").strip())
-        if channel == "email" and (data.get("subject") or "").strip():
-            return f"Asunto: {data['subject'].strip()}\n\n{body}"
-        return body
     return _template_body(step_day, channel, prospect, product)
 
 
@@ -1716,6 +1720,156 @@ def _raise_sdr_generation_error(exc: Exception) -> None:
     ) from exc
 
 
+def _should_skip_first_touch_vp_inject(body: str, *, openai_first_touch: bool) -> bool:
+    """Evita inyectar VP de ficha si OpenAI ya dejó una oferta clara en el 1.er toque."""
+    if not openai_first_touch:
+        return False
+    from app.services.sequence_first_touch_value_guard import body_has_clear_product_offer
+
+    if body_has_clear_product_offer(body or ""):
+        return True
+    import re
+
+    return len((body or "").strip()) >= 100 and bool(
+        re.search(
+            r"(?i)\b(ofrecemos|ayudamos|facilitamos|contamos|brindamos|proveemos)\b",
+            body or "",
+        )
+    )
+
+
+def _apply_outbound_sequence_guards(
+    *,
+    body: str,
+    subject: str | None,
+    channel: str,
+    day: int,
+    prior: list[dict[str, Any]],
+    sequence_first: bool,
+    prospect: Prospect,
+    campaign: Campaign,
+    product: Product | None,
+    openai_first_touch: bool = False,
+) -> tuple[str | None, str]:
+    """
+    Guards de secuencia tras generar el borrador.
+    Si el playbook ya corrió la cadena completa, no llamar (ver sequence_guards_complete).
+    """
+    from app.services.followup_anchor_guard import enforce_no_role_anchor_on_followup
+    from app.services.sequence_anchor_bridge_guard import enforce_anchor_value_bridge
+    from app.services.sequence_cta_guard import (
+        enforce_cta_repeat_limit,
+        enforce_one_meeting_cta_per_message,
+        polish_outbound_meeting_cta,
+    )
+    from app.services.sequence_close_guard import enforce_close_and_cta
+    from app.services.sequence_interest_check_guard import enforce_no_interest_check
+    from app.services.sequence_value_once_guard import enforce_value_said_once
+    from app.services.sequence_product_name_guard import enforce_product_name_limit
+    from app.services.sequence_followup_value_guard import enforce_followup_value_angle
+    from app.services.sequence_followup_leverage_guard import (
+        enforce_followup_prior_leverage,
+    )
+    from app.services.sequence_structure_order_guard import (
+        enforce_outbound_structure_order,
+    )
+
+    product_dict = _product_dict(product)
+    pid = getattr(prospect, "id", "") or ""
+
+    if sequence_first:
+        from app.services.cold_message_bank import _ensure_role_and_company
+        from app.services.outreach_display_names import (
+            prospect_company_for_outreach,
+            prospect_role_for_outreach,
+        )
+
+        rol = prospect_role_for_outreach(
+            getattr(prospect, "role", None),
+            getattr(prospect, "name", None),
+            company_name=getattr(prospect, "company_name", None),
+        )
+        emp = prospect_company_for_outreach(
+            company_name=getattr(prospect, "company_name", None),
+            email=getattr(prospect, "email", None),
+            source_provider=getattr(prospect, "source_provider", None),
+        )
+        body = _ensure_role_and_company(
+            body or "",
+            slots={
+                "empresa": emp or "",
+                "rol": rol or "",
+                "marca": str(company_brand_name(campaign) or ""),
+            },
+        )
+        body = enforce_anchor_value_bridge(
+            body=body,
+            sequence_first_touch=True,
+            seed=f"{pid}|{day}",
+        )
+    body = enforce_no_role_anchor_on_followup(
+        body=body, sequence_first_touch=sequence_first
+    )
+    body = enforce_followup_prior_leverage(
+        body=body,
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+    )
+    body = enforce_cta_repeat_limit(body=body, prior_touches=prior)
+    body = enforce_close_and_cta(body=body, prior_touches=prior)
+    body = enforce_no_interest_check(body=body, prior_touches=prior)
+    body = enforce_value_said_once(
+        body=body,
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+    )
+    body = enforce_product_name_limit(
+        body=body or "",
+        product_name=str(product_dict.get("name") or ""),
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+        brand=str(company_brand_name(campaign) or ""),
+    )
+    from app.services.sequence_first_touch_value_guard import (
+        enforce_first_touch_product_offer,
+    )
+
+    if sequence_first:
+        body = enforce_first_touch_product_offer(
+            body=body or "",
+            product=product_dict,
+            sequence_first_touch=True,
+            seed=f"{pid}|{day}|ft-offer",
+        )
+    body = enforce_followup_value_angle(
+        body=body or "",
+        product=product_dict,
+        prior_touches=prior,
+        sequence_first_touch=sequence_first,
+        step_day=day,
+    )
+    body = enforce_one_meeting_cta_per_message(body or "")
+    body = enforce_outbound_structure_order(body or "")
+    body = polish_outbound_meeting_cta(body or "")
+
+    subj_out = (subject or "").strip() or None
+    if channel == "email" and sequence_first:
+        from app.services.sequence_email_subject_guard import enforce_value_email_subject
+
+        subj_out = enforce_value_email_subject(
+            subject=subj_out,
+            product=product_dict,
+            company=(getattr(prospect, "company_name", None) or "").strip(),
+            seed=f"{pid}|{day}|{subj_out or ''}",
+            sequence_first_touch=sequence_first,
+            channel="email",
+        )
+    from app.services.sequence_bank_copy_guard import enforce_bank_outbound_quality
+
+    body = enforce_bank_outbound_quality(body or "")
+    return subj_out, body
+
+
 def _generate_real_touch_content(
     db: Session,
     *,
@@ -1776,51 +1930,29 @@ def _generate_real_touch_content(
     fallback_used = False
     subj: str | None = None
     body = ""
+    reason: Any = None
 
     if not openai_configured():
-        from app.services.openai_fallback import (
-            apply_fallback_marker_to_body,
-            build_sdr_playbook_fallback_json,
-            is_openai_fallback_enabled,
+        raise HTTPException(
+            status_code=503,
+            detail="OpenAI no está configurada. Definí OPENAI_API_KEY para generar mensajes reales.",
         )
-
-        if not is_openai_fallback_enabled():
-            raise HTTPException(
-                status_code=503,
-                detail="OpenAI no está configurada. Definí OPENAI_API_KEY para generar mensajes reales.",
-            )
-        import json
-
-        raw = build_sdr_playbook_fallback_json(
+    try:
+        subj, body, reason = sdr_pb.generate_sdr_playbook_touch(
             channel=step.channel,
             prospect=_prospect_dict(prospect),
             campaign=_campaign_dict(campaign, seller),
             product=_product_dict(product),
+            education=education,
             step_day=step.day,
             step_objective=step.objective,
             prior_touches=prior,
+            tone=campaign.tone or "",
         )
-        data = json.loads(raw)
-        body = apply_fallback_marker_to_body((data.get("body") or "").strip())
-        subj = (data.get("subject") or "").strip() or None
-        fallback_used = True
-    else:
-        try:
-            subj, body, _reason = sdr_pb.generate_sdr_playbook_touch(
-                channel=step.channel,
-                prospect=_prospect_dict(prospect),
-                campaign=_campaign_dict(campaign, seller),
-                product=_product_dict(product),
-                education=education,
-                step_day=step.day,
-                step_objective=step.objective,
-                prior_touches=prior,
-                tone=campaign.tone or "",
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _raise_sdr_generation_error(exc)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_sdr_generation_error(exc)
 
     from app.services.openai_fallback import FALLBACK_MARKER
 
@@ -1833,110 +1965,76 @@ def _generate_real_touch_content(
             detail="La IA no devolvió un mensaje válido para este toque.",
         )
 
-    # Guards outbound también en fallback / paths que no pasaron el playbook limpio.
     sequence_first = not bool(prior)
-    from app.services.followup_anchor_guard import enforce_no_role_anchor_on_followup
-    from app.services.sequence_anchor_bridge_guard import enforce_anchor_value_bridge
-    from app.services.sequence_cta_guard import (
-        enforce_cta_repeat_limit,
-        enforce_one_meeting_cta_per_message,
+    openai_first_touch = (
+        reason is not None
+        and getattr(reason, "bank_template_id", None) == "openai_product_first_touch"
     )
-    from app.services.sequence_close_guard import enforce_close_and_cta
-    from app.services.sequence_interest_check_guard import enforce_no_interest_check
-    from app.services.sequence_value_once_guard import enforce_value_said_once
-    from app.services.sequence_product_name_guard import enforce_product_name_limit
-    from app.services.sequence_followup_value_guard import enforce_followup_value_angle
-    from app.services.sequence_followup_leverage_guard import (
-        enforce_followup_prior_leverage,
-    )
-    from app.services.sequence_structure_order_guard import (
-        enforce_outbound_structure_order,
+    product_dict = _product_dict(product)
+    pid = getattr(prospect, "id", "") or ""
+
+    from app.services.openai_outbound_free import (
+        is_openai_outbound_passthrough,
+        outbound_openai_mandatory,
     )
 
-    if sequence_first:
-        from app.services.cold_message_bank import _ensure_role_and_company
-        from app.services.outreach_display_names import (
-            prospect_company_for_outreach,
-            prospect_role_for_outreach,
-        )
+    wa_passthrough = bool(
+        reason is not None and is_openai_outbound_passthrough(reason)
+    )
+    playbook_guards_done = bool(
+        reason is not None and getattr(reason, "sequence_guards_complete", False)
+    )
+    if wa_passthrough or playbook_guards_done:
+        subject, body = subj, body
+        from app.services.outbound_channel_contract import finalize_outbound_channel_body
 
-        rol = prospect_role_for_outreach(
-            getattr(prospect, "role", None),
-            getattr(prospect, "name", None),
-            company_name=getattr(prospect, "company_name", None),
+        body = finalize_outbound_channel_body(
+            step.channel,
+            body,
+            whatsapp_bubbles=(
+                list(getattr(reason, "whatsapp_bubbles", None) or [])
+                if step.channel == "whatsapp"
+                else None
+            ),
+            product=product_dict if step.channel == "linkedin" else None,
+            prior_touches=prior if step.channel == "linkedin" else None,
         )
-        emp = prospect_company_for_outreach(
-            company_name=getattr(prospect, "company_name", None),
-            email=getattr(prospect, "email", None),
-            source_provider=getattr(prospect, "source_provider", None),
-        )
-        body = _ensure_role_and_company(
-            body or "",
-            slots={
-                "empresa": emp or "",
-                "rol": rol or "",
-                "marca": str(company_brand_name(campaign) or ""),
-            },
-        )
-        body = enforce_anchor_value_bridge(
+    else:
+        if outbound_openai_mandatory():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": (
+                        "OpenAI no entregó copy final para este toque. "
+                        "No aplicamos plantilla ni guards de banco."
+                    ),
+                    "openai_required": True,
+                    "channel": step.channel,
+                },
+            )
+        subject, body = _apply_outbound_sequence_guards(
             body=body,
-            sequence_first_touch=True,
-            seed=f"{getattr(prospect, 'id', '')}|{day}",
+            subject=subj,
+            channel=step.channel,
+            day=day,
+            prior=prior,
+            sequence_first=sequence_first,
+            prospect=prospect,
+            campaign=campaign,
+            product=product,
+            openai_first_touch=openai_first_touch,
         )
-    body = enforce_no_role_anchor_on_followup(
-        body=body, sequence_first_touch=sequence_first
-    )
-    body = enforce_followup_prior_leverage(
-        body=body,
-        prior_touches=prior,
-        sequence_first_touch=sequence_first,
-    )
-    body = enforce_cta_repeat_limit(body=body, prior_touches=prior)
-    body = enforce_close_and_cta(body=body, prior_touches=prior)
-    body = enforce_no_interest_check(body=body, prior_touches=prior)
-    body = enforce_value_said_once(
-        body=body,
-        prior_touches=prior,
-        sequence_first_touch=sequence_first,
-    )
-    body = enforce_product_name_limit(
-        body=body or "",
-        product_name=str((_product_dict(product) or {}).get("name") or ""),
-        prior_touches=prior,
-        sequence_first_touch=sequence_first,
-        brand=str(company_brand_name(campaign) or ""),
-    )
-    from app.services.sequence_first_touch_value_guard import (
-        enforce_first_touch_product_offer,
-    )
+    if not fallback_used and not wa_passthrough and not outbound_openai_mandatory():
+        from app.services.sequence_bank_copy_guard import mandatory_outbound_polish
 
-    body = enforce_first_touch_product_offer(
-        body=body or "",
-        product=_product_dict(product),
-        sequence_first_touch=sequence_first,
-        seed=f"{getattr(prospect, 'id', '')}|{day}|ft-offer",
-    )
-    body = enforce_followup_value_angle(
-        body=body or "",
-        product=_product_dict(product),
-        prior_touches=prior,
-        sequence_first_touch=sequence_first,
-        step_day=day,
-    )
-    body = enforce_one_meeting_cta_per_message(body or "")
-    body = enforce_outbound_structure_order(body or "")
-
-    subject = (subj or "").strip() or None
-    if step.channel == "email":
-        from app.services.sequence_email_subject_guard import enforce_value_email_subject
-
-        subject = enforce_value_email_subject(
+        subject, body = mandatory_outbound_polish(
             subject=subject,
-            product=_product_dict(product),
+            body=body,
+            channel=step.channel,
+            product=product_dict,
             company=(getattr(prospect, "company_name", None) or "").strip(),
-            seed=f"{getattr(prospect, 'id', '')}|{day}|{subject or ''}",
+            seed=f"{pid}|{day}|preview-polish",
             sequence_first_touch=sequence_first,
-            channel="email",
         )
     if step.channel == "email" and not subject:
         raise HTTPException(
@@ -1944,11 +2042,43 @@ def _generate_real_touch_content(
             detail="La IA no devolvió un asunto válido para el email.",
         )
 
+    if step.channel == "linkedin" and openai_configured() and not fallback_used:
+        from app.services.linkedin_assisted_service import _linkedin_template_draft_not_allowed
+
+        if _linkedin_template_draft_not_allowed(body):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": (
+                        "LinkedIn devolvió copy de plantilla/banco. "
+                        "No se guarda; reintentá el toque."
+                    ),
+                    "openai_required": True,
+                    "channel": "linkedin",
+                },
+            )
+
+    if step.channel == "linkedin" and openai_configured():
+        from app.services.linkedin_assisted_service import _linkedin_template_draft_not_allowed
+
+        if _linkedin_template_draft_not_allowed(body):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": (
+                        "No se guarda plantilla/banco en LinkedIn. "
+                        "Solo copy generado por OpenAI."
+                    ),
+                    "openai_required": True,
+                    "channel": "linkedin",
+                },
+            )
+
     message_body = body
     if step.channel == "email" and subject:
         message_body = f"Asunto: {subject}\n\n{body}"
 
-    return {
+    touch_out: dict[str, Any] = {
         "day": day,
         "channel": step.channel,
         "objective": step.objective,
@@ -1958,6 +2088,20 @@ def _generate_real_touch_content(
         "body_preview": _message_preview(message_body),
         "fallback_test": fallback_used,
     }
+    if step.channel == "whatsapp":
+        from app.services.lead_sourcing.sdr_playbook_outreach import (
+            whatsapp_bubbles_from_body,
+        )
+
+        stored_bubs = (
+            list(getattr(reason, "whatsapp_bubbles", None) or [])
+            if reason is not None
+            else []
+        )
+        touch_out["whatsapp_bubbles"] = (
+            stored_bubs if stored_bubs else whatsapp_bubbles_from_body(body)
+        )
+    return touch_out
 
 
 def generate_sequence_preview(
@@ -2418,11 +2562,32 @@ def execute_sequence_touch(
         _maybe_reset_retryable_touch(prospect, day)
         existing_entry = _touch_log(prospect).get(str(day), {})
 
+    if step.channel == "linkedin":
+        from app.services.linkedin_assisted_service import purge_invalid_linkedin_assisted_draft
+
+        if purge_invalid_linkedin_assisted_draft(prospect):
+            existing_entry = _touch_log(prospect).get(str(day), {})
+
     if step.channel == "linkedin" and existing_entry.get("status") == TOUCH_GENERADO:
-        has_queue_body = bool(
-            (prospect.linkedin_assisted_draft or "").strip()
-            or (existing_entry.get("message_body") or "").strip()
-            or (existing_entry.get("body") or "").strip()
+        log_body = (existing_entry.get("message_body") or existing_entry.get("body") or "").strip()
+        if log_body:
+            from app.services.linkedin_assisted_service import _linkedin_template_draft_not_allowed
+
+            if _linkedin_template_draft_not_allowed(log_body):
+                _reset_touch_for_retry(prospect, day)
+                existing_entry = _touch_log(prospect).get(str(day), {})
+        def _linkedin_queue_body_usable(raw: str | None) -> bool:
+            from app.services.linkedin_assisted_service import (
+                _linkedin_template_draft_not_allowed,
+            )
+
+            text = (raw or "").strip()
+            return bool(text) and not _linkedin_template_draft_not_allowed(text)
+
+        has_queue_body = (
+            _linkedin_queue_body_usable(prospect.linkedin_assisted_draft)
+            or _linkedin_queue_body_usable(existing_entry.get("message_body"))
+            or _linkedin_queue_body_usable(existing_entry.get("body"))
         )
         if has_queue_body:
             raise HTTPException(
@@ -2536,7 +2701,11 @@ def execute_sequence_touch(
                         )
                         draft_body = (content.get("message_body") or content.get("body") or "").strip()
                         if draft_body:
-                            prospect.linkedin_assisted_draft = draft_body
+                            from app.services.linkedin_assisted_service import (
+                                _store_linkedin_assisted_draft,
+                            )
+
+                            _store_linkedin_assisted_draft(prospect, draft_body)
                             _persist_touch_draft(prospect, _draft_by_day(prospect), content)
                             log = _touch_log(prospect)
                             entry = dict(log.get(str(day)) or {})
@@ -2756,6 +2925,14 @@ def execute_sequence_touch(
             li_action = queue_linkedin_sequence_touch(
                 db, prospect, campaign, message_body, log_event=True
             )
+            from app.services.linkedin_assisted_service import reconcile_linkedin_assisted_draft
+
+            reconcile_linkedin_assisted_draft(
+                db,
+                prospect,
+                campaign,
+                preferred_body=str(content.get("body") or message_body or ""),
+            )
             if li_action == "skip":
                 result = _auto_omit_sequence_touch(
                     db,
@@ -2803,6 +2980,9 @@ def execute_sequence_touch(
             if sequence_whatsapp_touch_uses_native_meow(
                 db, campaign=campaign, day=day, channel=step.channel, prospect=prospect, user=user
             ):
+                wa_bubs = content.get("whatsapp_bubbles")
+                if not isinstance(wa_bubs, list):
+                    wa_bubs = None
                 whatsapp_delivery = deliver_sequence_whatsapp_touch_native(
                     db,
                     user=user,
@@ -2810,6 +2990,7 @@ def execute_sequence_touch(
                     prospect=prospect,
                     day=day,
                     body=str(content.get("body") or message_body or ""),
+                    whatsapp_bubbles=wa_bubs,
                 )
                 msg = db.get(OutreachMessage, int(whatsapp_delivery["message_id"]))
                 if msg is None:
@@ -3543,6 +3724,10 @@ def ensure_single_assisted_live_queue(
         return changed
 
     nxt = next_executable_day(prospect, campaign)
+    if nxt is None:
+        # Sin secuencia arrancada (o ya terminó): no borrar borradores preparados;
+        # is_queue_eligible decide visibilidad.
+        return changed
     step = _playbook_step(nxt, campaign) if nxt is not None else None
     channel = str(getattr(step, "channel", None) or "").strip().lower() if step else ""
 

@@ -6,6 +6,8 @@ import re
 
 from app.services.outreach_display_names import company_label_for_outreach
 
+_SUBJECT_LINE_RE = re.compile(r"(?im)^(?:subject|asunto)\s*:\s*.+\s*$")
+
 _OPORTUNO_RE = re.compile(
     r"(?i)me pareci[oó] oportuno escribirte por tu lugar como"
 )
@@ -103,11 +105,103 @@ def linkedin_copy_is_repetitive(
     return bool(linkedin_copy_issues(text, company=company, product=product))
 
 
+def strip_email_artifacts_from_linkedin_body(text: str | None) -> str:
+    """Quita asunto de mail que la IA a veces pega en un DM de LinkedIn."""
+    raw = (text or "").replace("\r\n", "\n").strip()
+    if not raw:
+        return ""
+    lines = raw.split("\n")
+    kept: list[str] = []
+    for ln in lines:
+        if _SUBJECT_LINE_RE.match(ln.strip()):
+            continue
+        kept.append(ln)
+    out = "\n".join(kept).strip()
+    return re.sub(r"\n{3,}", "\n\n", out)
+
+
+def linkedin_body_looks_like_email(text: str | None) -> bool:
+    """True si el copy no respeta formato DM (asunto, longitud, párrafos extra)."""
+    body = (text or "").strip()
+    if not body:
+        return True
+    if _SUBJECT_LINE_RE.search(body):
+        return True
+    if len(body) > 520:
+        return True
+    paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+    return len(paras) > 4
+
+
+def collapse_linkedin_excess_paragraphs(text: str | None) -> str:
+    """Reduce copy tipo email a 4 párrafos: A | B | C | D."""
+    body = strip_email_artifacts_from_linkedin_body(text)
+    paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+    if len(paras) <= 4:
+        return body
+    cta_idx = next((i for i in range(len(paras) - 1, -1, -1) if "?" in paras[i]), len(paras) - 1)
+    cta = paras[cta_idx]
+    a = paras[0] if paras else ""
+    b = paras[1] if len(paras) > 1 else ""
+    middle = paras[2:cta_idx] if cta_idx > 2 else []
+    if not middle:
+        return body
+    anchor = next((p for p in middle if re.search(r"(?i)\bvi que sos\b", p)), middle[0])
+    if len(middle) > 1:
+        rest = " ".join(middle[1:])
+        if rest and len(anchor) < 320:
+            anchor = f"{anchor.rstrip('.!? ')}. {rest.strip()}"
+    anchor = anchor.strip()
+    if len(anchor) > 480:
+        anchor = anchor[:477].rsplit(" ", 1)[0] + "…"
+    parts = [p for p in (a, b, anchor, cta) if p]
+    return "\n\n".join(parts[:4])
+
+
+def finalize_linkedin_openai_body(text: str | None) -> str:
+    """Post-IA: DM LinkedIn, no mail."""
+    return collapse_linkedin_excess_paragraphs(text)
+
+
+def apply_linkedin_openai_delivery_guards(
+    text: str | None,
+    *,
+    product: dict | None = None,
+    prior_touches: list | None = None,
+) -> str:
+    """
+    Post-IA obligatorio en cola LinkedIn: tono patrocinio, CTA reunión, párrafos DM.
+    Idempotente: se puede ejecutar en cada poll sin romper copy ya válido.
+    """
+    prod = dict(product or {})
+    prior = list(prior_touches or [])
+    body = finalize_linkedin_openai_body(text)
+    if not body:
+        return ""
+    from app.services.product_offering import scrub_sponsorship_linkedin_body
+
+    body = scrub_sponsorship_linkedin_body(body, prod)
+    from app.services.sequence_close_guard import ensure_meeting_cta
+    from app.services.sequence_cta_guard import (
+        enforce_cta_repeat_limit,
+        polish_outbound_meeting_cta,
+    )
+
+    body = ensure_meeting_cta(body, prior_touches=prior)
+    body = polish_outbound_meeting_cta(body)
+    if prior:
+        body = enforce_cta_repeat_limit(body=body, prior_touches=prior)
+    body = split_linkedin_paragraphs_if_muro(body)
+    return body.strip()
+
+
 def polish_linkedin_outbound(
     text: str | None,
     *,
     company: str = "",
     product: str = "",
+    sequence_first_touch: bool = False,
+    anchor_bridge_seed: str = "",
 ) -> str:
     """
     Recorte mecánico: una mención de empresa, una de producto.
@@ -115,7 +209,7 @@ def polish_linkedin_outbound(
     """
     if not isinstance(text, str):
         return text or ""
-    body = text.replace("\r\n", "\n").strip()
+    body = finalize_linkedin_openai_body(text)
     company = company if isinstance(company, str) else ""
     product = product if isinstance(product, str) else ""
     if not body:
@@ -139,7 +233,47 @@ def polish_linkedin_outbound(
     body = re.sub(r"[ \t]+\n", "\n", body)
     body = re.sub(r" {2,}", " ", body)
     body = re.sub(r"\n{3,}", "\n\n", body)
+    body = split_linkedin_paragraphs_if_muro(body)
+    if sequence_first_touch:
+        from app.services.sequence_anchor_bridge_guard import enforce_anchor_value_bridge
+
+        body = enforce_anchor_value_bridge(
+            body=body,
+            sequence_first_touch=True,
+            seed=anchor_bridge_seed or "li-polish",
+        )
     return body.strip()
+
+
+_CTA_SENTENCE_RE = re.compile(
+    r"(?is)(¿[^?]*(?:agend|llamada|reuni|coordin|charla|videollamada)[^?]*\?)\s*$"
+)
+
+
+def split_linkedin_paragraphs_if_muro(text: str) -> str:
+    """Si el mensaje es un solo bloque, parte en saludo | valor | CTA."""
+    raw = (text or "").replace("\r\n", "\n").strip()
+    if not raw or "\n\n" in raw:
+        return raw
+    if len(raw) < 180:
+        return raw
+    cta_m = _CTA_SENTENCE_RE.search(raw)
+    if not cta_m:
+        return raw
+    cta = cta_m.group(1).strip()
+    lead = raw[: cta_m.start()].strip()
+    if not lead:
+        return raw
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", lead) if s.strip()]
+    if len(sents) < 2:
+        return f"{lead}\n\n{cta}"
+    opening = " ".join(sents[:2]).strip()
+    middle = " ".join(sents[2:]).strip() if len(sents) > 2 else ""
+    parts = [p for p in (opening, middle, cta) if p]
+    return "\n\n".join(parts)
+
+
+_GREETING_LINE_RE = re.compile(r"(?i)^(hola|buen|buenas|qu[eé]\s+tal)")
 
 
 def _offered_product_name(text: str) -> str:

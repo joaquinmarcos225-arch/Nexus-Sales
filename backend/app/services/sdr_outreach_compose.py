@@ -209,13 +209,12 @@ def generate_playbook_touch_for_prospect(
     except Exception:
         pass
 
+    from app.services.openai_outbound_free import outbound_openai_mandatory
     from app.services.user_outreach_style import style_record_for_user
 
-    seller_style = (
-        style_record_for_user(db, int(campaign.seller_id))
-        if getattr(campaign, "seller_id", None)
-        else None
-    )
+    seller_style = None
+    if not outbound_openai_mandatory() and getattr(campaign, "seller_id", None):
+        seller_style = style_record_for_user(db, int(campaign.seller_id))
 
     subject, body, _reason = generate_sdr_playbook_touch(
         channel=step.channel,

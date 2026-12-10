@@ -32,6 +32,7 @@ import DashboardSectionGoLive from './pages/dashboard/DashboardSectionGoLive.jsx
 import DashboardSectionOutreach from './pages/dashboard/DashboardSectionOutreach.jsx'
 import DashboardSectionResponder from './pages/dashboard/DashboardSectionResponder.jsx'
 import DashboardPipelinePage from './pages/dashboard/DashboardPipelinePage.jsx'
+import PrimerCliente48hPage from './pages/ayuda/PrimerCliente48hPage.jsx'
 import { TutorialProvider } from './context/TutorialContext.jsx'
 export default function App() {
   return (
@@ -125,6 +126,7 @@ export default function App() {
             <Route path="operaciones" element={<Navigate to="/dashboard" replace />} />
             <Route path="mi-perfil" element={<MiPerfilPage />} />
             <Route path="soporte" element={<SoportePage />} />
+            <Route path="ayuda/48h" element={<PrimerCliente48hPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>

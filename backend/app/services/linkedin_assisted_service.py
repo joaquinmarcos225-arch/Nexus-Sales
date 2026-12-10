@@ -208,6 +208,44 @@ def _priority_for(prospect: Prospect) -> str:
     return "baja"
 
 
+def _store_linkedin_assisted_draft(
+    prospect: Prospect,
+    draft: str | None,
+    *,
+    product: dict | None = None,
+    prior_touches: list | None = None,
+) -> str:
+    """
+    Persiste borrador LinkedIn. Con OpenAI: nunca reemplazar copy IA por plantilla/banco.
+    """
+    from app.services.outbound_channel_contract import finalize_outbound_channel_body
+    from app.services import openai_service
+
+    prev = (prospect.linkedin_assisted_draft or "").strip()
+    text = finalize_outbound_channel_body(
+        "linkedin",
+        (draft or "").strip(),
+        product=product,
+        prior_touches=prior_touches,
+    )
+    # Siempre: plantilla banco cold/CRM → no es borrador válido en cola (copy IA pasa).
+    if _linkedin_template_draft_not_allowed(text):
+        if prev and not _linkedin_template_draft_not_allowed(prev):
+            logger.warning(
+                "linkedin_assisted_draft blocked template overwrite prospect_id=%s",
+                getattr(prospect, "id", None),
+            )
+            return prev
+        logger.warning(
+            "linkedin_assisted_draft rejected template prospect_id=%s",
+            getattr(prospect, "id", None),
+        )
+        prospect.linkedin_assisted_draft = None
+        return ""
+    prospect.linkedin_assisted_draft = text or None
+    return text
+
+
 def mark_draft_suggested(
     db: Session,
     prospect: Prospect,
@@ -218,10 +256,9 @@ def mark_draft_suggested(
     first_touch: bool = False,
 ) -> None:
     """Secuencia o prepare: Nexus sugirió contacto LinkedIn."""
-    text = (draft or "").strip()
-    # Guardar el borrador íntegro: Enviar mensaje copia/pega TODO (no burbujas parciales).
-    stored = text
-    prospect.linkedin_assisted_draft = stored
+    stored = _store_linkedin_assisted_draft(prospect, draft)
+    if not stored:
+        return
     # Reabrir cola tras mark-sent (réplica inbound): sent + marked_sent_at ocultan el item.
     prospect.linkedin_sdr_marked_sent_at = None
     _set_assist_status(prospect, STATUS_SUGGESTED)
@@ -273,7 +310,7 @@ def mark_connection_check_pending(
 
     # Conservar borrador existente si no pasan uno nuevo (evita borrarlo en re-intentos).
     if pending_draft is not None:
-        prospect.linkedin_assisted_draft = (pending_draft or "").strip() or None
+        _store_linkedin_assisted_draft(prospect, pending_draft)
     prospect.linkedin_assist_session_id = None
     if read_assist_status(prospect) != STATUS_SENT:
         _set_assist_status(prospect, STATUS_SUGGESTED)
@@ -282,7 +319,7 @@ def mark_connection_check_pending(
     if already:
         # No reiniciar el reloj de 120s en cada refresh.
         if pending_draft is not None and (pending_draft or "").strip():
-            prospect.linkedin_assisted_draft = (pending_draft or "").strip()
+            _store_linkedin_assisted_draft(prospect, pending_draft)
         return
 
     active = _count_company_checking(db, int(prospect.company_id))
@@ -423,7 +460,7 @@ def mark_connect_suggested(
     # Conservamos el borrador del toque para post-aceptación; no se ofrece como InMail.
     draft = (pending_draft or "").strip() or None
     if draft:
-        prospect.linkedin_assisted_draft = draft
+        _store_linkedin_assisted_draft(prospect, draft)
     elif not (prospect.linkedin_assisted_draft or "").strip():
         prospect.linkedin_assisted_draft = None
     prospect.linkedin_assist_session_id = None
@@ -455,6 +492,22 @@ def queue_linkedin_sequence_touch(
     *,
     log_event: bool = True,
 ) -> str:
+    text_in = (draft_body or "").strip()
+    if text_in and _linkedin_template_draft_not_allowed(text_in):
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": (
+                    "LinkedIn: plantilla/banco rechazada. "
+                    "Solo se encola copy de OpenAI."
+                ),
+                "openai_required": True,
+                "channel": "linkedin",
+            },
+        )
+    draft_body = text_in
     """
     Decide qué acción de LinkedIn encolar.
 
@@ -510,19 +563,19 @@ def queue_linkedin_sequence_touch(
     if status == CONN_INVITE_PENDING:
         draft = (draft_body or "").strip()
         if draft:
-            prospect.linkedin_assisted_draft = draft
+            _store_linkedin_assisted_draft(prospect, draft)
         return "connect"
 
     if status == CONN_CHECKING:
         draft = (draft_body or "").strip()
         if draft:
-            prospect.linkedin_assisted_draft = draft
+            _store_linkedin_assisted_draft(prospect, draft)
         return "checking"
 
     if status == CONN_CHECK_QUEUED:
         draft = (draft_body or "").strip()
         if draft:
-            prospect.linkedin_assisted_draft = draft
+            _store_linkedin_assisted_draft(prospect, draft)
         return "checking"
 
     if status == CONN_CHECK_FAILED:
@@ -565,7 +618,7 @@ def mark_connect_sent(db: Session, prospect: Prospect) -> str:
         draft = None
         prospect.linkedin_assisted_draft = None
     if draft:
-        prospect.linkedin_assisted_draft = draft
+        _store_linkedin_assisted_draft(prospect, draft)
         _set_assist_status(prospect, STATUS_SUGGESTED)
         from app.services.linkedin_sequence_policy import mark_post_connect_draft_prepared
 
@@ -640,6 +693,43 @@ def _has_pending_linkedin_sequence_touch(db: Session | None, prospect: Prospect)
     return False
 
 
+def _purge_template_linkedin_touch_log(
+    db: Session,
+    prospect: Prospect,
+    campaign: Campaign | None,
+) -> None:
+    """Quita copy de banco del touch log para forzar regeneración OpenAI."""
+    from app.services.prospect_sequence import (
+        TOUCH_GENERADO,
+        _playbook_step,
+        _planned_days,
+        _save_touch_log,
+        _touch_log,
+    )
+
+    if campaign is None:
+        return
+    log = _touch_log(prospect)
+    changed = False
+    for day in _planned_days(prospect, campaign):
+        entry = dict(log.get(str(day)) or {})
+        if entry.get("status") != TOUCH_GENERADO:
+            continue
+        step = _playbook_step(day, campaign)
+        if step is None or step.channel != "linkedin":
+            continue
+        body = (entry.get("message_body") or entry.get("body") or "").strip()
+        if body and _linkedin_template_draft_not_allowed(body):
+            entry.pop("message_body", None)
+            entry.pop("body", None)
+            entry["error"] = None
+            log[str(day)] = entry
+            changed = True
+            break
+    if changed:
+        _save_touch_log(prospect, log)
+
+
 def _sync_pending_linkedin_touch_body(
     db: Session,
     prospect: Prospect,
@@ -648,6 +738,12 @@ def _sync_pending_linkedin_touch_body(
     """Actualiza el toque LinkedIn pendiente con el cuerpo generado post-verificación."""
     text = (body or "").strip() or None
     if not text:
+        return
+    if _linkedin_template_draft_not_allowed(text):
+        logger.warning(
+            "sync linkedin touch skipped template body prospect_id=%s",
+            getattr(prospect, "id", None),
+        )
         return
     try:
         from app.services.prospect_sequence import (
@@ -741,7 +837,7 @@ def _apply_connection_status_body(
         # Post-aceptación: compose en background; Contactar no espera research/IA.
         pending_draft = _queue_ready_linkedin_draft(db, prospect, campaign, existing=existing)
         if pending_draft:
-            prospect.linkedin_assisted_draft = pending_draft
+            _store_linkedin_assisted_draft(prospect, pending_draft)
             _sync_pending_linkedin_touch_body(db, prospect, pending_draft)
         return CONN_INVITE_PENDING, None
 
@@ -774,7 +870,10 @@ def _apply_connection_status_body(
 
         existing = (prospect.linkedin_assisted_draft or "").strip() or None
         draft = _queue_ready_linkedin_draft(db, prospect, campaign, existing=existing)
-        prospect.linkedin_assisted_draft = draft or None
+        if draft:
+            _store_linkedin_assisted_draft(prospect, draft)
+        else:
+            prospect.linkedin_assisted_draft = None
         from app.services.linkedin_sequence_policy import mark_post_connect_draft_prepared
 
         mark_post_connect_draft_prepared(prospect)
@@ -838,6 +937,293 @@ def _is_generic_linkedin_stub(text: str | None) -> bool:
             return True
     lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     if len(lines) <= 3 and "llamada corta" in t and "soy " not in t:
+        return True
+    return False
+
+
+def linkedin_openai_draft_is_ready(
+    prospect: Prospect,
+    *,
+    touch_log_body: str | None = None,
+) -> bool:
+    """True solo si hay copy usable de OpenAI (no plantilla/banco/stub)."""
+    draft = (prospect.linkedin_assisted_draft or "").strip()
+    if draft:
+        if _linkedin_template_draft_not_allowed(draft):
+            return False
+        if _linkedin_draft_needs_openai_compose(draft, prospect):
+            return False
+        return True
+    body = (touch_log_body or "").strip()
+    if body:
+        if _linkedin_template_draft_not_allowed(body):
+            return False
+        if _linkedin_draft_needs_openai_compose(body, prospect):
+            return False
+        return True
+    return False
+
+
+def purge_invalid_linkedin_assisted_draft(prospect: Prospect) -> bool:
+    """Borra borrador banco/plantilla. True si había algo inválido."""
+    draft = (prospect.linkedin_assisted_draft or "").strip()
+    if not draft:
+        return False
+    if _linkedin_template_draft_not_allowed(draft) or _linkedin_draft_needs_openai_compose(
+        draft, prospect
+    ):
+        prospect.linkedin_assisted_draft = None
+        prospect.linkedin_assist_session_id = None
+        return True
+    return False
+
+
+def _linkedin_product_dict_for_guards(db: Session, campaign: Campaign | None) -> dict:
+    if campaign is None:
+        return {}
+    try:
+        if getattr(campaign, "product", None) is None and getattr(campaign, "product_id", None):
+            from app.models.product import Product
+
+            campaign.product = db.get(Product, int(campaign.product_id))
+        from app.services.lead_sourcing.nexus_outreach_mvp import _product_dict
+
+        return _product_dict(campaign)
+    except Exception:
+        return {"offering_kind": "product"}
+
+
+def _sync_linkedin_pending_touch_body(db: Session, prospect: Prospect, body: str) -> None:
+    """Alinea touch log día pendiente LinkedIn con el borrador mostrado en cola."""
+    try:
+        from app.services.prospect_sequence import (
+            TOUCH_GENERADO,
+            _playbook_step,
+            _planned_days,
+            _resolve_campaign,
+            _save_touch_log,
+            _touch_log,
+        )
+
+        campaign = _resolve_campaign(db, prospect)
+        log = _touch_log(prospect)
+        polished = (body or "").strip()
+        if not polished:
+            return
+        for day in _planned_days(prospect, campaign):
+            entry = dict(log.get(str(day)) or {})
+            if entry.get("status") != TOUCH_GENERADO:
+                continue
+            step = _playbook_step(day, campaign)
+            if step is None or step.channel != "linkedin":
+                continue
+            prev = (entry.get("message_body") or entry.get("body") or "").strip()
+            if prev == polished:
+                return
+            entry["message_body"] = polished
+            entry["body"] = polished
+            log[str(day)] = entry
+            _save_touch_log(prospect, log)
+            return
+    except Exception:
+        pass
+
+
+def _deliver_linkedin_body_for_queue(
+    db: Session,
+    prospect: Prospect,
+    campaign: Campaign | None,
+    body: str,
+    *,
+    prior_touches: list | None = None,
+) -> str:
+    from app.services.linkedin_copy_quality import apply_linkedin_openai_delivery_guards
+
+    raw = (body or "").strip()
+    if not raw or _linkedin_template_draft_not_allowed(raw):
+        return ""
+    product = _linkedin_product_dict_for_guards(db, campaign)
+    delivered = apply_linkedin_openai_delivery_guards(
+        raw,
+        product=product,
+        prior_touches=prior_touches or [],
+    )
+    if delivered and delivered != raw:
+        _sync_linkedin_pending_touch_body(db, prospect, delivered)
+    return delivered
+
+
+def _prospect_linkedin_draft_dirty(
+    prospect: Prospect,
+    *,
+    before_draft: str,
+    before_touch_log: str | None,
+) -> bool:
+    after_draft = (prospect.linkedin_assisted_draft or "").strip()
+    if after_draft != (before_draft or "").strip():
+        return True
+    if (prospect.sequence_touch_log or None) != before_touch_log:
+        return True
+    return False
+
+
+def reconcile_linkedin_assisted_draft(
+    db: Session,
+    prospect: Prospect,
+    campaign: Campaign | None = None,
+    *,
+    preferred_body: str | None = None,
+) -> str:
+    """
+    assisted_draft alineado al touch log / execute: nunca plantilla/banco en cola.
+    Devuelve el texto usable (puede quedar vacío).
+    """
+    product = _linkedin_product_dict_for_guards(db, campaign)
+
+    preferred = (preferred_body or "").strip()
+    if preferred and not _linkedin_template_draft_not_allowed(preferred):
+        delivered = _deliver_linkedin_body_for_queue(db, prospect, campaign, preferred)
+        if delivered:
+            return _store_linkedin_assisted_draft(
+                prospect,
+                delivered,
+                product=product,
+            )
+        return ""
+
+    current = (prospect.linkedin_assisted_draft or "").strip()
+    if current and not _linkedin_template_draft_not_allowed(current):
+        delivered = _deliver_linkedin_body_for_queue(db, prospect, campaign, current)
+        if delivered:
+            if delivered != current:
+                return _store_linkedin_assisted_draft(
+                    prospect,
+                    delivered,
+                    product=product,
+                )
+            if linkedin_openai_draft_is_ready(prospect):
+                return current
+        elif linkedin_openai_draft_is_ready(prospect):
+            return current
+
+    if current:
+        prospect.linkedin_assisted_draft = None
+        prospect.linkedin_assist_session_id = None
+
+    recovered = _linkedin_usable_body_from_touch_log(db, prospect)
+    if recovered:
+        delivered = _deliver_linkedin_body_for_queue(db, prospect, campaign, recovered)
+        if delivered:
+            from app.services.product_offering import sponsorship_outbound_copy_needs_retry
+
+            if sponsorship_outbound_copy_needs_retry(delivered, product) and campaign is not None:
+                try:
+                    regen = _compose_linkedin_sequence_draft_via_sequence(
+                        db,
+                        prospect=prospect,
+                        campaign=campaign,
+                    )
+                except Exception:
+                    regen = ""
+                regen = (regen or "").strip()
+                if regen and not _linkedin_template_draft_not_allowed(regen):
+                    regen = _deliver_linkedin_body_for_queue(
+                        db, prospect, campaign, regen
+                    )
+                    if regen:
+                        return _store_linkedin_assisted_draft(
+                            prospect,
+                            regen,
+                            product=product,
+                        )
+            stored = _store_linkedin_assisted_draft(
+                prospect,
+                delivered,
+                product=product,
+            )
+            return stored or ""
+
+    return ""
+
+
+def linkedin_draft_display_text(db: Session, prospect: Prospect) -> str | None:
+    """Texto seguro para API/UI: plantilla → touch log IA o None."""
+    campaign = None
+    try:
+        campaign = _load_campaign(db, prospect)
+    except ValueError:
+        pass
+    draft = (prospect.linkedin_assisted_draft or "").strip()
+    if draft and not _linkedin_template_draft_not_allowed(draft):
+        delivered = _deliver_linkedin_body_for_queue(db, prospect, campaign, draft)
+        return delivered or draft
+    recovered = _linkedin_usable_body_from_touch_log(db, prospect)
+    if recovered:
+        delivered = _deliver_linkedin_body_for_queue(db, prospect, campaign, recovered)
+        return delivered or recovered
+    return None
+
+
+def _linkedin_template_draft_not_allowed(text: str | None) -> bool:
+    """Plantilla / piso CRM / banco — prohibido en cola LinkedIn (solo IA)."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _is_crm_instant_floor_draft(t):
+        return True
+    if _is_stale_linkedin_crm_floor(t):
+        return True
+    low = t.lower()
+    if "la propuesta con" in low:
+        return True
+    if "vi tu lugar como" in low:
+        return True
+    if "te escribo por tu rol" in low:
+        return True
+    if "para un rol como el tuyo" in low:
+        return True
+    if re.search(r"hola\s+\w+,?\s*¿cómo\s+va\b", low):
+        return True
+    if re.search(r"hola\s+\w+,?\s*¿c[oó]mo\s+est[aá]s\b", low):
+        return True
+    if "sabemos que el desafío" in low or "sabemos que el desafio" in low:
+        return True
+    return False
+
+
+def _linkedin_draft_needs_openai_compose(
+    draft: str | None,
+    prospect: Prospect | None = None,
+) -> bool:
+    from app.services.prospect_sequence import _is_placeholder_message
+
+    text = (draft or "").strip()
+    if not text or _is_placeholder_message(text) or _is_generic_linkedin_stub(text):
+        return True
+    from app.services import openai_service
+
+    if _linkedin_template_draft_not_allowed(text):
+        return True
+    from app.services import openai_service
+
+    if not openai_service.openai_configured():
+        return True
+    if prospect is not None and _is_crm_instant_floor_draft(text):
+        return True
+    return False
+
+
+def _is_crm_instant_floor_draft(text: str | None) -> bool:
+    """Piso `_crm_only_linkedin_draft`: no es copy IA libre (reemplazar por playbook OpenAI)."""
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    if "la propuesta con" in t:
+        return True
+    if "vi tu lugar como" in t:
+        return True
+    # Piso CRM viejo (no confundir con IA que use «¿cómo estás?» en el saludo).
+    if re.search(r"hola\s+\w+,?\s*¿cómo\s+(andás|andas)\b", t):
         return True
     return False
 
@@ -935,6 +1321,8 @@ def _is_interim_linkedin_draft(
         return True
     if _is_generic_linkedin_stub(text):
         return True
+    if _is_crm_instant_floor_draft(text):
+        return True
     if _is_stale_linkedin_crm_floor(text):
         return True
     if _draft_mentions_unverified_company(text, prospect):
@@ -946,6 +1334,8 @@ def _is_interim_linkedin_draft(
         company = prospect_company_display(getattr(prospect, "company_name", None))
         if linkedin_copy_is_repetitive(text, company=company or ""):
             return True
+    if _linkedin_template_draft_not_allowed(text):
+        return True
     return False
 
 
@@ -971,7 +1361,16 @@ def _queue_ready_linkedin_draft(
         prospect.linkedin_assisted_draft = None
         text = ""
 
-    if text and not _is_generic_linkedin_stub(text) and not _is_placeholder_message(text):
+    if text and _linkedin_template_draft_not_allowed(text):
+        prospect.linkedin_assisted_draft = None
+        text = _linkedin_usable_body_from_touch_log(db, prospect) or ""
+
+    if (
+        text
+        and not _is_interim_linkedin_draft(text, prospect)
+        and not _is_placeholder_message(text)
+        and not _linkedin_template_draft_not_allowed(text)
+    ):
         _set_assist_status(prospect, STATUS_SUGGESTED)
         return text
 
@@ -980,10 +1379,19 @@ def _queue_ready_linkedin_draft(
 
         campaign.product = db.get(Product, int(campaign.product_id))
 
-    # Piso inmediato → la cola muestra Mensajes/Contactar sin esperar OpenAI.
-    draft = _crm_only_linkedin_draft(prospect, campaign)
-    mark_draft_suggested(db, prospect, campaign, draft, log_event=False)
-    return draft
+    from app.services import openai_service
+
+    if openai_service.openai_configured():
+        try:
+            return ensure_linkedin_draft(db, prospect, campaign)
+        except Exception:
+            logger.exception(
+                "ensure_linkedin_draft failed prospect_id=%s",
+                getattr(prospect, "id", None),
+            )
+            return ""
+
+    return ""
 
 
 def _seeded_pick(variants: tuple[str, ...] | list[str], seed: str) -> str:
@@ -1014,203 +1422,15 @@ def _meeting_cta_variants(prospect: Prospect, *, campaign_id: int | None = None)
 
 
 def _crm_only_linkedin_draft(prospect: Prospect, campaign: Campaign) -> str:
-    """
-    Estructura LinkedIn primer contacto (estilo SDR):
-
-    Hola {Nombre}, ¿cómo estás?
-    Soy {Sender} de {Brand}.
-
-    Vi {Empresa} y tu perfil como {rol} (ancla humana corta; empresa una vez).
-
-    Con {Producto}… (una oración, producto una vez).
-
-    ¿CTA reunión?
-    """
-    from app.services.campaign_outreach_context import company_brand_name
-    from app.services.message_structure_variants import _conversational_value_blurb
-    from app.services.openai_fallback import _product_name
-    from app.services.outreach_display_names import (
-        company_label_for_outreach,
-        first_real_name_token,
-        outreach_company_display,
-        prospect_company_display,
-        prospect_company_for_outreach,
-        prospect_role_for_outreach,
-        scrub_generic_empresa_in_copy,
-        sender_first_name,
-    )
-
-    first = first_real_name_token(prospect.name or "", fallback="") or ""
-    sender = sender_first_name(
-        user=getattr(campaign, "seller", None),
-        campaign_sender=getattr(campaign, "sender_name", None),
-        fallback="el equipo",
-    )
-    brand = company_brand_name(campaign) or outreach_company_display(
-        getattr(getattr(campaign, "company", None), "name", None)
-    )
-    if not brand:
-        brand = "nuestro equipo"
-
-    product = getattr(campaign, "product", None)
-    product_dict = {
-        "name": (getattr(product, "name", None) or "") if product is not None else "",
-        "description": (getattr(product, "description", None) or "") if product is not None else "",
-        "value_proposition": (
-            (getattr(product, "value_proposition", None) or "") if product is not None else ""
-        ),
-    }
-    product_name = _product_name(product_dict, brand=brand)
-    prospect_company = prospect_company_for_outreach(
-        company_name=getattr(prospect, "company_name", None),
-        email=getattr(prospect, "email", None),
-        website=getattr(prospect, "company_website", None),
-        source_provider=getattr(prospect, "source_provider", None),
-    )
-    prospect_company = company_label_for_outreach(prospect_company) or prospect_company
-    role = prospect_role_for_outreach(
-        getattr(prospect, "role", None),
-        prospect.name,
-        company_name=prospect_company,
-    )
-
-    seed_base = f"{getattr(prospect, 'id', 0)}|{getattr(campaign, 'id', 0)}"
-    if role and prospect_company:
-        anchor = _seeded_pick(
-            (
-                f"Vi que sos {role} de {prospect_company}.",
-                f"Te escribo por tu rol como {role} en {prospect_company}.",
-                f"Me cruzé con tu perfil: {role} en {prospect_company}.",
-                f"Vi tu lugar como {role} en {prospect_company}.",
-            ),
-            f"{seed_base}|anchor",
-        )
-    elif role:
-        anchor = _seeded_pick(
-            (
-                f"Vi que sos {role}.",
-                f"Te escribo por tu rol como {role}.",
-                f"Vi tu perfil como {role}.",
-            ),
-            f"{seed_base}|anchor",
-        )
-    elif prospect_company:
-        anchor = _seeded_pick(
-            (
-                f"Vi que estás en {prospect_company}.",
-                f"Te escribo porque vi {prospect_company}.",
-                f"Me llamó la atención {prospect_company}.",
-            ),
-            f"{seed_base}|anchor",
-        )
-    else:
-        from app.services.outreach_human_anchor import pick_outreach_context_anchor_short
-
-        anchor = pick_outreach_context_anchor_short(
-            empresa=prospect_company or None,
-            rol=role or None,
-            seed=seed_base,
-            channel="linkedin",
-        )
-
-    # Valor: misma oferta posible, formulación distinta por prospecto.
-    from app.services.message_structure_variants import connect_prospect_anchor_to_value
-
-    value = _conversational_value_blurb(
-        product_dict,
-        product_name=product_name,
-        channel="linkedin",
-        seed=f"{seed_base}|valor",
-    )
-    if not value.endswith((".", "?", "!")):
-        value = f"{value}."
-    # A veces el ancla se conecta al valor («Vi que sos…, y con Producto…»).
-    mid = connect_prospect_anchor_to_value(
-        anchor,
-        value,
-        seed=f"{seed_base}|bridge",
-        separate_paragraphs=True,
-    )
-
-    if first:
-        greeting = _seeded_pick(
-            (
-                f"Hola {first}, ¿cómo estás?",
-                f"Hola {first}, ¿cómo va?",
-                f"Hola {first}, ¿todo bien?",
-                f"Hola {first}, ¿cómo andás?",
-            ),
-            f"{seed_base}|greet",
-        )
-    else:
-        greeting = _seeded_pick(
-            (
-                "Hola, ¿cómo estás?",
-                "Hola, ¿cómo va?",
-                "Hola, ¿todo bien?",
-            ),
-            f"{seed_base}|greet",
-        )
-    # Presentación simple: «Soy X de Y.» (nada de «Me presento» / «te escribo yo»).
-    presentation = (
-        f"Soy {sender} de {brand}."
-        if brand
-        else f"Soy {sender}."
-    )
-    cta = _meeting_cta_variants(prospect, campaign_id=getattr(campaign, "id", None))
-
-    draft = (
-        f"{greeting}\n"
-        f"{presentation}\n\n"
-        f"{mid}\n\n"
-        f"{cta}"
-    )
-    draft = scrub_generic_empresa_in_copy(
-        draft, prospect_company=prospect_company or None, brand=brand
-    )
-    # Red de seguridad: nunca dejar el company_name CRM si no está verificado.
-    raw_company = prospect_company_display(getattr(prospect, "company_name", None))
-    if raw_company and not prospect_company:
-        draft = re.sub(re.escape(raw_company), "", draft, flags=re.I)
-        draft = re.sub(r"\s{2,}", " ", draft)
-        draft = re.sub(r"\s+\.", ".", draft)
-        draft = re.sub(r" en \.", ".", draft)
-        draft = re.sub(r"\n{3,}", "\n\n", draft).strip()
-    from app.services.linkedin_copy_quality import polish_linkedin_outbound
-
-    return polish_linkedin_outbound(
-        draft, company=prospect_company or "", product=product_name
-    )
+    """Eliminado: outbound LinkedIn solo OpenAI (sin piso CRM/plantilla)."""
+    del prospect, campaign
+    return ""
 
 
 def _simple_linkedin_outreach_draft(prospect: Prospect, campaign: Campaign | None = None) -> str:
-    """No usar stub corto. Delega a borrador estructurado CRM."""
-    if campaign is None:
-        first = (prospect.name or "").strip().split()[0] if (prospect.name or "").strip() else ""
-        from app.services.outreach_display_names import prospect_company_for_outreach
-
-        from app.services.outreach_human_anchor import pick_outreach_context_anchor_short
-
-        company = prospect_company_for_outreach(
-            company_name=prospect.company_name,
-            email=getattr(prospect, "email", None),
-            website=getattr(prospect, "company_website", None),
-            source_provider=getattr(prospect, "source_provider", None),
-        ) or "tu equipo"
-        greet = f"Hola {first}," if first else "Hola,"
-        anchor = pick_outreach_context_anchor_short(
-            empresa=company if company != "tu equipo" else None,
-            seed=str(getattr(prospect, "id", 0)),
-            channel="linkedin",
-        )
-        return (
-            f"{greet}\n\n"
-            f"{anchor}\n\n"
-            "Te escribo para ver si tiene sentido una charla corta "
-            "sobre cómo podemos ayudar a tu equipo.\n\n"
-            "¿Te queda bien una llamada corta esta semana para ver si aplica?"
-        )
-    return _crm_only_linkedin_draft(prospect, campaign)
+    """Eliminado: solo OpenAI genera copy LinkedIn."""
+    del prospect, campaign
+    return ""
 
 
 def schedule_linkedin_quality_draft(prospect_id: int) -> None:
@@ -1282,17 +1502,59 @@ def linkedin_reply_fallback_draft(
     return _fallback(prospect, campaign, inbound_text=inbound_text)
 
 
-def ensure_linkedin_draft(db: Session, prospect: Prospect, campaign: Campaign) -> str:
-    draft = (prospect.linkedin_assisted_draft or "").strip()
-    from app.services.prospect_sequence import _is_placeholder_message
+def _compose_linkedin_sequence_draft_via_sequence(
+    db: Session,
+    *,
+    prospect: Prospect,
+    campaign: Campaign,
+) -> str:
+    """Mismo pipeline que execute_sequence_touch (research + generate_sdr_playbook_touch)."""
+    from app.models.product import Product
+    from app.services.prospect_sequence import (
+        _generate_real_touch_content,
+        _planned_days,
+        _playbook_step,
+        _prior_sent_touches,
+        _touch_log,
+        TOUCH_GENERADO,
+    )
 
-    # Cualquier borrador usable se conserva. Heurísticas "stale/interim" NO deben
-    # disparar regeneración OpenAI en loop (poll de cola cada ~60s).
-    if draft and not _is_placeholder_message(draft) and not _is_generic_linkedin_stub(draft):
-        return draft
-    # Solo stubs/placeholders se limpian para forzar compose.
-    if draft and _is_generic_linkedin_stub(draft):
-        prospect.linkedin_assisted_draft = None
+    if getattr(campaign, "product", None) is None and campaign.product_id:
+        campaign.product = db.get(Product, int(campaign.product_id))
+    product = getattr(campaign, "product", None)
+    day = 1
+    for planned in _planned_days(prospect, campaign):
+        step = _playbook_step(planned, campaign)
+        if step is None or step.channel != "linkedin":
+            continue
+        entry = _touch_log(prospect).get(str(planned), {})
+        if entry.get("status") == TOUCH_GENERADO or planned == 1:
+            day = int(planned)
+            break
+    try:
+        content = _generate_real_touch_content(
+            db,
+            prospect=prospect,
+            campaign=campaign,
+            product=product,
+            day=day,
+            prior=_prior_sent_touches(prospect, day, campaign),
+        )
+    except Exception:
+        logger.exception(
+            "linkedin sequence draft via generate_real_touch failed prospect_id=%s",
+            getattr(prospect, "id", None),
+        )
+        return ""
+    return (content.get("body") or content.get("message_body") or "").strip()
+
+
+def ensure_linkedin_draft(db: Session, prospect: Prospect, campaign: Campaign) -> str:
+    ready = reconcile_linkedin_assisted_draft(db, prospect, campaign)
+    if ready and linkedin_openai_draft_is_ready(prospect):
+        return ready
+    draft = ""
+    from app.services.prospect_sequence import _is_placeholder_message
     history = _conversation_for_prospect(db, prospect.id)
     last_inbound = next(
         (m for m in reversed(history) if m.direction == "inbound" and m.channel == "linkedin"),
@@ -1388,27 +1650,89 @@ def ensure_linkedin_draft(db: Session, prospect: Prospect, campaign: Campaign) -
     else:
         prior = prior_touches_from_history(history)
         first_touch = not prior
-        _subj, draft = generate_playbook_touch_for_prospect(
-            db,
-            campaign=campaign,
-            prospect=prospect,
-            education=blob,
-            channel="linkedin",
-            prior_touches=prior,
-        )
+        from app.services import openai_service as oai_cfg
+
+        if oai_cfg.openai_configured():
+            # OpenAI primero: no pasar por playbook/banco (evita flash plantilla → cola).
+            from app.services.lead_sourcing.sdr_playbook_outreach import (
+                _try_openai_first_touch,
+                _try_openai_follow_up,
+            )
+            from app.services.sdr_outreach_compose import (
+                campaign_dict_for_sdr,
+                prospect_dict_for_sdr,
+                _product_dict,
+            )
+
+            product_copy = _product_dict(campaign) or {}
+            prospect_d = prospect_dict_for_sdr(prospect)
+            campaign_d = campaign_dict_for_sdr(db, campaign)
+            if first_touch:
+                openai_hit = _try_openai_first_touch(
+                    channel="linkedin",
+                    prospect=prospect_d,
+                    campaign=campaign_d,
+                    product=product_copy,
+                    education=blob,
+                    step_day=1,
+                    step_objective="linkedin",
+                    prior_touches=prior,
+                    tone=campaign.tone or "",
+                )
+            else:
+                openai_hit = _try_openai_follow_up(
+                    channel="linkedin",
+                    prospect=prospect_d,
+                    campaign=campaign_d,
+                    product=product_copy,
+                    education=blob,
+                    step_day=1,
+                    step_objective="linkedin follow-up",
+                    prior_touches=prior,
+                    tone=campaign.tone or "",
+                )
+            draft = (openai_hit[1] or "").strip() if openai_hit is not None else ""
+            if not draft and first_touch and not is_reply:
+                draft = _compose_linkedin_sequence_draft_via_sequence(
+                    db,
+                    prospect=prospect,
+                    campaign=campaign,
+                )
+        else:
+            draft = ""
     draft = (draft or "").strip()
+    from app.services.outbound_channel_contract import finalize_outbound_channel_body
+
+    draft = finalize_outbound_channel_body("linkedin", draft)
+    from app.services import openai_service as oai_cfg
+
+    def _fallback_ia_from_touch_log() -> str:
+        recovered = _linkedin_usable_body_from_touch_log(db, prospect)
+        if recovered:
+            logger.info(
+                "linkedin draft recovered from touch log prospect_id=%s",
+                getattr(prospect, "id", None),
+            )
+        return recovered
+
     if (
         not draft
         or _is_placeholder_message(draft)
         or _is_generic_linkedin_stub(draft)
     ):
-        if getattr(campaign, "product", None) is None and campaign.product_id:
-            from app.models.product import Product
-
-            campaign.product = db.get(Product, int(campaign.product_id))
-        draft = _crm_only_linkedin_draft(prospect, campaign)
+        logger.warning(
+            "linkedin draft empty after OpenAI prospect_id=%s — no CRM/banco",
+            getattr(prospect, "id", None),
+        )
+        draft = _fallback_ia_from_touch_log() or ""
+    elif oai_cfg.openai_configured() and _linkedin_template_draft_not_allowed(draft):
+        logger.warning(
+            "linkedin draft still template after compose prospect_id=%s",
+            getattr(prospect, "id", None),
+        )
+        draft = _fallback_ia_from_touch_log() or ""
     mark_draft_suggested(db, prospect, campaign, draft, log_event=True, first_touch=first_touch)
-    return draft
+    return (prospect.linkedin_assisted_draft or "").strip()
 
 
 def prepare_linkedin_reply_after_inbound(
@@ -1480,7 +1804,11 @@ def begin_assist_session(
 
     require_real_linkedin(prospect)
     had_draft = bool((prospect.linkedin_assisted_draft or "").strip())
-    draft = ensure_linkedin_draft(db, prospect, campaign)
+    from app.services import openai_service
+
+    draft = reconcile_linkedin_assisted_draft(db, prospect, campaign)
+    if not draft:
+        draft = ensure_linkedin_draft(db, prospect, campaign)
     # Siempre devolver el mensaje completo (legacy con ⏵ también se junta).
     draft = linkedin_full_clipboard_text(draft)
     name = prospect.name or f"Prospecto #{prospect.id}"
@@ -1667,6 +1995,14 @@ def is_queue_eligible(prospect: Prospect, db: Session | None = None) -> bool:
         except Exception:  # noqa: BLE001
             campaign = None
 
+    draft = (prospect.linkedin_assisted_draft or "").strip()
+    if draft and not _linkedin_template_draft_not_allowed(draft):
+        if db is not None and _has_pending_linkedin_sequence_touch(db, prospect):
+            return reply_visible_in_queue(prospect)
+        st = (read_assist_status(prospect) or "").strip().lower()
+        if st in (STATUS_SUGGESTED, STATUS_PREPARED, STATUS_OPENED):
+            return reply_visible_in_queue(prospect)
+
     if not held:
         # Solo mostrar LI si el proximo toque ejecutable es LinkedIn.
         try:
@@ -1770,13 +2106,61 @@ def save_linkedin_profile_urn(
     return profile_id
 
 
+def _linkedin_usable_body_from_touch_log(
+    db: Session,
+    prospect: Prospect,
+    *,
+    apply_delivery_guards: bool = False,
+    campaign: Campaign | None = None,
+) -> str:
+    """Si el assisted_draft es plantilla, recuperar el cuerpo IA del touch log pendiente."""
+    try:
+        from app.services.prospect_sequence import (
+            TOUCH_GENERADO,
+            _playbook_step,
+            _planned_days,
+            _resolve_campaign,
+            _touch_log,
+        )
+
+        campaign = _resolve_campaign(db, prospect)
+        log = _touch_log(prospect)
+        for day in _planned_days(prospect, campaign):
+            entry = log.get(str(day), {})
+            if entry.get("status") != TOUCH_GENERADO:
+                continue
+            step = _playbook_step(day, campaign)
+            if step is None or step.channel != "linkedin":
+                continue
+            body = (entry.get("message_body") or entry.get("body") or "").strip()
+            if body and not _linkedin_template_draft_not_allowed(body):
+                if apply_delivery_guards:
+                    return _deliver_linkedin_body_for_queue(
+                        db,
+                        prospect,
+                        campaign or _resolve_campaign(db, prospect),
+                        body,
+                    )
+                return body
+    except Exception:
+        pass
+    return ""
+
+
 def build_task_read(db: Session, prospect: Prospect) -> LinkedInAssistTaskRead:
     from app.services.linkedin_message_bubbles import linkedin_full_clipboard_text
 
     status = read_assist_status(prospect)
     action, is_reply = _task_action(db, prospect)
     conn = read_connection_status(prospect)
-    draft = linkedin_full_clipboard_text(prospect.linkedin_assisted_draft or "")
+    campaign = None
+    try:
+        campaign = _load_campaign(db, prospect)
+    except ValueError:
+        pass
+    reconcile_linkedin_assisted_draft(db, prospect, campaign)
+    safe = linkedin_draft_display_text(db, prospect)
+    draft = linkedin_full_clipboard_text(safe or prospect.linkedin_assisted_draft or "")
     if action == "connect":
         # Conectar: no mostrar el DM (se envía cuando acepten / ya conectados).
         message = ""
@@ -1930,18 +2314,64 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
                 state_changed = True
         except Exception:  # noqa: BLE001
             pass
+        if campaign is not None and is_real_linkedin_profile_url(p.linkedin_url):
+            needs_draft = not (p.linkedin_assisted_draft or "").strip()
+            group = str(getattr(p, "sequence_group", None) or "").strip().lower()
+            wants_li = bool(
+                _has_pending_linkedin_sequence_touch(db, p)
+                or read_assist_status(p) == STATUS_SUGGESTED
+                or group in ("contactado", "en_curso", "proximo_follow_up", "follow_ups")
+            )
+            if needs_draft and wants_li:
+                try:
+                    if ensure_linkedin_draft(db, p, campaign):
+                        state_changed = True
+                except Exception:
+                    logger.debug(
+                        "ensure_linkedin_draft on queue poll failed prospect_id=%s",
+                        getattr(p, "id", None),
+                        exc_info=True,
+                    )
         if not is_queue_eligible(p, db):
             continue
+        if campaign is not None:
+            before_draft = (p.linkedin_assisted_draft or "").strip()
+            before_log = p.sequence_touch_log
+            reconcile_linkedin_assisted_draft(db, p, campaign)
+            if _prospect_linkedin_draft_dirty(
+                p,
+                before_draft=before_draft,
+                before_touch_log=before_log,
+            ):
+                state_changed = True
         conn = read_connection_status(p)
         action, _is_reply = _task_action(db, p)
         # Borrador listo YA en cola (piso CRM). Nunca borrar interim/stale ni
         # regenerar OpenAI en cada poll — eso era el gasto fantasma.
         from app.services.prospect_sequence import _is_placeholder_message as _li_ph
+        from app.services import openai_service as _oai_poll
 
         if action in ("message", "reply"):
             draft = (getattr(p, "linkedin_assisted_draft", None) or "").strip()
-            if not draft or _li_ph(draft) or _is_generic_linkedin_stub(draft):
-                if draft and (_li_ph(draft) or _is_generic_linkedin_stub(draft)):
+            if draft and _linkedin_template_draft_not_allowed(draft):
+                p.linkedin_assisted_draft = None
+                _purge_template_linkedin_touch_log(db, p, campaign)
+                if campaign is not None:
+                    if getattr(campaign, "product", None) is None and campaign.product_id:
+                        from app.models.product import Product
+
+                        campaign.product = db.get(Product, int(campaign.product_id))
+                    _queue_ready_linkedin_draft(db, p, campaign, existing=None)
+                    state_changed = True
+            elif (
+                draft
+                and _oai_poll.openai_configured()
+                and not _linkedin_template_draft_not_allowed(draft)
+                and not _linkedin_draft_needs_openai_compose(draft, p)
+            ):
+                pass  # IA válida: no regenerar en cada poll
+            elif _linkedin_draft_needs_openai_compose(draft, p):
+                if draft:
                     p.linkedin_assisted_draft = None
                 if campaign is not None:
                     if getattr(campaign, "product", None) is None and campaign.product_id:
@@ -1957,8 +2387,8 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
             and _has_pending_linkedin_sequence_touch(db, p)
         ):
             draft = (getattr(p, "linkedin_assisted_draft", None) or "").strip()
-            if not draft or _li_ph(draft) or _is_generic_linkedin_stub(draft):
-                if draft and (_li_ph(draft) or _is_generic_linkedin_stub(draft)):
+            if _linkedin_draft_needs_openai_compose(draft, p):
+                if draft:
                     p.linkedin_assisted_draft = None
                 if campaign is not None:
                     if getattr(campaign, "product", None) is None and campaign.product_id:
@@ -1969,7 +2399,7 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
                     state_changed = True
         tasks.append(build_task_read(db, p))
 
-    if state_changed:
+    if state_changed or tasks:
         db.commit()
 
     priority_order = {"alta": 0, "media": 1, "baja": 2}

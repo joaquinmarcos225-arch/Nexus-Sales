@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { GlobalSearch, useGlobalSearchHotkey } from '../components/search/GlobalSearch.jsx'
+import { useAuth } from '../context/AuthContext.jsx'
 import { useCompany } from '../context/CompanyContext.jsx'
 import { useLinkedInPending } from '../hooks/useLinkedInPending.js'
 import { useWhatsAppPending } from '../hooks/useWhatsAppPending.js'
@@ -25,7 +26,10 @@ const IS_MAC =
 export function Header({ onMenuClick, onToggleSidebar, collapsed = false, compactNav = false }) {
   const crumbs = usePageBreadcrumbs()
   const navigate = useNavigate()
-  const { companyId } = useCompany()
+  const { user } = useAuth()
+  const { companyId, company } = useCompany()
+  const workspaceLabel =
+    (company?.name || user?.company_name || '').trim() || null
   const { count: linkedInPending, href: linkedInHref } = useLinkedInPending(companyId)
   const { count: whatsAppPending, href: whatsAppHref } = useWhatsAppPending(companyId)
   const { count: meetingsPending, href: meetingsHref } = useMeetingsPending(companyId)
@@ -108,6 +112,14 @@ export function Header({ onMenuClick, onToggleSidebar, collapsed = false, compac
         </div>
 
         <div className="relative z-10 flex shrink-0 items-center gap-1 sm:gap-1.5">
+          {workspaceLabel ? (
+            <span
+              className="hidden max-w-[11rem] truncate rounded-full border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white/95 sm:inline-block lg:max-w-[14rem]"
+              title={`Empresa: ${workspaceLabel}`}
+            >
+              {workspaceLabel}
+            </span>
+          ) : null}
           <button
             type="button"
             className="nx-topbar-icon-btn"

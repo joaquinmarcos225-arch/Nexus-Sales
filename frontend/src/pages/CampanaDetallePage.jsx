@@ -196,33 +196,8 @@ export default function CampanaDetallePage() {
       hasCampaignRef.current = false
       return
     }
-
-    let cancelled = false
-    hasCampaignRef.current = false
-    setLoading(true)
-    ;(async () => {
-      try {
-        const data = await fetchCampaign(id)
-        if (!cancelled) {
-          hasCampaignRef.current = true
-          setCampaign(data)
-        }
-      } catch (e) {
-        if (!cancelled) {
-          setError(e instanceof Error ? e.message : String(e))
-          setCampaign(null)
-          hasCampaignRef.current = false
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [id])
+    void loadCampaign()
+  }, [id, loadCampaign])
 
   const companyMismatch =
     campaign && companyId != null && Number(campaign.company_id) !== Number(companyId)
@@ -528,7 +503,9 @@ export default function CampanaDetallePage() {
         </div>
       ) : null}
 
-      {loading ? <p className="text-sm text-nx-muted">Cargando datos de campaña…</p> : null}
+      {loading && !campaign ? (
+        <p className="text-sm text-nx-muted">Cargando datos de campaña…</p>
+      ) : null}
 
       {!loading && campaign && !companyMismatch && isIndividualContainer ? (
         <ManualProspectInsertCard

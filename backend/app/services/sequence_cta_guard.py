@@ -11,9 +11,14 @@ from collections import Counter
 
 _QUESTION_RE = re.compile(r"¿[^¿?]*\?")
 _MEETING_WORDS_RE = re.compile(
-    r"(?i)\b(reuni[oó]n|llamada|charla|conversaci[oó]n|videollamada|call|meet|coordin\w*|agend\w*|"
+    r"(?i)\b(reuni[oó]n|llamada|charla\w*|conversaci[oó]n|conversar\w*|videollamada|call|meet|coordin\w*|agend\w*|"
     r"\d+\s+minutos|lo\s+vemos|lo\s+charlamos|hablamos|un\s+rato|un\s+espacio|"
-    r"te\s+queda\s+bien|10\s*[-–]?\s*15\s*min|espacio\s+corto)\b"
+    r"te\s+queda\s+bien|explorar\s+esto|avanzar\s+con|qu[eé]\s+te\s+parece|10\s*[-–]?\s*15\s*min|espacio\s+corto)\b"
+)
+# Preguntas de agenda que a veces no matchean _MEETING_WORDS_RE (ej. «¿Te parece si charlamos… esta semana?»).
+_SCHEDULING_CTA_RE = re.compile(
+    r"(?i)(?:te\s+parece\s+si|te\s+viene\s+mejor|prefer[ií]s|te\s+calza).{0,80}"
+    r"(?:charl\w+|hablamos|llamada|reuni[oó]n|videollam|coordin|agend|esta\s+semana|la\s+pr[oó]xima)"
 )
 _SMALL_TALK_RE = re.compile(
     r"(?i)^¿\s*(c[oó]mo\s+(est[aá]s|and[aá]s|va|te\s+va)|qu[eé]\s+tal)\b[^?]*\?$"
@@ -52,6 +57,42 @@ _CTA_ALTERNATIVES: tuple[str, ...] = (
 
 _MAX_SAME_CTA = 2
 
+_VIENE_BIEN_RE = re.compile(r"(?i)\bte\s+viene\s+bien\b")
+_CTA_MINUTES_RE = re.compile(
+    r"(?i)(?:\s*(?:de|para|por)?\s*)?(?:\d{1,2}\s*o\s*)?\d{1,2}\s*minutos?"
+)
+_CTA_MIN_RANGE_RE = re.compile(r"(?i)\d{1,2}\s*[-–/]\s*\d{1,2}\s*min")
+
+
+def polish_outbound_meeting_cta(body: str) -> str:
+    """Tono CTA: sin «viene bien» informal; sin minutos en el pedido de reunión."""
+    text = (body or "").replace("\r\n", "\n")
+    if not text.strip():
+        return text.strip()
+    text = _VIENE_BIEN_RE.sub("te queda bien", text)
+
+    def _strip_minutes_in_question(q: str) -> str:
+        out = _CTA_MIN_RANGE_RE.sub("", q)
+        out = _CTA_MINUTES_RE.sub("", out)
+        out = re.sub(r"(?i)\b(?:de|para|por)\s+(?=para\b|\?)", "", out)
+        out = re.sub(r"\s{2,}", " ", out)
+        out = re.sub(r"\s+([?])", r"\1", out)
+        out = re.sub(r"\s+,", ",", out)
+        out = re.sub(r"(?i)\bpara\s+para\b", "para", out)
+        out = re.sub(r"(?i)\b(llamada|reuni[oó]n|charla|videollamada)\s+para\?", r"\1?", out)
+        return out.strip()
+
+    def _repl_question(m: re.Match[str]) -> str:
+        q = m.group(0)
+        if not is_meeting_cta(q):
+            return q
+        return _strip_minutes_in_question(q)
+
+    text = _QUESTION_RE.sub(_repl_question, text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
 
 def normalize_cta(cta: str) -> str:
     text = (cta or "").strip().lower()
@@ -65,7 +106,9 @@ def is_meeting_cta(question: str) -> bool:
     q = (question or "").strip()
     if not q or _SMALL_TALK_RE.match(q):
         return False
-    return bool(_MEETING_WORDS_RE.search(q))
+    if _MEETING_WORDS_RE.search(q):
+        return True
+    return bool(_SCHEDULING_CTA_RE.search(q))
 
 
 def extract_meeting_ctas(body: str) -> list[str]:
@@ -75,6 +118,29 @@ def extract_meeting_ctas(body: str) -> list[str]:
         if is_meeting_cta(q):
             found.append(q)
     return found
+
+
+def _collapse_extra_meeting_questions(text: str, *, keep_last: bool = True) -> str:
+    """Quita preguntas duplicadas de reunión cuando extract ya detectó al menos una."""
+    hard = extract_meeting_ctas(text)
+    if len(hard) <= 1:
+        return text
+    keep = hard[-1] if keep_last else hard[0]
+    out = text
+    for cta in reversed(hard[:-1] if keep_last else hard[1:]):
+        idx = out.rfind(cta)
+        if idx < 0:
+            continue
+        before = out[:idx].rstrip()
+        after = out[idx + len(cta) :].lstrip()
+        out = f"{before}\n\n{after}".strip() if after else before.strip()
+    while out.count(keep) > 1:
+        idx = out.find(keep)
+        out = (out[:idx] + out[idx + len(keep) :]).strip()
+        out = re.sub(r"\n{3,}", "\n\n", out)
+    if keep not in out:
+        out = f"{out.rstrip()}\n\n{keep}".strip()
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
 
 
 def extract_soft_meeting_ctas(body: str) -> list[str]:
@@ -141,25 +207,7 @@ def enforce_one_meeting_cta_per_message(body: str) -> str:
     if hard:
         # Preferir el CTA en pregunta; soft sobra.
         text = strip_soft_meeting_ctas(text)
-        hard = extract_meeting_ctas(text)
-        if len(hard) <= 1:
-            return text.strip()
-        keep = hard[-1]
-        out = text
-        for cta in reversed(hard[:-1]):
-            idx = out.rfind(cta)
-            if idx < 0:
-                continue
-            before = out[:idx].rstrip()
-            after = out[idx + len(cta) :].lstrip()
-            out = f"{before}\n\n{after}".strip() if after else before.strip()
-        while out.count(keep) > 1:
-            idx = out.find(keep)
-            out = (out[:idx] + out[idx + len(keep) :]).strip()
-            out = re.sub(r"\n{3,}", "\n\n", out)
-        if keep not in out:
-            out = f"{out.rstrip()}\n\n{keep}".strip()
-        return re.sub(r"\n{3,}", "\n\n", out).strip()
+        return _collapse_extra_meeting_questions(text, keep_last=True)
 
     # Solo soft: dejar uno (el último) y sacar filler.
     if len(soft) > 1:

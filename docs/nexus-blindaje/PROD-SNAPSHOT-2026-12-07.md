@@ -46,3 +46,14 @@ Registro **solo lectura** antes de subir blindaje + WIP probado en local. Usar p
 ## Rollback mental
 
 Si post-deploy falla: redeploy Railway al SHA **`f1692b2`** (estado de esta foto). Vercel frontend al commit asociado al mismo deploy.
+
+---
+
+## Post-push (2026-12-07 ~14:55 ART)
+
+| Campo | Valor |
+|--------|--------|
+| **Pushed** | `main` → `80e7f2e` (GitHub) |
+| **Blindaje local post-merge** | **100 passed** + `npm run build` OK |
+| **Merge** | `origin/main` (outbound prod) integrado; `prospect_sequence` local restaurado tras conflicto |
+| **Deploy Railway/Vercel** | **pendiente** — vos probás; no auto-deploy desde este paso |

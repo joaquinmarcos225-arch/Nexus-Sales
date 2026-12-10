@@ -1,0 +1,345 @@
+/**
+ * UI v2 — solo local (html.nx-ui-v2 en dev). Sin cambios de lógica; tokens + superficies globales.
+ */
+
+.nx-kicker-dot {
+  display: none;
+}
+
+html.nx-ui-v2 {
+  --color-nx-bg: #f4f3ef;
+  --color-nx-surface: #faf9f6;
+  --color-nx-card: #ffffff;
+  --color-nx-card-muted: #f0efeb;
+  --color-nx-ink: #0f1419;
+  --color-nx-muted: #5a616b;
+  --color-nx-subtle: #868d97;
+  --color-nx-border: #e3e1da;
+  --color-nx-border-strong: #cecbc2;
+  --color-nx-brand: #c41e1e;
+  --color-nx-brand-hover: #9f1818;
+  --color-nx-brand-soft: #fdf2f2;
+  --radius-nx: 0.75rem;
+  --shadow-nx-sm: 0 1px 2px rgb(15 20 25 / 0.05), 0 1px 0 rgb(255 255 255 / 0.85) inset;
+  --shadow-nx-md: 0 10px 28px rgb(15 20 25 / 0.08), 0 2px 8px rgb(15 20 25 / 0.04);
+  --shadow-nx-lg: 0 20px 48px rgb(15 20 25 / 0.12);
+  --font-display: 'Plus Jakarta Sans', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --nx-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.nx-ui-v2 body {
+  background: var(--color-nx-bg);
+}
+
+html.nx-ui-v2 .nx-app-shell {
+  background: var(--color-nx-bg);
+}
+
+html.nx-ui-v2 .nx-main-surface {
+  background:
+    radial-gradient(ellipse 130% 70% at 100% -15%, rgb(196 30 30 / 0.045), transparent 52%),
+    radial-gradient(ellipse 80% 50% at 0% 100%, rgb(15 20 25 / 0.035), transparent 48%),
+    var(--color-nx-bg);
+  box-shadow: none;
+}
+
+/* Cards & panels */
+html.nx-ui-v2 .nx-card,
+html.nx-ui-v2 .nx-card-elevated,
+html.nx-ui-v2 .nx-card-muted,
+html.nx-ui-v2 .nx-surface-panel,
+html.nx-ui-v2 .nx-surface-panel.rounded-2xl {
+  border-color: var(--color-nx-border);
+  box-shadow: var(--shadow-nx-sm);
+  border-radius: calc(var(--radius-nx) + 2px);
+}
+
+html.nx-ui-v2 .nx-card-elevated,
+html.nx-ui-v2 .nx-console-hero {
+  box-shadow: var(--shadow-nx-md);
+}
+
+html.nx-ui-v2 .nx-fold-panel {
+  border-radius: calc(var(--radius-nx) + 2px);
+  box-shadow: var(--shadow-nx-sm);
+  border-color: var(--color-nx-border);
+}
+
+html.nx-ui-v2 .nx-fold-header {
+  box-shadow: inset 4px 0 0 color-mix(in srgb, var(--color-nx-brand) 50%, transparent);
+}
+
+html.nx-ui-v2 .nx-fold-title {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-nx-ink);
+}
+
+html.nx-ui-v2 .nx-fold-subtitle {
+  color: var(--color-nx-muted);
+}
+
+html.nx-ui-v2 .nx-pillar-card {
+  border-radius: calc(var(--radius-nx) + 4px);
+  background: #fff;
+  box-shadow: var(--shadow-nx-sm);
+  transition:
+    border-color 0.2s var(--nx-ease),
+    box-shadow 0.2s var(--nx-ease),
+    transform 0.2s var(--nx-ease);
+}
+
+html.nx-ui-v2 .nx-pillar-card:hover {
+  border-color: color-mix(in srgb, var(--color-nx-brand) 38%, var(--color-nx-border));
+  box-shadow: var(--shadow-nx-md);
+  transform: translateY(-2px);
+}
+
+/* Typographic hierarchy (main app) */
+html.nx-ui-v2 main h1,
+html.nx-ui-v2 main h2,
+html.nx-ui-v2 .nx-page-title,
+html.nx-ui-v2 .nx-section-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+html.nx-ui-v2 .nx-page-header {
+  border-bottom-color: transparent;
+  padding-bottom: 0.25rem;
+  margin-bottom: 1.75rem;
+}
+
+html.nx-ui-v2 .nx-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.6875rem;
+  letter-spacing: 0.08em;
+  color: var(--color-nx-muted);
+}
+
+html.nx-ui-v2 .nx-kicker-dot {
+  display: inline-block;
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 9999px;
+  background: var(--color-nx-brand);
+  box-shadow: 0 0 0 3px rgb(196 30 30 / 0.14);
+}
+
+html.nx-ui-v2 .nx-brand-letter {
+  font-family: 'Orbitron', ui-sans-serif, system-ui, sans-serif !important;
+}
+
+html.nx-ui-v2 .font-display:not(.nx-brand-letter) {
+  font-family: var(--font-display);
+}
+
+/* Stats */
+html.nx-ui-v2 .nx-stat-card {
+  position: relative;
+  overflow: hidden;
+}
+
+html.nx-ui-v2 .nx-stat-card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.85rem;
+  bottom: 0.85rem;
+  width: 3px;
+  border-radius: 0 4px 4px 0;
+  background: linear-gradient(180deg, var(--color-nx-brand), rgb(196 30 30 / 0.3));
+}
+
+html.nx-ui-v2 .nx-stat-label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-nx-muted);
+}
+
+html.nx-ui-v2 .nx-stat-value {
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+/* Forms */
+html.nx-ui-v2 .nx-input,
+html.nx-ui-v2 input.nx-input,
+html.nx-ui-v2 textarea.nx-input,
+html.nx-ui-v2 select {
+  border-radius: 0.625rem;
+  border-color: var(--color-nx-border-strong);
+  background: #fff;
+  transition:
+    border-color 0.15s var(--nx-ease),
+    box-shadow 0.15s var(--nx-ease);
+}
+
+html.nx-ui-v2 .nx-input:focus {
+  border-color: var(--color-nx-brand);
+  box-shadow: 0 0 0 4px rgb(196 30 30 / 0.1);
+}
+
+/* Buttons */
+html.nx-ui-v2 .nx-btn {
+  border-radius: 0.625rem;
+  padding: 0.55rem 1.05rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  transition:
+    background-color 0.15s var(--nx-ease),
+    box-shadow 0.15s var(--nx-ease),
+    transform 0.12s var(--nx-ease);
+}
+
+html.nx-ui-v2 .nx-btn-primary {
+  box-shadow: 0 1px 2px rgb(196 30 30 / 0.2);
+}
+
+html.nx-ui-v2 .nx-btn-primary:hover:not(:disabled) {
+  background: var(--color-nx-brand-hover);
+  box-shadow: 0 8px 20px rgb(196 30 30 / 0.22);
+}
+
+html.nx-ui-v2 .nx-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+html.nx-ui-v2 .nx-btn-secondary {
+  border-color: var(--color-nx-border-strong);
+  background: #fff;
+}
+
+html.nx-ui-v2 .nx-btn-ghost:hover:not(:disabled) {
+  background: var(--color-nx-card-muted);
+}
+
+/* Tables */
+html.nx-ui-v2 main table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+html.nx-ui-v2 main thead {
+  background: var(--color-nx-card-muted) !important;
+}
+
+html.nx-ui-v2 main thead th {
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 0.65rem;
+  color: var(--color-nx-muted) !important;
+  border-bottom: 1px solid var(--color-nx-border);
+}
+
+html.nx-ui-v2 main tbody tr {
+  transition: background-color 0.12s var(--nx-ease);
+}
+
+html.nx-ui-v2 main tbody tr:hover {
+  background: rgb(196 30 30 / 0.03);
+}
+
+html.nx-ui-v2 main .overflow-hidden.rounded-xl.border {
+  border-radius: calc(var(--radius-nx) + 2px) !important;
+  box-shadow: var(--shadow-nx-sm);
+}
+
+/* Modals */
+html.nx-ui-v2 [role='dialog'] {
+  border-radius: 1rem !important;
+  background: #fff !important;
+  box-shadow: var(--shadow-nx-lg) !important;
+  border-color: var(--color-nx-border) !important;
+}
+
+html.nx-ui-v2 .fixed.inset-0.z-\[100\] {
+  background: rgb(15 20 25 / 0.42) !important;
+  backdrop-filter: blur(4px);
+}
+
+/* Chrome / nav */
+html.nx-ui-v2 .nx-chrome-l {
+  background:
+    radial-gradient(ellipse 48% 32% at 0% 0%, rgb(196 30 30 / 0.13), transparent 70%),
+    linear-gradient(168deg, #110707 0%, #0a0505 50%, #060303 100%);
+}
+
+html.nx-ui-v2 .nx-nav-active {
+  background: rgb(255 255 255 / 0.11) !important;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+
+html.nx-ui-v2 .nx-topbar-icon-btn {
+  border-radius: 0.5rem;
+  transition: background-color 0.15s var(--nx-ease);
+}
+
+html.nx-ui-v2 .nx-topbar-icon-btn:hover {
+  background: rgb(255 255 255 / 0.1);
+}
+
+html.nx-ui-v2 .nx-wave-drift--a,
+html.nx-ui-v2 .nx-wave-drift--b,
+html.nx-ui-v2 .nx-wave-drift--c,
+html.nx-ui-v2 .nx-wave-drift--d {
+  animation-duration: 6s;
+  opacity: 0.38;
+}
+
+/* Chips & tabs */
+html.nx-ui-v2 .nx-chip {
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow: var(--shadow-nx-sm);
+}
+
+html.nx-ui-v2 .nx-tab-active {
+  font-weight: 600;
+}
+
+/* Login / auth */
+html.nx-ui-v2 .nx-login-card {
+  border-radius: 1rem;
+  border-color: var(--color-nx-border);
+  box-shadow: var(--shadow-nx-lg);
+}
+
+html.nx-ui-v2 .nx-login-vignette {
+  background: radial-gradient(
+    ellipse 75% 60% at 50% 38%,
+    rgb(196 30 30 / 0.07) 0%,
+    rgb(0 0 0 / 0.1) 65%,
+    rgb(0 0 0 / 0.2) 100%
+  );
+}
+
+/* Links in content */
+html.nx-ui-v2 main a.text-nx-brand,
+html.nx-ui-v2 main a[class*='text-nx-brand'] {
+  text-underline-offset: 3px;
+}
+
+/* Scrollbars (webkit) */
+html.nx-ui-v2 main ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+html.nx-ui-v2 main ::-webkit-scrollbar-thumb {
+  background: var(--color-nx-border-strong);
+  border-radius: 9999px;
+}
+
+html.nx-ui-v2 main ::-webkit-scrollbar-thumb:hover {
+  background: var(--color-nx-subtle);
+}

@@ -169,6 +169,64 @@ def body_has_fresh_value(body: str, *, prior_touches: list[dict] | None) -> bool
     return False
 
 
+_GENERIC_FACET_LINES: frozenset[str] = frozenset(
+    {
+        "Automatizamos buena parte del trabajo manual de outbound.",
+        "Orquestamos el contacto por email, LinkedIn y WhatsApp en un solo flujo.",
+    }
+)
+
+_VALUE_SIGNAL_RE = re.compile(
+    r"(?i)\b("
+    r"\d+\s*%|automatiz\w*|trabajo\s+manual|tareas?\s+manual|"
+    r"prospecci\w*|outbound|multicanal|secuen\w*|centraliz\w*|"
+    r"email|linkedin|whatsapp|seguimiento|conversaci\w*|eficienc"
+    r")\b"
+)
+
+def _fu_body_substantive_without_inject(body: str) -> bool:
+    """
+    FU ya trae copy con sustancia (OpenAI/banco): no pegar facet genérico suelto.
+    """
+    text = (body or "").replace("\r\n", "\n").strip()
+    if not text:
+        return False
+    from app.services.sequence_cta_guard import extract_meeting_ctas, is_meeting_cta
+
+    ctas = extract_meeting_ctas(text)
+    core = text
+    for cta in ctas:
+        core = core.replace(cta, " ")
+    core = re.sub(r"\s+", " ", core).strip()
+    if len(core) < 50:
+        return False
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    if len(paras) >= 2:
+        mid = " ".join(paras[:-1] if ctas else paras)
+        if len(mid) >= 45 and _VALUE_SIGNAL_RE.search(mid):
+            return True
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", core) if s.strip()]
+    value_sents = [
+        s
+        for s in sents
+        if len(s) >= 35
+        and _VALUE_SIGNAL_RE.search(s)
+        and not is_meeting_cta(s)
+        and not re.match(
+            r"(?i)^(te hab[ií]a escrito|retomo|hola\b|vuelvo\s+a\s+escribir)",
+            s,
+        )
+    ]
+    return len(value_sents) >= 1
+
+
+def _inject_angle_redundant(angle: str, body: str) -> bool:
+    line = (angle or "").strip()
+    if line not in _GENERIC_FACET_LINES:
+        return False
+    return bool(_VALUE_SIGNAL_RE.search(body or ""))
+
+
 def _insert_value_before_cta(body: str, value_line: str) -> str:
     text = (body or "").replace("\r\n", "\n").strip()
     if not text or not value_line:
@@ -207,11 +265,13 @@ def enforce_followup_value_angle(
         return text
     if body_has_fresh_value(text, prior_touches=prior_touches):
         return text
+    if _fu_body_substantive_without_inject(text):
+        return text
     angle = pick_new_value_angle(
         product=product,
         prior_touches=prior_touches,
         allow_soft_overlap=True,
     )
-    if not angle:
+    if not angle or _inject_angle_redundant(angle, text):
         return text
     return _insert_value_before_cta(text, angle)

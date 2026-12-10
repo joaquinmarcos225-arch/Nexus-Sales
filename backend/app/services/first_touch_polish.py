@@ -7,8 +7,8 @@ import re
 from app.services.cold_message_bank import strip_filler_phrases
 
 _MEETING_WORDS_RE = re.compile(
-    r"(?i)\b(reuni[oó]n|llamada|charla|videollamada|call|meet|coordin\w*|agend\w*|\d+\s+minutos|"
-    r"lo\s+vemos|lo\s+charlamos|hablamos|un\s+rato|un\s+espacio|te\s+queda\s+bien)\b"
+    r"(?i)\b(reuni[oó]n|llamada|charla|conversaci[oó]n|conversar|videollamada|call|meet|coordin\w*|agend\w*|"
+    r"\d+\s+minutos|lo\s+vemos|lo\s+charlamos|hablamos|un\s+rato|un\s+espacio|te\s+queda\s+bien|explorar\s+esto)\b"
 )
 _SMALL_TALK_RE = re.compile(r"(?i)^¿\s*(c[oó]mo\s+(est[aá]s|and[aá]s|va|te\s+va)|qu[eé]\s+tal)\b[^?]*\?$")
 _QUESTION_RE = re.compile(r"¿[^¿?]*\?")
@@ -30,6 +30,11 @@ _INVENTED_OBS_RE = re.compile(
     r"me\s+llam[oó]\s+la\s+atenci[oó]n\s+(?:c[oó]mo|que)\s+"
     r"|me\s+pareci[oó]\s+(?:ver\s+)?c[oó]mo\s+"
     r"|vi\s+c[oó]mo\s+(?:manejan|gestionan|trabajan|hacen)\s+"
+    r"|sabemos lo valioso que es[^.?!\n]{6,160}"
+    r"|entendemos lo (?:valioso|importante) que es[^.?!\n]{6,160}"
+    r"|,\s*y en ese rol sabemos que[^.?!\n]{6,160}"
+    r"|,\s*y sabemos que es importante[^.?!\n]{6,160}"
+    r"|,\s*y entendemos la importancia de[^.?!\n]{6,200}"
     r")"
     r"[^.?!\n]{6,180}"
 )
@@ -337,6 +342,17 @@ def strip_invented_observation_hooks(body: str | None) -> str:
     if not text.strip():
         return text.strip()
     text = _INVENTED_OBS_RE.sub("", text)
+    # Tras «Vi que sos…», sacar oración de empatía inventada («y sabemos/entendemos…»).
+    text = re.sub(
+        r"(?i)(vi que sos[^.?\n]{3,120}\.)\s+y\s+(?:sabemos|entendemos)\b[^.?\n]{8,220}\.\s*",
+        r"\1 ",
+        text,
+    )
+    text = re.sub(
+        r"(?i)(vi que sos[^.?\n]{3,120},)\s+y\s+(?:sabemos|entendemos)\b[^.?\n]{8,220}\.\s*",
+        r"\1 ",
+        text,
+    )
     # «Vi que sos X y .» / «Vi que sos X, .» tras el recorte
     text = re.sub(r"(?i)(vi que sos[^.?\n]{3,80}?)\s*(?:,|\by)\s*[.]", r"\1.", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
@@ -400,6 +416,12 @@ def strip_unattested_company_claims(
         low = chunk.lower()
         if not allowed:
             return False
+        ind = re.sub(r"\s+", " ", (industry or "").strip().lower())
+        if ind and len(ind) > 4:
+            # El sector citado tiene que reflejar el industry del CRM, no una mezcla inventada.
+            ind_bits = [b for b in re.split(r"[\s/|,&·]+", ind) if len(b) > 3]
+            if ind_bits and not all(bit in low for bit in ind_bits):
+                return False
         return any(tok in low for tok in allowed if len(tok) > 3)
 
     def _strip_re(pattern: re.Pattern[str], src: str) -> str:
@@ -479,6 +501,95 @@ def drop_broken_or_truncated_sentences(body: str | None) -> str:
     return "\n\n".join(kept).strip()
 
 
+def fix_con_product_before_role_anchor(body: str | None) -> str:
+    """«Con X, Vi que sos…» → ancla limpia; el producto va en la oración de valor."""
+    text = (body or "").replace("\r\n", "\n").strip()
+    if not text:
+        return text
+    text = re.sub(
+        r"(?i)Con\s+[\wÁÉÍÓÚÑ][\wÁÉÍÓÚÑ.\s-]{1,48},\s*Vi que",
+        "Vi que",
+        text,
+    )
+    text = re.sub(
+        r"(?i)Con\s+[\wÁÉÍÓÚÑ][\wÁÉÍÓÚÑ.\s-]{1,48},\s*vi que",
+        "Vi que",
+        text,
+    )
+    return text
+
+
+def polish_whatsapp_follow_up_body(body: str | None) -> str:
+    """Evita «, lo que…» colgado que rompe burbujas al enviar."""
+    text = (body or "").replace("\r\n", "\n").strip()
+    if not text:
+        return text
+    text = re.sub(
+        r",(\s+)([Ll]o que\s+)",
+        r". \2",
+        text,
+    )
+    text = re.sub(
+        r",(\s+)([Ll]o cual\s+)",
+        r". \2",
+        text,
+    )
+    text = re.sub(r"\.([Ll]o que\s+)", r". \1", text)
+    text = re.sub(r"\.([Ll]o cual\s+)", r". \1", text)
+    text = re.sub(r"\.\s*\.+", ".", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def drop_redundant_product_offer_paragraph(body: str | None) -> str:
+    """
+    Saca el bloque extra «Con {producto} automatizamos entre X%…» si el mensaje
+    ya explicó la misma oferta en el párrafo anterior (típico tras _valor_one_liner).
+    """
+    text = (body or "").replace("\r\n", "\n").strip()
+    if not text:
+        return text
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    if len(paras) < 2:
+        return text
+
+    def _offer_score(paragraph: str) -> int:
+        low = paragraph.lower()
+        score = 0
+        if re.search(r"(?i)\b(automatiz|facilitamos|centralizamos|unificamos|integrando)\w*\b", low):
+            score += 1
+        if re.search(r"(?i)\d+\s*%|90\s*%|hasta un 90", low):
+            score += 1
+        if re.search(r"(?i)prospecci[oó]n|outbound|trabajo manual", low):
+            score += 1
+        if re.search(r"(?i)linkedin|whatsapp|email|multicanal", low):
+            score += 1
+        return score
+
+    kept: list[str] = []
+    max_prior = 0
+    for p in paras:
+        score = _offer_score(p)
+        templated = bool(
+            re.match(
+                r"(?is)^\s*con\s+[\wÁÉÍÓÚÑ][\wÁÉÍÓÚÑ.\s-]{1,48}\s+automatiz\w*\s+entre\b",
+                p,
+            )
+        )
+        if templated and max_prior >= 2:
+            continue
+        if (
+            score >= 3
+            and max_prior >= 3
+            and re.match(r"(?i)^\s*con\s+", p)
+            and kept
+        ):
+            continue
+        kept.append(p)
+        max_prior = max(max_prior, score)
+    return "\n\n".join(kept).strip() if kept else text
+
+
 def polish_first_touch(
     body: str | None,
     *,
@@ -492,12 +603,17 @@ def polish_first_touch(
     text = _capitalize_greeting_name(_fix_name_in_parens(text))
     text = "\n".join(strip_filler_phrases(ln) if ln.strip() else "" for ln in text.split("\n"))
     text = strip_invented_observation_hooks(text)
+    from app.services.sequence_bank_copy_guard import enforce_bank_outbound_quality
+
+    text = enforce_bank_outbound_quality(text)
     text = strip_unattested_company_claims(text, industry=industry, country=country)
+    text = fix_con_product_before_role_anchor(text)
     text = drop_broken_or_truncated_sentences(text)
     text = _dedupe_te_escribo(text)
     text = _complete_pense_en(text)
     text = _move_early_meeting_ask(text)
     text = _dedupe_meeting_questions(text)
+    text = drop_redundant_product_offer_paragraph(text)
     text = _structure_first_touch_paragraphs(text)
     text = "\n".join(_tidy_line(ln) for ln in text.split("\n"))
     return re.sub(r"\n{3,}", "\n\n", text).strip()

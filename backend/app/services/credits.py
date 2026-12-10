@@ -992,6 +992,7 @@ def _is_credit_eligible_role(role: str | None) -> bool:
         UserRole.sdr.value,
         UserRole.manager.value,
         UserRole.gerente.value,
+        UserRole.owner.value,
         "seller",
         "director",
     )

@@ -65,6 +65,7 @@ def test_stale_crm_floor_detected():
 
 
 def test_crm_floor_has_human_structure():
+    """Piso CRM deshabilitado: solo OpenAI."""
     campaign = MagicMock()
     campaign.id = 1
     campaign.sender_name = "Joaquin Perez"
@@ -82,33 +83,7 @@ def test_crm_floor_has_human_structure():
     campaign.product = product
 
     p = _prospect()
-    draft = las._crm_only_linkedin_draft(p, campaign)
-    low = draft.lower()
-
-    assert draft.startswith("Hola Ada,")
-    assert "joaquin" in low
-    assert "costguard" in low
-    assert "soy joaquin de costguard" in low
-    assert "me presento" not in low
-    assert "te escribo yo" not in low
-    assert "por acá" not in low
-    assert (
-        "cómo estás" in low
-        or "como estas" in low
-        or "cómo va" in low
-        or "como va" in low
-        or "todo bien" in low
-        or "cómo andás" in low
-        or "como andas" in low
-    )
-    assert "cto" in low
-    assert "analytical engines" in low
-    from app.services.outreach_human_anchor import has_outreach_human_anchor
-
-    assert has_outreach_human_anchor(draft)
-    assert "?" in draft
-    assert not las._is_generic_linkedin_stub(draft)
-    assert len(draft) <= 480
+    assert las._crm_only_linkedin_draft(p, campaign) == ""
 
 
 def test_crm_floor_feminizes_role_and_names_company():
@@ -135,16 +110,7 @@ def test_crm_floor_feminizes_role_and_names_company():
         email="vanessa@gmail.com",
         source_provider="prospeo",
     )
-    draft = las._crm_only_linkedin_draft(p, campaign)
-    assert "Destileria16" in draft
-    assert "ventas y marketing" not in draft.lower()
-    assert "con entrenada" not in draft.lower()
-    from app.services.outreach_human_anchor import has_outreach_human_anchor
-
-    assert has_outreach_human_anchor(draft)
-    assert draft.lower().count("nexus sales") == 1
-    assert "reuniones" in draft.lower()
-    assert "implementarían" not in draft.lower()
+    assert las._crm_only_linkedin_draft(p, campaign) == ""
 
 
 def test_role_maps_business_development_not_sales_marketing():
@@ -177,47 +143,15 @@ def test_old_draft_with_known_company_is_not_flagged_but_stale_floor_regens():
     assert las._is_interim_linkedin_draft(old, p)
 
 
-def test_queue_ready_plants_crm_floor(monkeypatch):
-    scheduled: list[int] = []
-    monkeypatch.setattr(
-        las, "schedule_linkedin_quality_draft", lambda pid: scheduled.append(pid)
-    )
-    monkeypatch.setattr(
-        las,
-        "mark_draft_suggested",
-        lambda *a, **k: None,
-    )
-
+def test_queue_ready_never_plants_crm_floor():
+    """Sin OpenAI el piso CRM ya no existe."""
     campaign = MagicMock()
-    campaign.id = 1
-    campaign.sender_name = "Joaquin"
-    campaign.seller = None
-    campaign.company = MagicMock()
-    campaign.company.name = "CostGuard"
-    product = MagicMock()
-    product.name = "Nexus"
-    product.description = "Automatiza la búsqueda y el contacto por Mail, WhatsApp y LinkedIn."
-    product.value_proposition = "Consolida prospectos en un solo lugar."
-    campaign.product = product
-
     p = _prospect(id=48)
-    monkeypatch.setattr(
-        las,
-        "_crm_only_linkedin_draft",
-        lambda prospect, camp: (
-            "Hola Mia,\n"
-            "Soy Joaquin de CostGuard. ¿Cómo estás?\n\n"
-            "Te escribo por tu rol como CTO en Acme.\n\n"
-            "Con Nexus ayudamos a conseguir más reuniones.\n\n"
-            "¿Reunión?"
-        ),
-    )
-
-    assert "Hola" in las._crm_only_linkedin_draft(p, campaign)
+    assert las._crm_only_linkedin_draft(p, campaign) == ""
 
 
-def test_stale_draft_not_cleared_by_queue_ready(monkeypatch):
-    """Regresión: drafts stale no se borran ni re-encolan OpenAI en cada poll."""
+def test_queue_ready_replaces_stale_crm_with_playbook(monkeypatch):
+    """Piso CRM obsoleto → ensure_linkedin_draft (OpenAI), no reutilizar el texto viejo."""
     campaign = MagicMock()
     campaign.id = 1
     campaign.product_id = None
@@ -236,43 +170,78 @@ def test_stale_draft_not_cleared_by_queue_ready(monkeypatch):
     assert las._is_stale_linkedin_crm_floor(p.linkedin_assisted_draft)
     assert las._is_interim_linkedin_draft(p.linkedin_assisted_draft, p)
 
-    scheduled = []
-    monkeypatch.setattr(las, "schedule_linkedin_quality_draft", lambda pid: scheduled.append(pid))
-    out = las._queue_ready_linkedin_draft(MagicMock(), p, campaign, existing=None)
-    assert "Manuel" in out or "Hola" in out
-    assert p.linkedin_assisted_draft  # no se vació
-    assert scheduled == []
-
-
-def test_ensure_keeps_stale_draft_without_openai(monkeypatch):
-    campaign = MagicMock()
-    campaign.id = 1
-    campaign.product_id = None
-    p = _prospect(
-        id=65,
-        linkedin_assisted_draft=(
-            "Hola Manuel,\n\nSoy Joaquin de CostGuard.\n\n"
-            "Lo hacemos mediante Nexus Sales, que plataforma multicanal de outreach "
-            "comercial. Esto les permite reducir el trabajo manual de prospección.\n\n"
-            "¿Te queda bien una llamada?"
-        ),
-    )
-    called = {"n": 0}
-
-    def _boom(*a, **k):
-        called["n"] += 1
-        raise AssertionError("no debe llamar generate")
-
-    monkeypatch.setattr(las, "generate_playbook_touch_for_prospect", _boom)
     monkeypatch.setattr(
-        "app.services.linkedin_assisted_service.generate_playbook_touch_for_prospect",
-        _boom,
-        raising=False,
+        "app.services.openai_service.openai_configured",
+        lambda: True,
     )
-    # patch where ensure imports from
-    import app.services.sdr_outreach_compose as compose
+    monkeypatch.setattr(
+        las,
+        "ensure_linkedin_draft",
+        lambda db, prospect, camp: "Hola Manuel,\n\nCopy playbook OpenAI.\n\n¿CTA?",
+    )
+    out = las._queue_ready_linkedin_draft(MagicMock(), p, campaign, existing=None)
+    assert "Copy playbook OpenAI" in out
 
-    monkeypatch.setattr(compose, "generate_playbook_touch_for_prospect", _boom)
-    out = las.ensure_linkedin_draft(MagicMock(), p, campaign)
-    assert out == p.linkedin_assisted_draft
-    assert called["n"] == 0
+
+def test_crm_instant_floor_detected_for_regeneration():
+    bad = (
+        "Hola Ivan, ¿cómo andás?\nSoy Joaquin de CostGuard.\n\n"
+        "Vi tu lugar como COO en CostGuard.\n\n"
+        "La propuesta con Nexus Sales: automatizamos outbound.\n\n"
+        "¿CTA?"
+    )
+    assert las._is_crm_instant_floor_draft(bad)
+    assert las._is_interim_linkedin_draft(bad, _prospect())
+
+
+def test_strip_subject_and_collapse_email_style_linkedin():
+    from app.services.linkedin_copy_quality import (
+        finalize_linkedin_openai_body,
+        linkedin_body_looks_like_email,
+    )
+
+    raw = (
+        "Hola Pablo,\n\nSoy Joaquin de CostGuard.\n\n"
+        "Subject: Simplificá tu gestión documental\n\n"
+        "Vi que sos COO en Bli, por lo que supongo que el flujo es clave.\n\n"
+        "Párrafo largo de producto uno.\n\n"
+        "Párrafo largo de producto dos.\n\n"
+        "¿Podemos agendar esta semana o la próxima?"
+    )
+    assert linkedin_body_looks_like_email(raw)
+    out = finalize_linkedin_openai_body(raw)
+    assert "Subject:" not in out
+    assert out.count("\n\n") == 3
+    assert "¿Podemos agendar" in out
+
+
+def test_store_linkedin_assisted_draft_blocks_template_overwrite(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.openai_service.openai_configured",
+        lambda: True,
+    )
+    ia = (
+        "Hola Pablo,\nSoy Joaquin de CostGuard.\n\n"
+        "Vi que sos COO en Bli, y con Contractia digitalizamos contratos.\n\n"
+        "¿Te queda bien una llamada corta esta semana o la próxima?"
+    )
+    planilla = (
+        "Hola mia, ¿cómo va?\nSoy Joaquin de CostGuard.\n\n"
+        "Te escribo por tu rol como BDR en Humand. Para un rol como el tuyo, "
+        "con Nexus Sales automatizamos outbound.\n\n"
+        "¿Te parece bien si coordinamos una videollamada breve?"
+    )
+    p = _prospect(linkedin_assisted_draft=ia)
+    kept = las._store_linkedin_assisted_draft(p, planilla)
+    assert kept == ia
+    assert p.linkedin_assisted_draft == ia
+
+
+def test_bank_linkedin_copy_detected_as_template_not_ai():
+    mia_style = (
+        "Hola mia, ¿cómo va?\nSoy Joaquin de CostGuard.\n\n"
+        "Te escribo por tu rol como BDR en Humand. Para un rol como el tuyo, "
+        "con Nexus Sales automatizamos outbound.\n\n"
+        "¿Te parece bien si coordinamos una videollamada breve para ver si aplica?"
+    )
+    assert las._linkedin_template_draft_not_allowed(mia_style)

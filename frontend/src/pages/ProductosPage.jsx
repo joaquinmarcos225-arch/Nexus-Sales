@@ -19,7 +19,31 @@ function emptyProductForm() {
     value_proposition: '',
     target_notes: '',
     market_scope: 'b2b',
+    offering_kind: '',
   }
+}
+
+const OFFERING_KIND_OPTIONS = [
+  {
+    value: 'product',
+    label: 'Producto',
+    hint: 'Software, plataforma o herramienta',
+  },
+  {
+    value: 'service',
+    label: 'Servicio',
+    hint: 'Consultoría, gestión, implementación',
+  },
+  {
+    value: 'sponsorship',
+    label: 'Patrocinio',
+    hint: 'Sponsorship, branding, hospitality',
+  },
+]
+
+function offeringKindLabel(value) {
+  const opt = OFFERING_KIND_OPTIONS.find((o) => o.value === value)
+  return opt?.label ?? 'Producto'
 }
 
 function productTextBlob(product) {
@@ -39,6 +63,41 @@ const MARKET_SCOPE_OPTIONS = [
   { value: 'b2c', label: 'B2C', hint: 'Personas / consumidores' },
   { value: 'both', label: 'Ambas', hint: 'Campañas B2B o B2C' },
 ]
+
+function OfferingKindPicker({ value, onChange, disabled }) {
+  return (
+    <div>
+      <p className="text-xs font-medium text-nx-ink">
+        Tipo de oferta <span className="text-red-600">*</span>
+      </p>
+      <p className="mt-0.5 text-sm text-nx-ink">
+        La IA usa esto para redactar: producto vs servicio vs patrocinio (obligatorio).
+      </p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {OFFERING_KIND_OPTIONS.map((opt) => {
+          const active = value === opt.value
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              disabled={disabled}
+              onClick={() => onChange(opt.value)}
+              className={[
+                'rounded-lg border px-3 py-2 text-left transition',
+                active
+                  ? 'border-nx-brand bg-nx-brand/10 text-nx-ink ring-1 ring-nx-brand/30'
+                  : 'border-nx-border bg-white text-nx-ink hover:border-nx-border-strong hover:bg-nx-card-muted',
+              ].join(' ')}
+            >
+              <span className="block text-sm font-semibold">{opt.label}</span>
+              <span className="block text-[10px] opacity-80">{opt.hint}</span>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
 
 function MarketScopePicker({ value, onChange, disabled }) {
   return (
@@ -131,6 +190,7 @@ export default function ProductosPage() {
       value_proposition: product.value_proposition ?? '',
       target_notes: product.target_notes ?? '',
       market_scope: product.market_scope ?? 'b2b',
+      offering_kind: product.offering_kind ?? 'product',
     })
     setPasteDoc(productTextBlob(product))
     setModalOpen(true)
@@ -153,6 +213,7 @@ export default function ProductosPage() {
       value_proposition: res?.value_proposition ?? '',
       target_notes: extra,
       market_scope: form.market_scope || 'b2b',
+      offering_kind: form.offering_kind,
     }
   }
 
@@ -165,6 +226,11 @@ export default function ProductosPage() {
     setError(null)
     setDocError(null)
     try {
+      if (!form.offering_kind) {
+        setDocError('Elegí tipo de oferta: Producto, Servicio o Patrocinio.')
+        setSaving(false)
+        return
+      }
       const raw = pasteDoc.trim()
       if (raw.length < 40) {
         setDocError(
@@ -391,6 +457,7 @@ export default function ProductosPage() {
                 <tr>
                   <th className="px-4 py-3">Nombre</th>
                   <th className="px-4 py-3">Mercado</th>
+                  <th className="px-4 py-3">Oferta</th>
                   <th className="px-4 py-3">Descripción</th>
                   <th className="px-4 py-3 hidden lg:table-cell">Notas target</th>
                   <th className="px-4 py-3 text-right">Acciones</th>
@@ -407,6 +474,11 @@ export default function ProductosPage() {
                           : p.market_scope === 'b2c'
                             ? 'B2C'
                             : 'B2B'}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3">
+                      <span className="rounded-md bg-nx-card-muted px-2 py-0.5 text-[11px] font-semibold text-nx-ink">
+                        {offeringKindLabel(p.offering_kind)}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-nx-muted">
@@ -472,6 +544,11 @@ export default function ProductosPage() {
           }
         >
           <form id="product-form" className="space-y-3" onSubmit={handleSubmit}>
+            <OfferingKindPicker
+              value={form.offering_kind || ''}
+              disabled={saving || extracting}
+              onChange={(offering_kind) => setForm((f) => ({ ...f, offering_kind }))}
+            />
             <MarketScopePicker
               value={form.market_scope || 'b2b'}
               disabled={saving || extracting}

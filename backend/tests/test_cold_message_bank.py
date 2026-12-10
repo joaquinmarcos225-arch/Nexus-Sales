@@ -33,17 +33,17 @@ def _product_saas():
 def test_bank_counts_match_plan():
     counts = bank_counts()
     assert counts == {
-        "b2b-email-cold": 8,
+        "b2b-email-cold": 20,
         "b2b-email-fu": 8,
-        "b2b-linkedin-cold": 8,
+        "b2b-linkedin-cold": 15,
         "b2b-linkedin-fu": 8,
-        "b2b-whatsapp-cold": 8,
+        "b2b-whatsapp-cold": 15,
         "b2b-whatsapp-fu": 8,
-        "b2c-email-cold": 21,
+        "b2c-email-cold": 20,
         "b2c-email-fu": 8,
-        "b2c-linkedin-cold": 16,
+        "b2c-linkedin-cold": 15,
         "b2c-linkedin-fu": 8,
-        "b2c-whatsapp-cold": 16,
+        "b2c-whatsapp-cold": 15,
         "b2c-whatsapp-fu": 8,
     }
 
@@ -316,8 +316,8 @@ def test_valor_varies_by_prospect_seed():
     assert len(set(bodies)) >= 2
 
 
-def test_first_message_hooks_before_product_and_asks_how_are_you():
-    """Nunca pitch inmediato; siempre engancha y pregunta cómo está al menos 1 vez."""
+def test_first_message_hooks_before_product_no_small_talk():
+    """Nunca pitch inmediato; outbound sin «¿cómo estás?»."""
     r = render_cold_bank_touch(
         channel="whatsapp",
         prospect={
@@ -337,7 +337,7 @@ def test_first_message_hooks_before_product_and_asks_how_are_you():
         first_touch=True,
     )
     low = r.body.lower()
-    assert "cómo estás" in low or "como estas" in low
+    assert "cómo estás" not in low and "como estas" not in low
     # No debe ser: Hola X, soy Y. Con Nexus… (pitch pegado)
     assert not re.search(
         r"soy joaquin\.?\s+con nexus",

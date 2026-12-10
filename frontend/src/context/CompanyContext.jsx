@@ -55,21 +55,27 @@ export function CompanyProvider({ children }) {
   useEffect(() => {
     if (!isAuthenticated || !user) {
       setCompanyIdState(null)
+      localStorage.removeItem(STORAGE_KEY)
       return
     }
-    if (user.company_id) {
-      setCompanyIdState(user.company_id)
+    const homeId = user.company_id != null ? Number(user.company_id) : null
+    if (homeId != null && Number.isFinite(homeId)) {
+      setCompanyId(homeId)
     }
-  }, [isAuthenticated, user])
+  }, [isAuthenticated, setCompanyId, user])
 
   useEffect(() => {
-    if (loading || companies.length === 0) {
+    if (loading || !isAuthenticated || !user?.company_id || companies.length === 0) {
       return
     }
-    if (companyId == null || !companies.some((c) => c.id === companyId)) {
-      setCompanyId(companies[0]?.id ?? user?.company_id ?? null)
+    const homeId = Number(user.company_id)
+    if (!companies.some((c) => c.id === homeId)) {
+      return
     }
-  }, [companies, companyId, loading, setCompanyId, user?.company_id])
+    if (companyId == null || Number(companyId) !== homeId) {
+      setCompanyId(homeId)
+    }
+  }, [companies, companyId, isAuthenticated, loading, setCompanyId, user?.company_id])
 
   const company = useMemo(
     () => companies.find((c) => c.id === companyId) ?? null,

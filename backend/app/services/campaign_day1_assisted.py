@@ -47,31 +47,43 @@ def _day_channel(campaign: Campaign, day: int) -> str | None:
     return (ch or "").strip().lower() or None
 
 
-def _linkedin_day1_already_queued(prospect: Prospect) -> bool:
-    from app.services.linkedin_assisted_service import LI_SAFE_NO_PROFILE_PROBE
+def _linkedin_day1_touch_log_body(prospect: Prospect, campaign) -> str:
+    from app.services import prospect_sequence as seq
 
-    conn = read_connection_status(prospect)
-    # LI-SAFE: checking no cuenta como “ya en cola de verify”; se libera a mensaje.
-    if LI_SAFE_NO_PROFILE_PROBE and conn in (
-        CONN_CHECKING,
-        CONN_CHECK_QUEUED,
-        CONN_CHECK_FAILED,
-    ):
-        if (prospect.linkedin_assisted_draft or "").strip():
-            return True
-        return False
-    if conn in (
-        CONN_CHECKING,
-        CONN_CHECK_QUEUED,
-        CONN_CHECK_FAILED,
-        CONN_INVITE_PENDING,
-        CONN_INVITE_SENT,
-        CONN_CONNECTED,
-    ):
-        return True
-    if (prospect.linkedin_assisted_draft or "").strip():
-        return True
-    return False
+    for day in seq._planned_days(prospect, campaign) or [1]:
+        if int(day) != 1:
+            continue
+        step = seq._playbook_step(int(day), campaign)
+        if step is None or step.channel != "linkedin":
+            continue
+        entry = seq._touch_log(prospect).get(str(int(day)), {})
+        return (
+            (entry.get("message_body") or entry.get("body") or "").strip()
+        )
+    return ""
+
+
+def _linkedin_day1_already_queued(prospect: Prospect, campaign=None) -> bool:
+    """
+    Solo True si ya hay borrador LinkedIn válido (OpenAI), no por estado de conexión solo.
+    Plantilla/banco → False para forzar execute → OpenAI.
+    """
+    from app.services.linkedin_assisted_service import (
+        linkedin_openai_draft_is_ready,
+        purge_invalid_linkedin_assisted_draft,
+    )
+
+    purge_invalid_linkedin_assisted_draft(prospect)
+    log_body = ""
+    if campaign is not None:
+        log_body = _linkedin_day1_touch_log_body(prospect, campaign)
+        if log_body:
+            from app.services.linkedin_assisted_service import _linkedin_template_draft_not_allowed
+
+            if _linkedin_template_draft_not_allowed(log_body):
+                log_body = ""
+
+    return linkedin_openai_draft_is_ready(prospect, touch_log_body=log_body or None)
 
 
 def _whatsapp_day_already_queued(prospect: Prospect, day: int | None = None) -> bool:
@@ -173,10 +185,18 @@ def kickoff_assisted_day1_for_prospect(
                 out["skipped"] = True
             return out
 
-        if channel == "linkedin" and day_i == 1 and _linkedin_day1_already_queued(prospect):
-            out["skipped"] = True
-            out["queued_linkedin"] = True
-            return out
+        if channel == "linkedin" and day_i == 1:
+            from app.services.linkedin_assisted_service import (
+                _purge_template_linkedin_touch_log,
+                purge_invalid_linkedin_assisted_draft,
+            )
+
+            purge_invalid_linkedin_assisted_draft(prospect)
+            _purge_template_linkedin_touch_log(db, prospect, campaign)
+            if _linkedin_day1_already_queued(prospect, campaign):
+                out["skipped"] = True
+                out["queued_linkedin"] = True
+                return out
         if channel == "whatsapp" and _whatsapp_day_already_queued(prospect, day_i):
             out["skipped"] = True
             out["queued_whatsapp"] = True

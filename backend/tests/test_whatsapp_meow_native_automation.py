@@ -707,11 +707,10 @@ def test_split_whatsapp_default_bubbles_caps_at_three():
         "Nosotros desde Nexus Sales bajamos el trabajo manual.\n\n"
         "¿Lo vemos en una llamada corta?"
     )
-    # Cold: Hola+Soy | ancla | oferta corta | CTA (≤5).
+    # Cold estable: Hola+Soy | valor (1 bloque) | CTA.
     assert split_whatsapp_default_bubbles(body) == [
         "Hola Odille, ¿cómo estás?\nSoy Joaquin de CostGuard.",
-        "Vi que sos SDR Manager de deel.",
-        "Nosotros desde Nexus Sales bajamos el trabajo manual.",
+        "Vi que sos SDR Manager de deel. Nosotros desde Nexus Sales bajamos el trabajo manual.",
         "¿Lo vemos en una llamada corta?",
     ]
     long_body = "A\n\nB\n\nC\n\nD\n\nE"
@@ -801,6 +800,7 @@ def test_sequence_native_default_sends_separate_bubbles(db, monkeypatch):
     body = (
         "Hola Mia,\n\n"
         "Soy Joaquín de CostGuard. Vi que sos founder en Acme.\n\n"
+        "Con Nexus Sales automatizamos prospección outbound con email, LinkedIn y WhatsApp.\n\n"
         "¿Tenés un rato esta semana para una llamada corta?"
     )
     out = deliver_sequence_whatsapp_touch_native(
@@ -821,7 +821,7 @@ def test_sequence_native_default_sends_separate_bubbles(db, monkeypatch):
     ).all()
     assert [r.body for r in rows] == [
         "Hola Mia,\nSoy Joaquín de CostGuard.",
-        "Vi que sos founder en Acme.",
+        "Vi que sos founder en Acme.\n\nCon Nexus Sales automatizamos prospección outbound con email, LinkedIn y WhatsApp.",
         "¿Tenés un rato esta semana para una llamada corta?",
     ]
     assert all(r.status == "sent" for r in rows)

@@ -62,7 +62,9 @@ export default function CajaCreditosPage() {
     return eligibleUsers.filter((u) => u.id !== myUserId)
   }, [eligibleUsers, myUserId])
 
-  const canPeerTransfer = (isManager || isSdr) && Boolean(myUserId)
+  const hasPersonalCupo =
+    (isGerente || role === ROLES.owner) && myCreditsScope === 'personal' && myCreditsAllocated > 0
+  const canPeerTransfer = (isManager || isSdr || hasPersonalCupo) && Boolean(myUserId)
 
   const visibleAllocations = useMemo(() => {
     if (isGerente) return allocations

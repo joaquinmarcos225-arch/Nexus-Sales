@@ -166,13 +166,10 @@ Variante interna (solo CTA): {label}.
         length = (
             "LinkedIn: largo INTERMEDIO — más corto que email, más desarrollado que WhatsApp. "
             "Ideal ~260-420 caracteres (máx ~480). Sin subject.\n"
-            "OBLIGATORIO: (1) «¿cómo estás?» o «¿cómo va?» en el renglón del saludo, tras una coma "
-            "(«Hola Jorge, ¿cómo estás?»), no después de presentarte; "
-            "(2) UNA línea de contexto humano sobre empresa/rol del prospecto "
-            "(variada: «Vi [Empresa] y tu perfil como [rol]», «Te escribo por tu perfil como [rol] en [Empresa]» "
-            "— NO repetir siempre «Te escribo por tu rol» ni «me pareció oportuno… por tu lugar como»; "
-            "NO copies el headline de LinkedIn con la empresa pegada al cargo); "
-            "(3) UNA oración de valor (producto una sola vez); (4) CTA reunión.\n"
+            "OBLIGATORIO 4 párrafos (línea en blanco): Hola | Soy {sender} de {brand}. | "
+            "Ancla+valor (solo 1º toque de secuencia: «Vi que sos {{rol}} en {{empresa}}, y …» "
+            "puenteado al valor; PROHIBIDO «¿cómo va?», «Te escribo por tu rol» y "
+            "«Para un rol como el tuyo»); una oración de valor (producto una vez); CTA reunión.\n"
             "PROHIBIDO nombrar la empresa del prospecto más de UNA vez.\n"
             "PROHIBIDO nombrar el producto más de UNA vez.\n"
             "Si ya dijiste que escribiste por mail/WhatsApp, NO vuelvas a nombrar el producto en esa frase.\n"
@@ -192,7 +189,7 @@ Variante interna (solo CTA): {label}.
             "OBLIGATORIO exactamente 4 micro-párrafos (línea en blanco), ideal 4 burbujas (máx 5):\n"
             "1) Saludo + «Soy {sender} de {brand}.» (juntos).\n"
             "2) Ancla corta: «Vi que sos {role}…» + contexto (sin pitch de producto).\n"
-            "3) UNA oración de solución/oferta con el producto (nombre 1 vez, máx ~25 palabras). "
+            "3) Oferta clara del producto (nombre 1 vez; oración completa, sin cortar listas multicanal). "
             "Variá la redacción entre prospectos. "
             "PROHIBIDO 2–3 frases de plataforma/herramientas/gastos.\n"
             "4) CTA de reunión (?).\n"
@@ -1247,6 +1244,10 @@ def build_first_touch_sections(
     product: dict[str, Any] | None,
 ) -> dict[str, str]:
     """Sections desde banco cold (callers legacy / CRM floor)."""
+    from app.services.openai_outbound_free import block_outbound_template_fallback
+
+    block_outbound_template_fallback(channel=channel)
+
     from app.services.cold_message_bank import render_cold_bank_touch
     from app.services.outreach_display_names import (
         outreach_company_display,
@@ -1341,6 +1342,10 @@ def build_follow_up_body(
 ) -> str:
     """Follow-up desde el banco determinístico."""
     del variant
+    from app.services.openai_outbound_free import block_outbound_template_fallback
+
+    block_outbound_template_fallback(channel=channel)
+
     from app.services.cold_message_bank import render_cold_bank_touch
 
     campaign = campaign or {}
