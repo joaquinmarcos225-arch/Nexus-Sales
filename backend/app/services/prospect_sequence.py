@@ -2038,16 +2038,6 @@ def _generate_real_touch_content(
             seed=f"{pid}|{day}|preview-polish",
             sequence_first_touch=sequence_first,
         )
-    # Email: red de seguridad siempre (también si ya vino con guards_complete).
-    if step.channel == "email":
-        from app.services.outbound_channel_contract import finalize_outbound_channel_body
-
-        body = finalize_outbound_channel_body(
-            "email",
-            body,
-            industry=str(getattr(prospect, "industry", None) or "") or None,
-            country=str(getattr(prospect, "country", None) or "") or None,
-        )
     if step.channel == "email" and not subject:
         raise HTTPException(
             status_code=502,

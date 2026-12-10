@@ -70,8 +70,10 @@ OUTBOUND_STRUCTURE_PARTS = (
     "cambia por canal):\n"
     "A) Saludo — «Hola [nombre],»\n"
     "B) Presentación — «Soy [nombre] de [marca].» (sin «Me presento», sin «¿cómo andás?»)\n"
-    "C) Valor — en 1º toque: «Vi que sos [rol] en [empresa], y …» + la oferta del producto "
-    "(email/LI: desarrollada; WA: condensada en 1–2 oraciones cortas, tono chat). "
+    "C) Valor — en 1º toque: UNA idea continua «Vi que sos [rol] en [empresa], y con [producto]…» "
+    "+ oferta de la ficha (email/LI: desarrollada; WA: 1–2 oraciones chat). "
+    "PROHIBIDO cortar en «Vi que sos…,» + párrafo nuevo «Con [producto], y contamos…» "
+    "(suena roto). PROHIBIDO inventar descripción de la empresa del prospecto.\n"
     "En follow-up: retomo del hilo + un ángulo nuevo (sin «Vi que sos…»)\n"
     "D) CTA — un solo pedido de reunión/llamada con ? y 2 opciones blandas (sin inventar día/hora)\n"
 )

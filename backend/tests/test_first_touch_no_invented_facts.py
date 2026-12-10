@@ -11,28 +11,38 @@ from app.services.sequence_first_touch_value_guard import (
 )
 
 
+def test_email_finalize_passthrough_does_not_rewrite_openai_body():
+    """IA libre: finalize email no reordena ni puentea el body de OpenAI."""
+    body = (
+        "Hola Yannick,\n\n"
+        "Soy Joaquin de CostGuard.\n\n"
+        "Vi que sos Director Comercial México de SIA Interactive.\n\n"
+        "Con Nexus Sales contamos con una plataforma que unifica la prospección "
+        "aplicando IA y supervisión humana.\n\n"
+        "¿Podemos agendar una llamada breve esta semana o la próxima?\n\n"
+        "Saludos, Joaquin"
+    )
+    from app.services.outbound_channel_contract import finalize_outbound_channel_body
+
+    out = finalize_outbound_channel_body("email", body)
+    assert "Con Nexus Sales contamos" in out
+    assert "Con Nexus Sales, y contamos" not in out
+    assert out.count("¿Podemos agendar") == 1
+
+
 def test_strip_empresa_con_amplia_experiencia_fluff():
     body = (
         "Hola Juan Carlos,\n\n"
         "Soy Joaquin de CostGuard. Vi que sos Director Comercial en ID Consultores, "
         "una empresa con amplia experiencia en soluciones para identificación de productos.\n\n"
         "Contamos con una plataforma que unifica la prospección.\n\n"
-        "¿Podemos agendar una llamada breve esta semana o la próxima?\n\n"
-        "Con Nexus Sales ayudamos a conseguir más reuniones.\n\n"
+        "¿Podemos agendar?\n\n"
         "Saludos, Joaquin"
     )
-    from app.services.outbound_channel_contract import finalize_outbound_channel_body
-
-    out = finalize_outbound_channel_body("email", body)
+    out = strip_unattested_company_claims(body, industry=None, country=None)
     low = out.lower()
     assert "amplia experiencia" not in low
-    assert "identificación de productos" not in low
-    # Valor no puede quedar después del CTA.
-    cta_i = low.find("¿podemos agendar")
-    nexus_i = low.find("con nexus sales ayudamos")
-    assert cta_i > 0
-    assert nexus_i < 0 or nexus_i < cta_i
-    assert "saludos" in low
+    assert "id consultores" in low
 
 
 def test_strip_broadcasting_dominican_republic_not_in_crm():

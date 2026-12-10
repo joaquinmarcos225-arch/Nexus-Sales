@@ -66,13 +66,17 @@ def has_disconnected_anchor_value(body: str) -> bool:
 
 
 def _comma_bridge_anchor_value(anchor: str, value: str) -> str:
-    """Puente fijo regla 3b: «…, y con/desde…» (sin inventar dolor del rol)."""
-    a = (anchor or "").rstrip(".!? ").strip()
+    """Puente ancla→valor sin romper copy IA («Con X contamos…»)."""
+    a = (anchor or "").rstrip(".!? ,;").strip()
     v = (value or "").strip()
     if not a:
         return v
     if not v:
-        return anchor.strip()
+        return (anchor or "").strip()
+    # Si el valor ya abre con Con/Desde producto, no forzar «, y con… contamos»
+    # (eso generaba «Con Nexus Sales, y contamos» / gramática rota).
+    if re.match(r"(?i)^(?:nosotros\s+)?(?:con|desde)\b", v):
+        return f"{a}, y {v[0].lower() + v[1:] if v[0].isupper() else v}"
     if v[0].isupper():
         v = v[0].lower() + v[1:]
     return f"{a}, y {v}"

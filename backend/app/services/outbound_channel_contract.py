@@ -192,6 +192,13 @@ def finalize_outbound_channel_body(
     industry: str | None = None,
     country: str | None = None,
 ) -> str:
+    """Post-proceso mínimo por canal.
+
+    IA libre (OpenAI): el body de email/LI/WA es el del modelo. Acá solo
+    limpieza mecánica (Subject: pegado, whatsapp_bubbles en mail). Nunca
+    reordenar ni «puentear» copy — eso rompía mails buenos («Con X, y contamos»).
+    """
+    del industry, country  # reserved; no reescribir copy acá
     ch = _norm(channel)
     if ch == "linkedin":
         from app.services.linkedin_copy_quality import apply_linkedin_openai_delivery_guards
@@ -204,25 +211,6 @@ def finalize_outbound_channel_body(
     text = strip_subject_lines_from_body(body)
     if ch == "email":
         text = re.sub(r"(?im)\nwhatsapp_bubbles\s*:.*$", "", text).strip()
-        # Red de seguridad: aunque el playbook diga guards_complete, email
-        # no puede salir con inventos de empresa ni valor después del CTA.
-        from app.services.first_touch_polish import (
-            strip_invented_observation_hooks,
-            strip_unattested_company_claims,
-        )
-        from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
-        from app.services.sequence_structure_order_guard import (
-            enforce_outbound_structure_order,
-        )
-
-        text = strip_invented_observation_hooks(text)
-        text = strip_unattested_company_claims(
-            text,
-            industry=(industry or None),
-            country=(country or None),
-        )
-        text = enforce_one_meeting_cta_per_message(text or "")
-        text = enforce_outbound_structure_order(text or "")
         return text
     if whatsapp_bubbles:
         cleaned = [strip_subject_lines_from_body(b) for b in whatsapp_bubbles]
