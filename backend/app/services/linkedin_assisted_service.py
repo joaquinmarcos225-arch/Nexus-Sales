@@ -1222,9 +1222,8 @@ def _is_crm_instant_floor_draft(text: str | None) -> bool:
         return True
     if "vi tu lugar como" in t:
         return True
-    # Piso CRM viejo (no confundir con IA que use «¿cómo estás?» en el saludo).
-    if re.search(r"hola\s+\w+,?\s*¿cómo\s+(andás|andas)\b", t):
-        return True
+    # NO marcar saludo «¿cómo andás?» como piso CRM: la IA lo usa mucho y el poll
+    # de cola lo regeneraba en loop (fuga OpenAI).
     return False
 
 
@@ -1374,23 +1373,10 @@ def _queue_ready_linkedin_draft(
         _set_assist_status(prospect, STATUS_SUGGESTED)
         return text
 
-    if getattr(campaign, "product", None) is None and campaign.product_id:
-        from app.models.product import Product
-
-        campaign.product = db.get(Product, int(campaign.product_id))
-
-    from app.services import openai_service
-
-    if openai_service.openai_configured():
-        try:
-            return ensure_linkedin_draft(db, prospect, campaign)
-        except Exception:
-            logger.exception(
-                "ensure_linkedin_draft failed prospect_id=%s",
-                getattr(prospect, "id", None),
-            )
-            return ""
-
+    # Poll de cola: NUNCA OpenAI. Devolver lo usable / touch-log / vacío.
+    # ensure_linkedin_draft solo en acciones explícitas (compose / día 1 / reply).
+    if text:
+        return text
     return ""
 
 
@@ -2164,14 +2150,11 @@ def build_task_read(db: Session, prospect: Prospect) -> LinkedInAssistTaskRead:
     status = read_assist_status(prospect)
     action, is_reply = _task_action(db, prospect)
     conn = read_connection_status(prospect)
-    campaign = None
-    try:
-        campaign = _load_campaign(db, prospect)
-    except ValueError:
-        pass
-    reconcile_linkedin_assisted_draft(db, prospect, campaign)
-    safe = linkedin_draft_display_text(db, prospect)
-    draft = linkedin_full_clipboard_text(safe or prospect.linkedin_assisted_draft or "")
+    # Sin reconcile/OpenAI acá: se llama en cada poll de cola (fuga de créditos).
+    raw = (prospect.linkedin_assisted_draft or "").strip()
+    if raw and _linkedin_template_draft_not_allowed(raw):
+        raw = _linkedin_usable_body_from_touch_log(db, prospect) or ""
+    draft = linkedin_full_clipboard_text(raw)
     if action == "connect":
         # Conectar: no mostrar el DM (se envía cuando acepten / ya conectados).
         message = ""
@@ -2343,89 +2326,10 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
                 state_changed = True
         except Exception:  # noqa: BLE001
             pass
-        if campaign is not None and is_real_linkedin_profile_url(p.linkedin_url):
-            needs_draft = not (p.linkedin_assisted_draft or "").strip()
-            group = str(getattr(p, "sequence_group", None) or "").strip().lower()
-            wants_li = bool(
-                _has_pending_linkedin_sequence_touch(db, p)
-                or read_assist_status(p) == STATUS_SUGGESTED
-                or group in ("contactado", "en_curso", "proximo_follow_up", "follow_ups")
-            )
-            if needs_draft and wants_li:
-                try:
-                    if ensure_linkedin_draft(db, p, campaign):
-                        state_changed = True
-                except Exception:
-                    logger.debug(
-                        "ensure_linkedin_draft on queue poll failed prospect_id=%s",
-                        getattr(p, "id", None),
-                        exc_info=True,
-                    )
+        # Poll de cola: NUNCA ensure_linkedin_draft / reconcile que regenere OpenAI.
+        # Regenerar en cada refresh era la fuga de créditos.
         if not is_queue_eligible(p, db):
             continue
-        if campaign is not None:
-            before_draft = (p.linkedin_assisted_draft or "").strip()
-            before_log = p.sequence_touch_log
-            reconcile_linkedin_assisted_draft(db, p, campaign)
-            if _prospect_linkedin_draft_dirty(
-                p,
-                before_draft=before_draft,
-                before_touch_log=before_log,
-            ):
-                state_changed = True
-        conn = read_connection_status(p)
-        action, _is_reply = _task_action(db, p)
-        # Borrador listo YA en cola (piso CRM). Nunca borrar interim/stale ni
-        # regenerar OpenAI en cada poll — eso era el gasto fantasma.
-        from app.services.prospect_sequence import _is_placeholder_message as _li_ph
-        from app.services import openai_service as _oai_poll
-
-        if action in ("message", "reply"):
-            draft = (getattr(p, "linkedin_assisted_draft", None) or "").strip()
-            if draft and _linkedin_template_draft_not_allowed(draft):
-                p.linkedin_assisted_draft = None
-                _purge_template_linkedin_touch_log(db, p, campaign)
-                if campaign is not None:
-                    if getattr(campaign, "product", None) is None and campaign.product_id:
-                        from app.models.product import Product
-
-                        campaign.product = db.get(Product, int(campaign.product_id))
-                    _queue_ready_linkedin_draft(db, p, campaign, existing=None)
-                    state_changed = True
-            elif (
-                draft
-                and _oai_poll.openai_configured()
-                and not _linkedin_template_draft_not_allowed(draft)
-                and not _linkedin_draft_needs_openai_compose(draft, p)
-            ):
-                pass  # IA válida: no regenerar en cada poll
-            elif _linkedin_draft_needs_openai_compose(draft, p):
-                if draft:
-                    p.linkedin_assisted_draft = None
-                if campaign is not None:
-                    if getattr(campaign, "product", None) is None and campaign.product_id:
-                        from app.models.product import Product
-
-                        campaign.product = db.get(Product, int(campaign.product_id))
-                    _queue_ready_linkedin_draft(db, p, campaign, existing=None)
-                    state_changed = True
-        elif (
-            conn in (CONN_CONNECTED, CONN_INVITE_SENT)
-            and not getattr(p, "linkedin_sdr_marked_sent_at", None)
-            and read_assist_status(p) != STATUS_SENT
-            and _has_pending_linkedin_sequence_touch(db, p)
-        ):
-            draft = (getattr(p, "linkedin_assisted_draft", None) or "").strip()
-            if _linkedin_draft_needs_openai_compose(draft, p):
-                if draft:
-                    p.linkedin_assisted_draft = None
-                if campaign is not None:
-                    if getattr(campaign, "product", None) is None and campaign.product_id:
-                        from app.models.product import Product
-
-                        campaign.product = db.get(Product, int(campaign.product_id))
-                    _queue_ready_linkedin_draft(db, p, campaign, existing=None)
-                    state_changed = True
         tasks.append(build_task_read(db, p))
 
     if state_changed or tasks:

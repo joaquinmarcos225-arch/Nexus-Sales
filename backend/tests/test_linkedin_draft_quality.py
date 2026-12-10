@@ -150,37 +150,28 @@ def test_queue_ready_never_plants_crm_floor():
     assert las._crm_only_linkedin_draft(p, campaign) == ""
 
 
-def test_queue_ready_replaces_stale_crm_with_playbook(monkeypatch):
-    """Piso CRM obsoleto → ensure_linkedin_draft (OpenAI), no reutilizar el texto viejo."""
+def test_queue_ready_never_calls_openai_on_poll(monkeypatch):
+    """Poll de cola: jamás ensure_linkedin_draft (fuga de créditos)."""
     campaign = MagicMock()
     campaign.id = 1
     campaign.product_id = None
     campaign.product = None
-    p = _prospect(
-        id=65,
-        linkedin_assisted_draft=(
-            "Hola Manuel,\n\nSoy Joaquin de CostGuard.\n\n"
-            "Vi que sos CEO de Codee.\n\n"
-            "En ventas outbound, las tareas manuales se acumulan. "
-            "Con Nexus Sales, plataforma multicanal de outreach, "
-            "esto les permite reducir el trabajo manual de prospección.\n\n"
-            "¿Te queda bien una llamada?"
-        ),
-    )
-    assert las._is_stale_linkedin_crm_floor(p.linkedin_assisted_draft)
-    assert las._is_interim_linkedin_draft(p.linkedin_assisted_draft, p)
+    p = _prospect(id=65, linkedin_assisted_draft="")
+
+    called = {"n": 0}
+
+    def _boom(*_a, **_k):
+        called["n"] += 1
+        return "NO_OPENAI"
 
     monkeypatch.setattr(
         "app.services.openai_service.openai_configured",
         lambda: True,
     )
-    monkeypatch.setattr(
-        las,
-        "ensure_linkedin_draft",
-        lambda db, prospect, camp: "Hola Manuel,\n\nCopy playbook OpenAI.\n\n¿CTA?",
-    )
+    monkeypatch.setattr(las, "ensure_linkedin_draft", _boom)
     out = las._queue_ready_linkedin_draft(MagicMock(), p, campaign, existing=None)
-    assert "Copy playbook OpenAI" in out
+    assert called["n"] == 0
+    assert out == ""
 
 
 def test_crm_instant_floor_detected_for_regeneration():
@@ -192,6 +183,12 @@ def test_crm_instant_floor_detected_for_regeneration():
     )
     assert las._is_crm_instant_floor_draft(bad)
     assert las._is_interim_linkedin_draft(bad, _prospect())
+
+
+def test_hola_como_andas_alone_is_not_crm_floor():
+    """Saludo IA normal no debe forzar regeneración en loop."""
+    ok = "Hola Gonzalo, ¿cómo andás?\n\nSoy Joaquín de Nexus Sales.\n\n¿Agendamos 10 minutos?"
+    assert not las._is_crm_instant_floor_draft(ok)
 
 
 def test_strip_subject_and_collapse_email_style_linkedin():
