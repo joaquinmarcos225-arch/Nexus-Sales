@@ -1068,11 +1068,38 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                             kind="sequence",
                         )
                     if started == 0 and queued_li == 0 and queued_wa == 0 and held == 0:
-                        mseq._append_log(
-                            campaign,
-                            "Cupo listo pero el día 1 no arrancó. Revisá Gmail/WhatsApp en Integraciones o reintentá Iniciar.",
-                            kind="sequence",
-                        )
+                        from app.services.campaign_day1_assisted import _day_channel
+                        from app.services.campaign_prospects import count_campaign_prospects
+
+                        n_in_camp = count_campaign_prospects(db, campaign.id)
+                        ch1 = _day_channel(campaign, 1) or "canal"
+                        skipped_n = int(assisted.get("skipped") or 0)
+                        omitted_n = int(assisted.get("omitted_to_next") or 0)
+                        err_rows = list(assisted.get("errors") or [])
+                        if n_in_camp <= 0:
+                            hint = (
+                                "Cupo listo pero aún no hay prospectos guardados en la campaña. "
+                                "Esperá unos segundos o reintentá Iniciar."
+                            )
+                        elif err_rows:
+                            detail = str((err_rows[0] or {}).get("detail") or err_rows[0])[:200]
+                            hint = f"Día 1 ({ch1}) no arrancó: {detail}"
+                        elif omitted_n > 0:
+                            hint = (
+                                f"Día 1 ({ch1}): faltan datos de contacto "
+                                f"({omitted_n} toque(s) omitido(s)). Completá teléfono/LinkedIn/email y reintentá."
+                            )
+                        elif skipped_n > 0:
+                            hint = (
+                                f"Día 1 ({ch1}): ningún prospecto pudo arrancar "
+                                f"({skipped_n} omitido(s)). Revisá Integraciones o reintentá Iniciar."
+                            )
+                        else:
+                            hint = (
+                                "Cupo listo pero el día 1 no arrancó. "
+                                "Revisá Gmail/WhatsApp en Integraciones o reintentá Iniciar."
+                            )
+                        mseq._append_log(campaign, hint, kind="sequence")
                     db.commit()
         except Exception:  # noqa: BLE001
             db.rollback()

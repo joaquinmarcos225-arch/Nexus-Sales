@@ -285,7 +285,7 @@ def kickoff_assisted_day1_for_prospect(
         out["channel"] = result.get("channel") or channel
         if result.get("linkedin_assisted"):
             out["queued_linkedin"] = True
-        if result.get("whatsapp_assisted"):
+        if result.get("whatsapp_assisted") or result.get("whatsapp_sent"):
             out["queued_whatsapp"] = True
         return out
 
@@ -370,15 +370,20 @@ def kickoff_assisted_day1_for_prospects(
             continue
         if result.get("omitted_days"):
             out["omitted_to_next"] += len(result["omitted_days"])
-        if result.get("skipped") and not result.get("started"):
-            out["skipped"] += 1
-            continue
-        if result.get("started") or result.get("queued_linkedin") or result.get("queued_whatsapp"):
+        if (
+            result.get("started")
+            or result.get("queued_linkedin")
+            or result.get("queued_whatsapp")
+        ):
             out["started"] += 1
             if result.get("queued_linkedin"):
                 out["queued_linkedin"] += 1
             if result.get("queued_whatsapp"):
                 out["queued_whatsapp"] += 1
+            continue
+        if result.get("skipped") and not result.get("started"):
+            out["skipped"] += 1
+            continue
 
     if held_block:
         out["block"] = held_block
