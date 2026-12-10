@@ -370,6 +370,17 @@ _UNATTESTED_SECTOR_RE = re.compile(
     r"(?:del\s+sector|de\s+(?:la\s+)?industria|de)\s+"
     r"[^.!?\n]{2,90}"
 )
+# Fluff inventado tras el nombre: «…, una empresa con amplia experiencia en…»
+_COMPANY_FLUFF_RE = re.compile(
+    r"(?i)(?:,\s*)?(?:una\s+)?"
+    r"empresa\s+"
+    r"(?:con\s+(?:amplia\s+|gran\s+)?experiencia|"
+    r"especializad[oa]s?|l[ií]der(?:es)?\s+en|"
+    r"dedicad[oa]s?|enfocad[oa]s?|reconocid[oa]s?|"
+    r"que\s+(?:ofrece|brinda|desarrolla|provee))\s+"
+    r"(?:en\s+|de\s+)?"
+    r"[^.!?\n]{3,140}"
+)
 _UNATTESTED_HQ_RE = re.compile(
     r"(?i)(?:,\s*|\s+y\s+)?"
     r"(?:con\s+sede\s+en|basad[oa]s?\s+en|headquartered\s+in)\s+"
@@ -432,6 +443,8 @@ def strip_unattested_company_claims(
 
     text = _strip_re(_UNATTESTED_SECTOR_RE, text)
     text = _strip_re(_UNATTESTED_HQ_RE, text)
+    # Fluff de empresa nunca viene del CRM de rol/empresa: siempre sacar.
+    text = _COMPANY_FLUFF_RE.sub("", text)
     # «… en República Dominicana» colgado tras rol/empresa si el país no es CRM.
     if country:
         # Keep CRM country mentions; strip other «en País» after company/role hooks.

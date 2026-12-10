@@ -11,6 +11,30 @@ from app.services.sequence_first_touch_value_guard import (
 )
 
 
+def test_strip_empresa_con_amplia_experiencia_fluff():
+    body = (
+        "Hola Juan Carlos,\n\n"
+        "Soy Joaquin de CostGuard. Vi que sos Director Comercial en ID Consultores, "
+        "una empresa con amplia experiencia en soluciones para identificación de productos.\n\n"
+        "Contamos con una plataforma que unifica la prospección.\n\n"
+        "¿Podemos agendar una llamada breve esta semana o la próxima?\n\n"
+        "Con Nexus Sales ayudamos a conseguir más reuniones.\n\n"
+        "Saludos, Joaquin"
+    )
+    from app.services.outbound_channel_contract import finalize_outbound_channel_body
+
+    out = finalize_outbound_channel_body("email", body)
+    low = out.lower()
+    assert "amplia experiencia" not in low
+    assert "identificación de productos" not in low
+    # Valor no puede quedar después del CTA.
+    cta_i = low.find("¿podemos agendar")
+    nexus_i = low.find("con nexus sales ayudamos")
+    assert cta_i > 0
+    assert nexus_i < 0 or nexus_i < cta_i
+    assert "saludos" in low
+
+
 def test_strip_broadcasting_dominican_republic_not_in_crm():
     body = (
         "Hola Eduardo,\n\n"

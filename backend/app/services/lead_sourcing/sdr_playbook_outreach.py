@@ -257,6 +257,8 @@ PERSONALIZACIÓN (lo que más vende hoy):
 - B2B: gancho sobre la EMPRESA o el equipo del prospecto.
 - B2C: gancho sobre la PERSONA (perfil, rol, trayectoria).
 - Si no hay dato confirmado: gancho suave con empresa/rol CRM. PROHIBIDO inventar hechos.
+- PROHIBIDO inventar descripción de la empresa del prospecto («amplia experiencia», «especializada en…», sector/HQ no CRM).
+- Tras el CTA: NADA de pitch/valor. Orden: saludo → Soy… → Vi que…+valor → CTA → firma.
 - PROHIBIDO inventar cómo «manejan» / «gestionan» documentos, procesos o el día a día
   («me llamó la atención cómo…») sin evidencia en el brief.
 
