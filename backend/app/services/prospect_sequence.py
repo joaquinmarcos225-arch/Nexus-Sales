@@ -2531,6 +2531,21 @@ def execute_sequence_touch(
                 "summary": f"Canal {step.channel} no habilitado en la campaña; toque omitido.",
             }
 
+    # WA: revelar móvil Prospeo (prospeo_available) justo antes de omitir por sin dato.
+    if step.channel == "whatsapp" and not _channel_ready(prospect, "whatsapp"):
+        try:
+            from app.services.manual_prospect_channel_enrichment import ensure_whatsapp_mobile
+
+            ensure_whatsapp_mobile(db, prospect, campaign=campaign)
+            db.flush()
+            db.refresh(prospect)
+        except Exception:  # noqa: BLE001
+            logger.info(
+                "ensure_whatsapp_mobile before omit failed prospect=%s",
+                getattr(prospect, "id", None),
+                exc_info=True,
+            )
+
     if not _channel_ready(prospect, step.channel):
         result = _auto_omit_sequence_touch(
             db,

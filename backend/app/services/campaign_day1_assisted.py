@@ -176,12 +176,23 @@ def kickoff_assisted_day1_for_prospect(
             getattr(prospect, "sequence_playbook_draft", None) or ""
         ).strip()
         if need_scaffold:
-            seq.bootstrap_sequence_scaffold_fast(
-                db,
-                prospect=prospect,
-                campaign=campaign,
-                product=product,
-            )
+            try:
+                seq.bootstrap_sequence_scaffold_fast(
+                    db,
+                    prospect=prospect,
+                    campaign=campaign,
+                    product=product,
+                )
+            except Exception as scaffold_exc:  # noqa: BLE001
+                # Si la secuencia ya arrancó, no abortar el día 1 por un scaffold flojo.
+                if prospect.sequence_started_at is None:
+                    raise
+                _logger.info(
+                    "assisted day1 scaffold skipped campaign=%s prospect=%s: %s",
+                    campaign.id,
+                    prospect.id,
+                    str(scaffold_exc)[:200],
+                )
         if prospect.sequence_started_at is None:
             seq.start_prospect_sequence(
                 db,
@@ -256,33 +267,51 @@ def kickoff_assisted_day1_for_prospect(
             out["queued_whatsapp"] = True
             return out
 
-        # Integración/extensión caída → ESPERAR (no omitir).
-        block = seller_channel_block(db, campaign, channel)
-        if block:
-            out["held"] = True
-            out["block"] = block
-            return out
+        # Día 1: enriquecer ANTES del hold de integración. Si Meow está caído un
+        # momento, igual revelamos el móvil; al reconectar el re-kickoff ya tiene dato.
+        channel_ready = False
+        try:
+            channel_ready = bool(channel and seq._channel_ready(prospect, channel))
+        except Exception:  # noqa: BLE001
+            channel_ready = False
+        if day_i == 1 and channel == "whatsapp" and not channel_ready:
+            try:
+                from app.services.manual_prospect_channel_enrichment import (
+                    ensure_whatsapp_mobile,
+                )
 
-        # Día 1: si falta el dato del canal, enriquecer YA (evita omitir por carrera
-        # con el job de enrich / fijo confundido con WhatsApp).
-        if day_i == 1 and channel and not seq._channel_ready(prospect, channel):
+                ensure_whatsapp_mobile(db, prospect, campaign=campaign)
+                db.flush()
+                try:
+                    db.refresh(prospect)
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception as enrich_exc:  # noqa: BLE001
+                _logger.info(
+                    "assisted day1 WA enrich skipped campaign=%s prospect=%s: %s",
+                    campaign.id,
+                    prospect.id,
+                    str(enrich_exc)[:200],
+                )
+        elif day_i == 1 and channel and not channel_ready:
             try:
                 from app.services.manual_prospect_channel_enrichment import (
                     enrich_missing_channels,
                 )
 
-                needed = {"phone"} if channel == "whatsapp" else {channel}
                 enrich_missing_channels(
                     db,
                     prospect,
-                    needed_channels=needed,
+                    needed_channels={channel},
                     sequence_plan=getattr(campaign, "sequence_plan", None),
                     campaign=campaign,
-                    force_mobile=(channel == "whatsapp"),
                     first_touch_only=True,
                 )
                 db.flush()
-                db.refresh(prospect)
+                try:
+                    db.refresh(prospect)
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception as enrich_exc:  # noqa: BLE001
                 _logger.info(
                     "assisted day1 pre-enrich skipped campaign=%s prospect=%s: %s",
@@ -290,6 +319,13 @@ def kickoff_assisted_day1_for_prospect(
                     prospect.id,
                     str(enrich_exc)[:200],
                 )
+
+        # Integración/extensión caída → ESPERAR (no omitir).
+        block = seller_channel_block(db, campaign, channel)
+        if block:
+            out["held"] = True
+            out["block"] = block
+            return out
 
         try:
             result = seq.execute_sequence_touch(

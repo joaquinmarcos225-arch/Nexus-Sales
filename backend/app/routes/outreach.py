@@ -342,13 +342,74 @@ def get_campaign_outreach(
             if live is None:
                 from app.services.sequence_channel_gate import clear_campaign_integration_block
 
+                cleared_ch = str(block.get("channel") or "").strip().lower()
                 clear_campaign_integration_block(
                     campaign,
-                    channel=str(block.get("channel") or ""),
+                    channel=cleared_ch,
                     note=f"Integración de {block.get('channel')} reconectada — secuencia reanudada.",
                 )
                 db.commit()
                 block = None
+                # Tras reconectar WA/LI, re-disparar día 1 (antes quedaba held/omitido).
+                if (
+                    cleared_ch in ("whatsapp", "linkedin", "email")
+                    and (campaign.status or "") == "running"
+                    and not campaign.automation_paused
+                    and campaign.seller_id
+                ):
+                    try:
+                        import threading
+
+                        from app.database.session import SessionLocal
+                        from app.models.campaign import Campaign as CampaignModel
+                        from app.models.user import User
+                        from app.services.campaign_day1_assisted import (
+                            kickoff_assisted_day1_for_campaign,
+                        )
+                        from app.services import multichannel_sequence as mseq
+
+                        camp_id = int(campaign.id)
+                        seller_id = int(campaign.seller_id)
+
+                        def _retry_day1() -> None:
+                            db2 = SessionLocal()
+                            try:
+                                c2 = db2.get(CampaignModel, camp_id)
+                                actor = db2.get(User, seller_id)
+                                if c2 is None or actor is None:
+                                    return
+                                if (c2.status or "") != "running" or c2.automation_paused:
+                                    return
+                                assisted = kickoff_assisted_day1_for_campaign(
+                                    db2, c2, actor=actor
+                                )
+                                started = int(assisted.get("started") or 0)
+                                queued_wa = int(assisted.get("queued_whatsapp") or 0)
+                                if queued_wa > 0:
+                                    mseq._append_log(
+                                        c2,
+                                        f"WhatsApp día 1 en cola tras reconectar: {queued_wa}.",
+                                        kind="whatsapp_draft",
+                                    )
+                                elif started > 0:
+                                    mseq._append_log(
+                                        c2,
+                                        f"Outreach día 1 retomado tras reconectar: {started} prospecto(s).",
+                                        kind="sequence",
+                                    )
+                                db2.commit()
+                            except Exception:  # noqa: BLE001
+                                db2.rollback()
+                            finally:
+                                db2.close()
+
+                        threading.Thread(
+                            target=_retry_day1,
+                            name=f"day1-after-reconnect-{camp_id}",
+                            daemon=True,
+                        ).start()
+                    except Exception:  # noqa: BLE001
+                        pass
             else:
                 # Preferir el error live (más exacto/actual).
                 block = {**block, **live}
