@@ -47,8 +47,12 @@ def campaign_allowed_channels_ordered(campaign: Campaign | None) -> list[str]:
     cmap = plan_channel_map(plan) if isinstance(plan, dict) and not plan_is_ia(plan) else None
     if cmap:
         extra.extend(_plan_whatsapp_aliases(v) for v in cmap.values())
+    if isinstance(plan, dict):
+        for step in plan.get("steps") or []:
+            if isinstance(step, dict) and step.get("channel"):
+                extra.append(_plan_whatsapp_aliases(str(step.get("channel") or "")))
     merged: list[str] = []
-    for ch in list(allowed) + extra + list(_INDIVIDUAL_CHANNELS):
+    for ch in list(allowed) + extra:
         lc = _plan_whatsapp_aliases(ch)
         if lc in _INDIVIDUAL_CHANNELS and lc not in merged:
             merged.append(lc)

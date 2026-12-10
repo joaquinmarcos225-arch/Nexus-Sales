@@ -1995,6 +1995,17 @@ def is_queue_eligible(prospect: Prospect, db: Session | None = None) -> bool:
         except Exception:  # noqa: BLE001
             campaign = None
 
+    if campaign is not None:
+        try:
+            from app.services.campaign_sequence_channels import campaign_requires_linkedin
+
+            if not campaign_requires_linkedin(campaign):
+                if db is not None and _prospect_has_pending_linkedin_inbound(db, prospect.id):
+                    return reply_visible_in_queue(prospect)
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+
     draft = (prospect.linkedin_assisted_draft or "").strip()
     if draft and not _linkedin_template_draft_not_allowed(draft):
         if db is not None and _has_pending_linkedin_sequence_touch(db, prospect):
@@ -2277,6 +2288,24 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
 
     campaign = db.get(Campaign, campaign_id)
     seller_id = int(getattr(campaign, "seller_id", 0) or 0)
+
+    from app.services.campaign_sequence_channels import campaign_requires_linkedin
+
+    if campaign is not None and not campaign_requires_linkedin(campaign):
+        invites_limit = dsl.limit_for(dsl.KIND_LINKEDIN_INVITE)
+        dms_limit = dsl.limit_for(dsl.KIND_LINKEDIN_DM)
+        return LinkedInAssistQueueRead(
+            campaign_id=campaign_id,
+            tasks=[],
+            total_pending=0,
+            invites_remaining=invites_limit,
+            invites_limit=invites_limit,
+            dms_remaining=dms_limit,
+            dms_limit=dms_limit,
+            hidden_by_cap=0,
+            days=[],
+            pending_verify=0,
+        )
 
     rows = db.scalars(select(Prospect).where(Prospect.campaign_id == campaign_id)).all()
     if viewer is not None and campaign is not None:

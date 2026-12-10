@@ -193,17 +193,18 @@ def ensure_individual_allowed_channels(
     campaign: Campaign,
     plan: dict[str, Any] | None = None,
 ) -> Campaign:
-    """El contenedor individual siempre admite LI/email/WA + los canales del plan."""
+    """
+    Une canales elegidos + canales del plan fijo.
+    No fuerza LI/email/WA si el SDR eligió solo WhatsApp (u otro subconjunto).
+    """
     if not is_individual_container_campaign(campaign):
         return campaign
     from app.schemas.campaign_channels import coerce_allowed_channels
 
-    chosen = plan if isinstance(plan, dict) else getattr(campaign, "sequence_plan", None)
+    plan_dict = plan if isinstance(plan, dict) else getattr(campaign, "sequence_plan", None)
     merged: list[str] = []
-    for ch in (
-        coerce_allowed_channels(getattr(campaign, "allowed_channels", None))
-        + _channels_from_sequence_plan(chosen if isinstance(chosen, dict) else None)
-        + list(INDIVIDUAL_DEFAULT_CHANNELS)
+    for ch in coerce_allowed_channels(getattr(campaign, "allowed_channels", None)) + _channels_from_sequence_plan(
+        plan_dict if isinstance(plan_dict, dict) else None
     ):
         lc = "whatsapp" if str(ch).strip().lower() in ("wa", "phone") else str(ch).strip().lower()
         if lc in ("linkedin", "email", "whatsapp") and lc not in merged:

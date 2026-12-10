@@ -118,6 +118,36 @@ def test_individual_container_keeps_whatsapp_even_if_allowed_is_stale():
     assert effective_channel_for_day(campaign, 1) == "whatsapp"
 
 
+def test_individual_whatsapp_only_does_not_force_linkedin():
+    from app.services.campaign_sequence_channels import (
+        campaign_allowed_channels_ordered,
+        campaign_is_whatsapp_only,
+        campaign_requires_linkedin,
+    )
+    from app.services.manual_sequence_kickoff import ensure_individual_allowed_channels
+
+    plan = {
+        "mode": "fixed",
+        "steps": [
+            {"day": 1, "channel": "whatsapp"},
+            {"day": 4, "channel": "whatsapp"},
+        ],
+    }
+    campaign = SimpleNamespace(
+        name="Secuencias individuales",
+        allowed_channels=["whatsapp"],
+        sequence_plan=plan,
+    )
+    ensure_individual_allowed_channels(campaign, plan)
+    assert campaign.allowed_channels == ["whatsapp"]
+    allowed = campaign_allowed_channels_ordered(campaign)
+    assert allowed == ["whatsapp"]
+    assert not campaign_requires_linkedin(campaign)
+    assert campaign_is_whatsapp_only(campaign)
+    assert effective_channel_for_day(campaign, 1) == "whatsapp"
+    assert effective_channel_for_day(campaign, 4) == "whatsapp"
+
+
 def test_plan_email_day_remapped_when_email_not_allowed():
     campaign = SimpleNamespace(
         allowed_channels=["whatsapp", "linkedin"],
