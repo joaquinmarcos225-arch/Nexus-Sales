@@ -1420,7 +1420,8 @@ def _simple_linkedin_outreach_draft(prospect: Prospect, campaign: Campaign | Non
 
 
 _draft_compose_cooldown: dict[int, float] = {}
-_DRAFT_COMPOSE_COOLDOWN_SEC = 120.0
+# Corto: el front ahora dispara prepare; el background es respaldo.
+_DRAFT_COMPOSE_COOLDOWN_SEC = 45.0
 
 
 def schedule_linkedin_quality_draft(prospect_id: int) -> None:

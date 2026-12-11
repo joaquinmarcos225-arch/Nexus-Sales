@@ -35,6 +35,7 @@ import {
   markWhatsAppAssistedSent,
   markCallAssistDone,
   markLinkedInConnectSent,
+  prepareLinkedInAssistedMessage,
   reportLinkedInConnectionStatus,
   regenerateLinkedInAssistedReply,
   registerLinkedInInbound,
@@ -759,7 +760,50 @@ export function CampaignOutreachSection({
     }
   }, [load])
 
-  // Refrescar cola LI; más rápido si falta borrador en alguna tarjeta.
+  // Si falta borrador LI: pedir prepare (OpenAI) una tarjeta a la vez y refrescar.
+  // Antes solo se poll-eaba la cola vacía → «Generando mensaje…» eterno.
+  const liPrepareInflightRef = useRef(new Set())
+  useEffect(() => {
+    if (freeze) return undefined
+    const tasks = liQueue.tasks || []
+    const missing = tasks.filter(
+      (t) =>
+        (t.action === 'message' || t.action === 'reply') &&
+        !String(t.message || '').trim() &&
+        Number(t.prospect_id) > 0,
+    )
+    if (!missing.length) return undefined
+
+    let cancelled = false
+    async function fillOne() {
+      for (const t of missing) {
+        const id = Number(t.prospect_id)
+        if (!id || liPrepareInflightRef.current.has(id)) continue
+        liPrepareInflightRef.current.add(id)
+        try {
+          await prepareLinkedInAssistedMessage(id)
+          if (!cancelled) await load()
+        } catch {
+          // Deja «Generando…»; el interval reintenta.
+        } finally {
+          liPrepareInflightRef.current.delete(id)
+        }
+        break
+      }
+    }
+    void fillOne()
+
+    const id = window.setInterval(() => {
+      void fillOne()
+      void load()
+    }, 8_000)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+    }
+  }, [liQueue.tasks, freeze, load])
+
+  // Refresco normal de cola cuando ya hay borradores.
   useEffect(() => {
     const tasks = liQueue.tasks || []
     const waiting = tasks.some(
@@ -768,11 +812,10 @@ export function CampaignOutreachSection({
     const needsDraft = tasks.some(
       (t) => (t.action === 'message' || t.action === 'reply') && !(String(t.message || '').trim()),
     )
-    if (!waiting || freeze) return undefined
-    const ms = needsDraft ? 4000 : 12_000
+    if (!waiting || freeze || needsDraft) return undefined
     const id = window.setInterval(() => {
       void load()
-    }, ms)
+    }, 12_000)
     return () => window.clearInterval(id)
   }, [liQueue.tasks, freeze, load])
 
