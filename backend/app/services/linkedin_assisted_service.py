@@ -1419,21 +1419,31 @@ def _simple_linkedin_outreach_draft(prospect: Prospect, campaign: Campaign | Non
     return ""
 
 
-def schedule_linkedin_quality_draft(prospect_id: int) -> None:
-    """Research + compose playbook en hilo daemon (no bloquea HTTP).
+_draft_compose_cooldown: dict[int, float] = {}
+_DRAFT_COMPOSE_COOLDOWN_SEC = 120.0
 
-    Off por default: el poll de /linkedin-assisted/queue lo disparaba en loop y
-    quemaba OpenAI sin uso humano. Opt-in: NEXUS_LI_BACKGROUND_DRAFT=1.
+
+def schedule_linkedin_quality_draft(prospect_id: int) -> None:
+    """Research + compose OpenAI en hilo daemon (no bloquea el poll HTTP).
+
+    Se puede llamar en cada poll: inflight + cooldown evitan la fuga de créditos.
+    Opt-out duro: NEXUS_LI_BACKGROUND_DRAFT=0.
     """
     import os
+    import time
 
-    raw = (os.getenv("NEXUS_LI_BACKGROUND_DRAFT") or "0").strip().lower()
-    if raw not in ("1", "true", "yes", "on"):
+    raw = (os.getenv("NEXUS_LI_BACKGROUND_DRAFT") or "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
         return
     pid = int(prospect_id)
+    now = time.monotonic()
     with _draft_compose_lock:
         if pid in _draft_compose_inflight:
             return
+        last = float(_draft_compose_cooldown.get(pid) or 0.0)
+        if now - last < _DRAFT_COMPOSE_COOLDOWN_SEC:
+            return
+        _draft_compose_cooldown[pid] = now
         _draft_compose_inflight.add(pid)
 
     def _run() -> None:
@@ -2326,10 +2336,19 @@ def build_campaign_queue(db: Session, campaign_id: int, viewer=None) -> LinkedIn
                 state_changed = True
         except Exception:  # noqa: BLE001
             pass
-        # Poll de cola: NUNCA ensure_linkedin_draft / reconcile que regenere OpenAI.
-        # Regenerar en cada refresh era la fuga de créditos.
+        # Poll: nunca ensure síncrono (fuga). Si falta borrador, una compose
+        # en background (inflight+cooldown).
         if not is_queue_eligible(p, db):
             continue
+        if not (p.linkedin_assisted_draft or "").strip():
+            try:
+                schedule_linkedin_quality_draft(int(p.id))
+            except Exception:
+                logger.debug(
+                    "schedule LI draft on queue poll failed prospect_id=%s",
+                    getattr(p, "id", None),
+                    exc_info=True,
+                )
         tasks.append(build_task_read(db, p))
 
     if state_changed or tasks:
