@@ -49,6 +49,23 @@ def test_stale_crm_floor_detects_repetitive_role_anchor():
     assert las._is_stale_linkedin_crm_floor(old)
 
 
+def test_openai_vi_que_sos_con_nexus_is_not_stale_floor():
+    """Copy IA libre típico: Hola → Soy → Vi que sos… con Nexus… → CTA.
+
+    No debe pedirse «cómo estás»: ese check vaciaba prepare y trababa la cola.
+    """
+    good = (
+        "Hola Diego,\n\n"
+        "Soy Joaquin de CostGuard.\n\n"
+        "Vi que sos Director Comercial en Wexler Sas, y con Nexus Sales "
+        "simplificamos la prospección multicanal combinando LinkedIn, Gmail "
+        "y WhatsApp para impulsar la generación de reuniones.\n\n"
+        "¿Podemos agendar una llamada breve esta o la próxima semana?"
+    )
+    assert not las._is_stale_linkedin_crm_floor(good)
+    assert not las._linkedin_template_draft_not_allowed(good)
+
+
 def test_stale_crm_floor_detected():
     old = (
         "Hola Vanessa,\n"

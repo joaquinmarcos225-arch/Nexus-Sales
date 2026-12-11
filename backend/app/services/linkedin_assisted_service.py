@@ -1262,11 +1262,11 @@ def _is_stale_linkedin_crm_floor(text: str | None) -> bool:
         )
     ):
         return True
-    # Primer contacto estilo "Soy X" + pitch, pero sin ancla humana.
+    # Primer contacto estilo "Soy X" + pitch Nexus, pero sin ancla del prospecto.
+    # NO exigir «cómo estás/va»: la IA suele ir Hola → Soy → Vi que sos… → valor.
+    # Exigir el saludo informal marcaba copy OpenAI bueno como piso CRM y dejaba
+    # la cola en «Generando mensaje…» eterno (prepare → None → draft vacío).
     if "soy " in t and ("te escribo porque" in t or "con nexus" in t):
-        has_how = any(
-            x in t for x in ("cómo estás", "como estas", "cómo va", "como va")
-        )
         has_anchor = any(
             x in t
             for x in (
@@ -1278,7 +1278,7 @@ def _is_stale_linkedin_crm_floor(text: str | None) -> bool:
         from app.services.outreach_human_anchor import has_outreach_human_anchor
 
         has_anchor = has_anchor or has_outreach_human_anchor(t)
-        if not has_how or not has_anchor:
+        if not has_anchor:
             return True
     if len(t) > 520:
         return True

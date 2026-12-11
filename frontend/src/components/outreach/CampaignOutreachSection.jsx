@@ -763,25 +763,39 @@ export function CampaignOutreachSection({
   // Si falta borrador LI: pedir prepare (OpenAI) una tarjeta a la vez y refrescar.
   // Antes solo se poll-eaba la cola vacía → «Generando mensaje…» eterno.
   const liPrepareInflightRef = useRef(new Set())
-  useEffect(() => {
-    if (freeze) return undefined
-    const tasks = liQueue.tasks || []
-    const missing = tasks.filter(
+  const liMissingKey = (liQueue.tasks || [])
+    .filter(
       (t) =>
         (t.action === 'message' || t.action === 'reply') &&
         !String(t.message || '').trim() &&
         Number(t.prospect_id) > 0,
     )
-    if (!missing.length) return undefined
+    .map((t) => Number(t.prospect_id))
+    .sort((a, b) => a - b)
+    .join(',')
+  useEffect(() => {
+    if (freeze || !liMissingKey) return undefined
+    const missingIds = liMissingKey
+      .split(',')
+      .map((x) => Number(x))
+      .filter((id) => id > 0)
 
     let cancelled = false
     async function fillOne() {
-      for (const t of missing) {
-        const id = Number(t.prospect_id)
+      for (const id of missingIds) {
         if (!id || liPrepareInflightRef.current.has(id)) continue
         liPrepareInflightRef.current.add(id)
         try {
-          await prepareLinkedInAssistedMessage(id)
+          const res = await prepareLinkedInAssistedMessage(id)
+          const text = String(res?.message || '').trim()
+          if (text) {
+            setLiQueue((prev) => {
+              const tasks = (prev.tasks || []).map((t) =>
+                Number(t.prospect_id) === id ? { ...t, message: text } : t,
+              )
+              return { ...prev, tasks }
+            })
+          }
           if (!cancelled) await load()
         } catch {
           // Deja «Generando…»; el interval reintenta.
@@ -801,7 +815,7 @@ export function CampaignOutreachSection({
       cancelled = true
       window.clearInterval(id)
     }
-  }, [liQueue.tasks, freeze, load])
+  }, [liMissingKey, freeze, load])
 
   // Refresco normal de cola cuando ya hay borradores.
   useEffect(() => {
