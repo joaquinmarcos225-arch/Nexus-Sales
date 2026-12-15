@@ -6,12 +6,17 @@ import { useCompany } from '../../context/CompanyContext.jsx'
 import {
   fetchCompanyGoLive,
   fetchGoogleIntegrationVerify,
+  fetchMicrosoftIntegrationVerify,
   fetchWhatsappMeowEngineStatus,
   fetchWhatsappMeowSessions,
 } from '../../utils/api.js'
 import { buildGoLiveClientFallback, isGoLiveNotFoundError } from '../../utils/goLiveClient.js'
 import { useAuth } from '../../context/AuthContext.jsx'
 import { currentUserId } from '../../utils/campaignUsers.js'
+import {
+  MAIL_CALENDAR_GO_LIVE_ITEM,
+  mailAndCalendarReady,
+} from '../../utils/mailCalendarReadiness.js'
 
 const WORKSPACE_LINKS = {
   product: '/productos',
@@ -69,7 +74,7 @@ export default function DashboardSectionGoLive() {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
-  const [gmailOk, setGmailOk] = useState(false)
+  const [mailCalendarOk, setMailCalendarOk] = useState(false)
   const [waOk, setWaOk] = useState(false)
 
   const load = useCallback(async () => {
@@ -103,8 +108,11 @@ export default function DashboardSectionGoLive() {
     if (!companyId || !userId) return
     void (async () => {
       try {
-        const v = await fetchGoogleIntegrationVerify(companyId, userId, { deep: false })
-        setGmailOk(Boolean(v?.gmail?.connected || v?.google_calendar?.connected))
+        const [v, ms] = await Promise.all([
+          fetchGoogleIntegrationVerify(companyId, userId, { deep: false }),
+          fetchMicrosoftIntegrationVerify(companyId, userId, { deep: false }).catch(() => null),
+        ])
+        setMailCalendarOk(mailAndCalendarReady(v, ms).ready)
         const [engine, sessions] = await Promise.all([
           fetchWhatsappMeowEngineStatus(companyId, userId).catch(() => null),
           fetchWhatsappMeowSessions(companyId, userId).catch(() => null),
@@ -123,7 +131,7 @@ export default function DashboardSectionGoLive() {
         )
         setWaOk(Boolean(engineReady && paired))
       } catch {
-        setGmailOk(false)
+        setMailCalendarOk(false)
         setWaOk(false)
       }
     })()
@@ -132,11 +140,9 @@ export default function DashboardSectionGoLive() {
   const sdrChecks = useMemo(
     () => [
       {
-        id: 'google',
-        ok: gmailOk,
-        label: 'Google conectado (Gmail + Calendar)',
-        hint: 'Conectá la cuenta Google del SDR.',
-        to: '/configuracion/integraciones',
+        id: 'mail_calendar',
+        ok: mailCalendarOk,
+        ...MAIL_CALENDAR_GO_LIVE_ITEM,
       },
       {
         id: 'wa',
@@ -146,7 +152,7 @@ export default function DashboardSectionGoLive() {
         to: '/configuracion/integraciones',
       },
     ],
-    [gmailOk, waOk],
+    [mailCalendarOk, waOk],
   )
 
   const workspaceChecks = (data?.workspace?.checks || []).map((c) => ({

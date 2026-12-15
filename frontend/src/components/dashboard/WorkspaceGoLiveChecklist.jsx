@@ -6,11 +6,16 @@ import { currentUserId } from '../../utils/campaignUsers.js'
 import {
   fetchCampaigns,
   fetchGoogleIntegrationVerify,
+  fetchMicrosoftIntegrationVerify,
   fetchProducts,
   fetchWhatsappMeowEngineStatus,
   fetchWhatsappMeowSessions,
 } from '../../utils/api.js'
 import { useMyCredits } from '../../hooks/useMyCredits.js'
+import {
+  MAIL_CALENDAR_GO_LIVE_ITEM,
+  mailAndCalendarReady,
+} from '../../utils/mailCalendarReadiness.js'
 
 const COLLAPSED_KEY = 'nexus.go_live.collapsed'
 const LEGACY_DISMISS_KEY = 'nexus.go_live.dismissed'
@@ -64,8 +69,7 @@ export function WorkspaceGoLiveChecklist() {
 
   const [collapsed, setCollapsed] = useState(() => readCollapsed(companyId))
   const [loading, setLoading] = useState(true)
-  const [gmailOk, setGmailOk] = useState(false)
-  const [calendarOk, setCalendarOk] = useState(false)
+  const [mailCalendarOk, setMailCalendarOk] = useState(false)
   const [whatsappOk, setWhatsappOk] = useState(false)
   const [hasProduct, setHasProduct] = useState(false)
   const [hasCampaign, setHasCampaign] = useState(false)
@@ -77,15 +81,13 @@ export function WorkspaceGoLiveChecklist() {
     }
     setLoading(true)
     try {
-      const [verify, products, campaigns] = await Promise.all([
+      const [verify, msVerify, products, campaigns] = await Promise.all([
         fetchGoogleIntegrationVerify(companyId, userId, { deep: false }),
+        fetchMicrosoftIntegrationVerify(companyId, userId, { deep: false }).catch(() => null),
         fetchProducts(companyId).catch(() => []),
         fetchCampaigns(companyId).catch(() => []),
       ])
-      const gmail = verify?.gmail
-      const cal = verify?.google_calendar
-      setGmailOk(Boolean(gmail?.connected || gmail?.effective_status === 'connected'))
-      setCalendarOk(Boolean(cal?.connected || cal?.effective_status === 'connected'))
+      setMailCalendarOk(mailAndCalendarReady(verify, msVerify).ready)
       setHasProduct(Array.isArray(products) && products.length > 0)
       setHasCampaign(Array.isArray(campaigns) && campaigns.length > 0)
       try {
@@ -110,8 +112,7 @@ export function WorkspaceGoLiveChecklist() {
         setWhatsappOk(false)
       }
     } catch {
-      setGmailOk(false)
-      setCalendarOk(false)
+      setMailCalendarOk(false)
     } finally {
       setLoading(false)
     }
@@ -126,11 +127,9 @@ export function WorkspaceGoLiveChecklist() {
   const items = useMemo(
     () => [
       {
-        id: 'google',
-        ok: gmailOk && calendarOk,
-        label: 'Google conectado (Gmail + Calendar)',
-        hint: 'Necesario para emails automáticos y agendar reuniones.',
-        to: '/configuracion/integraciones',
+        id: 'mail_calendar',
+        ok: mailCalendarOk,
+        ...MAIL_CALENDAR_GO_LIVE_ITEM,
       },
       {
         id: 'whatsapp',
@@ -161,7 +160,7 @@ export function WorkspaceGoLiveChecklist() {
         to: '/campanas',
       },
     ],
-    [gmailOk, calendarOk, whatsappOk, creditsOk, hasProduct, hasCampaign],
+    [mailCalendarOk, whatsappOk, creditsOk, hasProduct, hasCampaign],
   )
 
   const pending = items.filter((i) => !i.ok)
