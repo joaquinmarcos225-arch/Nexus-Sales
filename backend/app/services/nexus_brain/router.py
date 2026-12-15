@@ -45,6 +45,7 @@ def plan_specialists(
         info_q = inbound_is_info_question(body)
     except Exception:
         info_q = False
+    busy_postpone = ci.inbound_busy_postpone_not_scheduling(body)
     scheduling = bool(
         inbound_mentions_scheduling(body)
         or inbound_refers_to_prior_schedule(body)
@@ -58,6 +59,8 @@ def plan_specialists(
             )
         )
     )
+    if busy_postpone:
+        scheduling = False
     # Pregunta de info/capacidad gana a un falso positivo de “horario” (ej. 24hs).
     if info_q and scheduling and not (
         sig is not None
@@ -153,8 +156,8 @@ def plan_specialists(
         )
     return RoutePlan(
         need_research=False,
-        need_booker=True,  # booker no-op → normal_reply barato / detecta OOO
+        need_booker=False,
         need_writer=True,
         intent="followup",
-        reason="default",
+        reason="default_ia_first",
     )

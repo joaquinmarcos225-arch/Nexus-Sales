@@ -100,6 +100,31 @@ def merge_turn(
         )
 
     writer_body = scrub_reply(writer.get("reply_body"))
+    from app.services import conversation_intelligence as ci
+
+    booker_action_early = sanitize_action(booker.get("action"), default="normal_reply")
+    if (
+        ci.inbound_busy_postpone_not_scheduling(inbound_text)
+        and booker_action_early in _SCHEDULING_ACTIONS
+        and writer_body
+        and not booker.get("meeting_booking")
+    ):
+        return BrainTurnResult(
+            action="normal_reply",
+            reply_body=writer_body,
+            subject=writer.get("subject") if channel == "email" else None,
+            meeting_booking=None,
+            reply_objective=str(
+                finish.get("reply_objective") or reply_objective or "seguimiento"
+            ),
+            response_class=str(
+                finish.get("response_class") or writer.get("intent") or "timing"
+            ),
+            used_agent=used_agent,
+            agent_trace=trace,
+            notes="|".join(x for x in (notes, "prefer_writer_busy_postpone") if x),
+            channel=channel,
+        )
     # Objetivo del turno (no el del Booker): «informar» no se pisa con ask_slot genérico.
     turn_objective = str(
         finish.get("reply_objective") or reply_objective or ""

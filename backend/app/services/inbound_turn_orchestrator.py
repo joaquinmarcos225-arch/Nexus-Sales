@@ -219,6 +219,10 @@ def _scheduling_extras_turn(
     from app.services.meeting_slot_parser import strip_email_reply_quotes
 
     body = strip_email_reply_quotes(body) or (body or "").strip()
+    from app.services import conversation_intelligence as ci
+
+    if ci.inbound_busy_postpone_not_scheduling(body):
+        return None
     if (
         not extras.chat_channel_active()
         and extras.outlook_inbound_booking_active()
@@ -968,6 +972,9 @@ def inbound_mentions_scheduling(text: str | None) -> bool:
     raw = (text or "").strip()
     if not raw:
         return False
+    # «Estoy en reunión» / «te escribo después» citan reunión pero no piden agendar.
+    if ci.inbound_busy_postpone_not_scheduling(raw):
+        return False
     folded = ci.fold_accents(ci.normalize_inbound_text_for_classification(raw).lower())
     # Capacidad/producto con “?” (ej. onboarding 24hs) no es slot de agenda.
     if ("?" in raw or "¿" in raw) and _PRODUCT_CAPABILITY_Q_RE.search(folded):
@@ -1076,6 +1083,14 @@ def _resolve_scheduling_core(
     from app.services.meeting_slot_parser import inbound_is_duration_only_change
 
     body = (inbound_text or "").strip()
+    if ci.inbound_busy_postpone_not_scheduling(body):
+        return InboundTurnDecision(
+            action="normal_reply",
+            reply_objective=(reply_objective or "seguimiento"),
+            response_class="otro",
+            reply_body=suggested_reply or None,
+            notes="busy_postpone_no_scheduling_turn",
+        )
     if sig is not None:
         response_class, _ = ci.classify_commercial_response(body, sig)
         objective = (reply_objective or "").strip().lower() or ci.resolve_reply_objective(

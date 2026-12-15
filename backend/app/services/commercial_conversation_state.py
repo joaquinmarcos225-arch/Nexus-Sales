@@ -133,6 +133,8 @@ def substantive_inbound_body(text: str | None) -> str:
 
 def inbound_has_meeting_intent(text: str | None) -> bool:
     """True solo si el cuerpo sustantivo (sin ack inicial) habla de agenda."""
+    if ci.inbound_busy_postpone_not_scheduling(text):
+        return False
     core = substantive_inbound_body(text)
     if not core:
         return False
@@ -852,6 +854,8 @@ def try_advance_meeting_booking(
             body, timezone=tz, offered=extras.offered_slots(prospect)
         )
         if _u.asks_our_availability or inbound_asks_for_available_hours(body):
+            return None
+        if ci.inbound_busy_postpone_not_scheduling(body):
             return None
         if inbound_mentions_scheduling(body) or inbound_has_meeting_intent(body):
             return InboundTurnDecision(

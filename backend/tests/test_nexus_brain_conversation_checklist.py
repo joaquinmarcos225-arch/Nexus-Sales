@@ -90,6 +90,52 @@ def test_checklist_short_busy_in_meeting_defers_not_asks_slot():
     assert not sig.prospect_wants_meeting
     assert ci.inbound_busy_postpone_not_scheduling(text)
     assert ci.timing_deferral_should_apply(sig, inbound_text=text)
+    assert not inbound_mentions_scheduling(text)
+    assert not inbound_text_supports_scheduling_turn(text)
+
+
+def test_checklist_busy_in_meeting_brain_route_is_writer_only():
+    from unittest.mock import patch
+
+    from app.services.nexus_brain.router import plan_specialists
+
+    text = "Ahora estoy en reunión, te escribo después."
+    with patch(
+        "app.services.meeting_scheduling_extras.outlook_inbound_booking_active",
+        return_value=True,
+    ):
+        plan = plan_specialists(text, channel="email")
+    assert plan.need_writer
+    assert not plan.need_booker
+    assert plan.intent == "followup"
+
+
+def test_checklist_merge_prefers_writer_when_busy_and_booker_asks_slot():
+    from app.services.nexus_brain.finalize import merge_turn
+
+    text = "Ahora estoy en reunión, te escribo después."
+    writer_body = "Dale, sin problema. Escribime cuando salgas y seguimos."
+    ask_slot = "¿Qué día y horario te quedarían cómodos para una charla de 15 min?"
+    result = merge_turn(
+        channel="email",
+        finish={"reply_objective": "agendar"},
+        state={
+            "writer": {"reply_body": writer_body, "intent": "followup"},
+            "booker": {
+                "action": "ask_slot",
+                "reply_body": ask_slot,
+                "reply_objective": "agendar",
+            },
+        },
+        reply_objective="agendar",
+        used_agent=False,
+        trace=[],
+        inbound_text=text,
+    )
+    assert result is not None
+    assert result.action == "normal_reply"
+    assert writer_body in (result.reply_body or "")
+    assert "15 min" not in (result.reply_body or "")
 
 
 # ---------------------------------------------------------------------------
