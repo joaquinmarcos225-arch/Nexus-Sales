@@ -83,6 +83,15 @@ def test_checklist_busy_in_meeting_is_timing_not_booking():
     assert ci.timing_deferral_should_apply(sig, inbound_text=text)
 
 
+def test_checklist_short_busy_in_meeting_defers_not_asks_slot():
+    text = "Ahora estoy en reunión, te escribo después."
+    norm = ci.normalize_inbound_text_for_classification(text)
+    sig = ci.build_signals_from_keywords(norm, "low")
+    assert not sig.prospect_wants_meeting
+    assert ci.inbound_busy_postpone_not_scheduling(text)
+    assert ci.timing_deferral_should_apply(sig, inbound_text=text)
+
+
 # ---------------------------------------------------------------------------
 # 3) Agendar — se detecta intención de reunión / slot
 # ---------------------------------------------------------------------------

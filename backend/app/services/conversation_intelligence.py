@@ -568,12 +568,37 @@ def _inbound_anchor_is_soft_postpone(norm: str) -> bool:
     )
 
 
+_BUSY_IN_MEETING_RE = re.compile(
+    r"\bestoy en (una )?reuni[oó]n\b|\ben (una )?reuni[oó]n\b",
+    re.IGNORECASE,
+)
+_WRITE_LATER_RE = re.compile(
+    r"\b(te )?escrib(o|í|e|ire|iré|ime|íme)\b.{0,40}\b(despues|después|luego|mas tarde|más tarde)\b"
+    r"|\b(despues|después|luego|mas tarde|más tarde)\b.{0,40}\bescrib",
+    re.IGNORECASE,
+)
+
+
+def inbound_busy_postpone_not_scheduling(text: str | None) -> bool:
+    """«Estoy en reunión» / «te escribo después» = ocupado, no pedido de agenda."""
+    if not (text or "").strip():
+        return False
+    t = fold_accents(normalize_inbound_text_for_classification(text))
+    if _BUSY_IN_MEETING_RE.search(t):
+        return True
+    if _WRITE_LATER_RE.search(t):
+        return True
+    return False
+
+
 def timing_deferral_should_apply(sig: InboundSignals, inbound_text: str | None = None) -> bool:
     """
     Postergación operativa: señales del clasificador + ancla en el texto (p. ej. 'hablame en 3 días').
     Si `inbound_text` se omite, solo se usan señales (comportamiento previo).
     """
     if inbound_text is not None:
+        if inbound_busy_postpone_not_scheduling(inbound_text):
+            return True
         norm = normalize_inbound_text_for_classification(inbound_text)
         if inbound_wants_immediate_booking(norm):
             return False

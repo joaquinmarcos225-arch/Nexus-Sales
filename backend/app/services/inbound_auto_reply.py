@@ -1028,6 +1028,8 @@ def _generate_reply_content(
         booking_priority = False
     if meeting_booked:
         booking_priority = False
+    if ci.inbound_busy_postpone_not_scheduling(body):
+        booking_priority = False
     timing_soft = (
         sig.objection_type != "not_interested"
         and ci.timing_deferral_should_apply(sig, inbound_text=body)
@@ -2183,6 +2185,8 @@ def _deliver_auto_reply_after_operator_resolved(
     if ci.inbound_insists_info_before_meeting(norm_in or body):
         booking_priority = False
     if _prospect_has_meeting(db, prospect):
+        booking_priority = False
+    if ci.inbound_busy_postpone_not_scheduling(body):
         booking_priority = False
     timing_soft = (
         sig.objection_type != "not_interested"
