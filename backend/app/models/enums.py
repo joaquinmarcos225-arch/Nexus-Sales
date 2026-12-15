@@ -89,6 +89,8 @@ class IntegrationProvider(str, Enum):
 
     gmail = "gmail"
     google_calendar = "google_calendar"
+    microsoft_mail = "microsoft_mail"
+    microsoft_calendar = "microsoft_calendar"
     whatsapp = "whatsapp"
     linkedin = "linkedin"
 

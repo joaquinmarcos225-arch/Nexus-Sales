@@ -226,7 +226,7 @@ def sync_commercial_facts(
     block = _commercial(prospect)
     was_booked = block.get("status") == "booked"
 
-    extracted = apply_stated_email(prospect, extras.extract_email(body))
+    extracted = apply_stated_email(prospect, extras.extract_email_from_inbound_reply(body))
     if extracted:
         block["email"] = extracted
         block["email_collected_at"] = datetime.now(UTC).isoformat()
@@ -343,12 +343,19 @@ def inbound_requires_orchestrator(prospect: Prospect, inbound_text: str | None) 
     return False
 
 
-def build_ask_time_only_reply(*, prospect_name: str | None, email: str) -> str:
+def build_ask_time_only_reply(
+    *,
+    prospect_name: str | None,
+    email: str,
+    email_just_stated: bool = False,
+) -> str:
     em = (email or "").strip()
-    return (
-        f"Perfecto, anoto {em}. "
-        "¿Qué día y horario te queda bien para una charla de 15 min?"
-    )
+    if email_just_stated and em:
+        return (
+            f"Perfecto, {em} anotado. "
+            "¿Qué día y horario te queda bien para una charla de 15 min?"
+        )
+    return build_ask_slot_for_meeting_intent(prospect_name=prospect_name)
 
 
 def build_ask_slot_for_meeting_intent(*, prospect_name: str | None) -> str:
@@ -478,12 +485,16 @@ def try_advance_meeting_booking(
     Si ya hay mail del prospecto + horario (mensaje o estado), intenta book real.
     Devuelve InboundTurnDecision o None.
     """
+    from app.services import meeting_scheduling_extras as extras
     from app.services.inbound_turn_orchestrator import (
         InboundTurnDecision,
         _booking_decision,
         inbound_mentions_scheduling,
         inbound_refers_to_prior_schedule,
     )
+
+    if not extras.chat_channel_active() and not extras.outlook_inbound_booking_active():
+        return None
     from app.services.meeting_booking import (
         _active_meeting_row,
         _book_with_calendar_availability,
@@ -500,7 +511,10 @@ def try_advance_meeting_booking(
         user=getattr(campaign, "seller", None), campaign=campaign
     )
     cal_link = (getattr(campaign, "calendar_link", None) or "").strip() or None
-    body = (inbound_text or "").strip()
+    from app.services.meeting_slot_parser import strip_email_reply_quotes
+
+    body = strip_email_reply_quotes(inbound_text) or (inbound_text or "").strip()
+    email_in_new_reply = extras.extract_email_from_inbound_reply(body)
 
     meeting = _active_meeting_row(db, prospect)
     comm_before = _commercial(prospect)
@@ -519,6 +533,22 @@ def try_advance_meeting_booking(
         )
 
     sync_commercial_facts(prospect, body, timezone=tz)
+
+    # Mail inbound (solo Outlook activo): agenda solo con intención clara en el texto nuevo.
+    if not extras.chat_channel_active() and extras.outlook_inbound_booking_active() and body:
+        from app.services import conversation_intelligence as ci
+        from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+        from app.services.openai_service import inbound_text_needs_substantive_answer
+
+        scheduling_intent = (
+            inbound_has_meeting_intent(body)
+            or inbound_mentions_scheduling(body)
+            or inbound_refers_to_prior_schedule(body)
+            or bool(prospect_proposed_meeting_slot(body))
+            or bool(ci.inbound_has_explicit_meeting_slot(body))
+        )
+        if not scheduling_intent:
+            return None
 
     email = prospect_booking_email(prospect)
     if email:
@@ -561,8 +591,9 @@ def try_advance_meeting_booking(
         )
 
     confirming_mail = bool(
-        extras.extract_email(body) or extras.inbound_confirms_proposed_email(prospect, body)
+        email_in_new_reply or extras.inbound_confirms_proposed_email(prospect, body)
     )
+    reserved = None
     if picked_offered is not None and not confirming_mail:
         # Nunca pisar un horario explícito distinto al ofrecido.
         if (
@@ -610,7 +641,7 @@ def try_advance_meeting_booking(
             )
         slot = stored
 
-    just_gave_email = bool(extras.extract_email(body)) or extras.inbound_confirms_proposed_email(
+    just_gave_email = bool(email_in_new_reply) or extras.inbound_confirms_proposed_email(
         prospect, body
     )
     confirming_email_now = bool(
@@ -667,25 +698,40 @@ def try_advance_meeting_booking(
                     notes="Chat: falta día/hora concretos antes de agendar",
                 )
     else:
-        should_check_calendar = bool(
+        # Mismo rigor que WhatsApp: horario concreto en ESTE mensaje o mail+slot ya acordado.
+        if (
             slot is not None
-            and (
-                concrete_slot_now
-                or email
-                or confirming_email_now
-                or inbound_mentions_scheduling(body)
-            )
-        )
+            and not concrete_slot_now
+            and inbound_text_needs_substantive_answer(body)
+            and not inbound_mentions_scheduling(body)
+        ):
+            slot = None
+            parsed_from_message = None
+        should_check_calendar = False
+        if slot is not None and concrete_slot_now:
+            should_check_calendar = True
+        elif slot is not None and confirming_email_now and (
+            reserved is not None or _slot_from_commercial_block(prospect, tz) is not None
+        ):
+            should_check_calendar = True
     if should_check_calendar:
         if just_gave_email:
             extras.mark_chat_email_confirmed(prospect)
         typed_in_chat = bool(prospect_typed_chat_email(prospect))
         # En chat: invite solo con mail pasado/confirmado en el hilo (no CRM a ciegas).
-        invite_ready = bool(
-            just_gave_email
-            or typed_in_chat
-            or extras.chat_email_confirmed(prospect)
-        )
+        if extras.chat_channel_active():
+            invite_ready = bool(
+                just_gave_email
+                or typed_in_chat
+                or extras.chat_email_confirmed(prospect)
+            )
+        else:
+            invite_ready = bool(
+                just_gave_email
+                or email_in_new_reply
+                or typed_in_chat
+                or (email and (getattr(prospect, "email_source", None) or "") == "prospect")
+            )
         booking = _book_with_calendar_availability(
             db,
             campaign=campaign,
@@ -713,8 +759,17 @@ def try_advance_meeting_booking(
             )
         return decision
 
+    from app.services.openai_service import inbound_text_needs_substantive_answer
+
     if (
-        (extras.extract_email(body) or extras.inbound_confirms_proposed_email(prospect, body))
+        inbound_text_needs_substantive_answer(body)
+        and not email_in_new_reply
+        and not extras.inbound_confirms_proposed_email(prospect, body)
+    ):
+        return None
+
+    if (
+        (email_in_new_reply or extras.inbound_confirms_proposed_email(prospect, body))
         and not slot
         and not reserved
     ):
@@ -722,7 +777,7 @@ def try_advance_meeting_booking(
             return None
         em = (
             prospect_booking_email(prospect)
-            or extras.extract_email(body)
+            or email_in_new_reply
             or extras.proposed_invite_email(prospect)
             or (getattr(prospect, "email", None) or "").strip()
             or None
@@ -765,7 +820,11 @@ def try_advance_meeting_booking(
                 action="ask_slot",
                 reply_objective="agendar",
                 response_class="interesado",
-                reply_body=build_ask_time_only_reply(prospect_name=prospect.name, email=em),
+                reply_body=build_ask_time_only_reply(
+                    prospect_name=prospect.name,
+                    email=em,
+                    email_just_stated=bool(email_in_new_reply),
+                ),
                 notes="Mail guardado; falta horario",
             )
 

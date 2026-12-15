@@ -272,10 +272,10 @@ def bootstrap_on_start(
     education_blob: str,
 ) -> dict[str, Any]:
     """Al iniciar outreach: ancla secuencia y dispara día 1 (email) donde corresponda."""
-    from app.services.campaign_activation import seller_has_gmail
+    from app.services.campaign_activation import seller_has_sequence_mail
     from app.services.real_initial_outreach import process_campaign_initial_outreach
 
-    use_gmail = bool(campaign.seller_id) and seller_has_gmail(
+    use_gmail = bool(campaign.seller_id) and seller_has_sequence_mail(
         db, int(campaign.company_id), int(campaign.seller_id)
     )
     from app.services.campaign_sequence_channels import effective_channel_for_day
@@ -293,7 +293,7 @@ def bootstrap_on_start(
                     "skipped": 0,
                     "errors": 1,
                     "error_messages": [
-                        "Conectá Gmail del vendedor asignado para enviar el primer contacto real."
+                        "Conectá Google o Microsoft 365 del vendedor para enviar el primer contacto real."
                     ],
                     "used_gmail": False,
                 }

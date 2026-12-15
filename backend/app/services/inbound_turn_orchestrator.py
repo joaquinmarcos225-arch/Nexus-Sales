@@ -46,7 +46,9 @@ _HOURS_ASK_RE = re.compile(
     r"que\s+dias?\s+(tenes|tienes|tenés|y\s+horarios?)|"
     r"(?:tenes|tienes|tenés)\s+(?:libres?|disponibles?)|"
     r"(?:tenes|tienes|tenés|estas|estás|hay)\s+disponibles?|"
-    r"mandame\s+horarios?|pasame\s+horarios?"
+    r"mandame\s+horarios?|pasame\s+horarios?|"
+    r"decime\s+(?:vos\s+)?(?:en\s+)?que\s+horarios?|"
+    r"en\s+que\s+horarios?\s+(?:podes|puedes|pod[eé]s)"
     r")\b",
     re.IGNORECASE,
 )
@@ -119,7 +121,9 @@ def _booking_decision(
     ask = _ask_email_decision(booking, objective=objective, response_class=response_class)
     if ask is not None:
         return ask
-    if booking.get("confirmation_reply"):
+    from app.services.meeting_booking import booking_has_verified_calendar_event
+
+    if booking.get("confirmation_reply") and booking_has_verified_calendar_event(booking):
         return InboundTurnDecision(
             action="booked",
             reply_objective=objective or "agendar",
@@ -128,6 +132,8 @@ def _booking_decision(
             meeting_booking=booking,
             notes=notes,
         )
+    if booking.get("confirmation_reply") and not booking_has_verified_calendar_event(booking):
+        booking = {**booking, "confirmation_reply": None}
     if booking.get("alternatives_reply"):
         return InboundTurnDecision(
             action="alternatives",
@@ -154,7 +160,7 @@ def _slots_on_other_days(
     """Un horario libre por día, sin el día que el prospecto dijo que no puede."""
     from zoneinfo import ZoneInfo
 
-    from app.services.google_calendar_availability import find_available_slots
+    from app.services.seller_calendar_slots import find_available_slots
 
     zone = ZoneInfo(tz)
     skip_date = None
@@ -210,13 +216,53 @@ def _scheduling_extras_turn(
 
     if db is None:
         return None
+    from app.services.meeting_slot_parser import strip_email_reply_quotes
+
+    body = strip_email_reply_quotes(body) or (body or "").strip()
+    if (
+        not extras.chat_channel_active()
+        and extras.outlook_inbound_booking_active()
+        and body
+    ):
+        from app.services import conversation_intelligence as ci
+        from app.services.commercial_conversation_state import inbound_has_meeting_intent
+        from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+
+        explicit_sched = (
+            inbound_mentions_scheduling(body)
+            or inbound_has_meeting_intent(body)
+            or inbound_refers_to_prior_schedule(body)
+            or bool(prospect_proposed_meeting_slot(body))
+            or bool(ci.inbound_has_explicit_meeting_slot(body))
+        )
+        if not explicit_sched:
+            tz_gate = (
+                getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires"
+            ).strip()
+            offered_gate = extras.offered_slots(prospect) or extras.recover_offered_slots_from_thread(
+                db, prospect, timezone=tz_gate
+            )
+            if offered_gate and (
+                extras.inbound_is_short_yes(body)
+                or extras.pick_offered_slot(body, offered_gate, timezone=tz_gate) is not None
+            ):
+                explicit_sched = True
+            elif extras.pending_slot(prospect) is not None and (
+                extras.inbound_is_short_yes(body)
+                or extras.extract_email_from_inbound_reply(body)
+                or extras.inbound_confirms_email(body)
+            ):
+                explicit_sched = True
+            if not explicit_sched:
+                return None
     tz = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
     cal_link = (getattr(campaign, "calendar_link", None) or "").strip() or None
     meeting = _active_meeting_row(db, prospect)
 
-    email = persistable_stated_email(extras.extract_email(body), prospect)
+    email = persistable_stated_email(extras.extract_email_from_inbound_reply(body), prospect)
     email_before = (getattr(prospect, "email", None) or "").strip().lower()
-    if email:
+    # Email inbound: no marcar «mail confirmado» por citas del hilo (SDR/headers).
+    if email and extras.chat_channel_active():
         extras.mark_chat_email_confirmed(prospect)
 
     if meeting is not None and getattr(meeting, "id", None):
@@ -468,11 +514,16 @@ def _scheduling_extras_turn(
         if not has_calendar_meeting and slot_ctx is None:
             from app.services.commercial_conversation_state import build_ask_time_only_reply
 
+            stated_now = extras.extract_email_from_inbound_reply(body)
             return InboundTurnDecision(
                 action="ask_slot",
                 reply_objective="agendar",
                 response_class="interesado",
-                reply_body=build_ask_time_only_reply(prospect_name=prospect.name, email=email),
+                reply_body=build_ask_time_only_reply(
+                    prospect_name=prospect.name,
+                    email=email,
+                    email_just_stated=bool(stated_now),
+                ),
                 notes="Mail recibido; falta horario acordado",
             )
 
@@ -551,6 +602,15 @@ def _scheduling_extras_turn(
     if not offered:
         offered = extras.recover_offered_slots_from_thread(db, prospect, timezone=tz)
     picked = extras.pick_offered_slot(body, offered, timezone=tz)
+    if picked is None:
+        explicit = parse_meeting_slot(body, timezone=tz)
+        if explicit is not None and offered:
+            for off in offered:
+                if abs((off - explicit).total_seconds()) < 120:
+                    picked = off
+                    break
+        if picked is None and explicit is not None and not offered:
+            picked = explicit
     if picked is not None and _seller_google_calendar_ready(db, campaign):
         from app.services.commercial_conversation_state import prospect_typed_chat_email
 
@@ -675,6 +735,19 @@ def resolve_inbound_scheduling_reply(
     testing: bool = False,
     channel: str = "email",
 ) -> InboundTurnDecision:
+    ch = (channel or "email").strip().lower()
+    from app.services import meeting_scheduling_extras as _extras
+
+    # Gmail mail inbound: sin agenda auto (Outlook la activa con outlook_inbound_booking_scope).
+    if ch == "email" and not _extras.outlook_inbound_booking_active():
+        return InboundTurnDecision(
+            action="normal_reply",
+            reply_objective=(reply_objective or "seguimiento"),
+            response_class="interesado",
+            reply_body=None,
+            notes="email_inbound_no_auto_booking",
+        )
+
     from app.services.meeting_scheduling_extras import booking_channel, sdr_country
 
     country = ""
@@ -1110,14 +1183,13 @@ def _resolve_scheduling_core(
         ask = _ask_email_decision(meeting_booking, objective=objective, response_class=response_class)
         if ask is not None:
             return ask
-        if meeting_booking.get("confirmation_reply"):
-            return InboundTurnDecision(
-                action="booked",
-                reply_objective=objective,
-                response_class=response_class,
-                reply_body=str(meeting_booking["confirmation_reply"]),
-                meeting_booking=meeting_booking,
-            )
+        dec = _booking_decision(
+            meeting_booking,
+            objective=objective,
+            response_class=response_class,
+        )
+        if dec is not None and dec.action == "booked":
+            return dec
         if meeting_booking.get("alternatives_reply") and not skip_stale_day_alts:
             return InboundTurnDecision(
                 action="alternatives",
@@ -1490,7 +1562,7 @@ def _fetch_slots_for_day_preference(
 ) -> list[datetime]:
     """Huecos reales para un día/franja pedido sin hora exacta."""
     from app.services.meeting_booking import find_real_alternative_slots, resolve_campaign_calendar_user_id
-    from app.services.google_calendar_availability import find_available_slots
+    from app.services.seller_calendar_slots import find_available_slots
 
     try:
         uid = resolve_campaign_calendar_user_id(db, campaign) if db is not None else None

@@ -82,7 +82,17 @@ def _schedule_individual_kickoffs_background(
                     elif out.get("linkedin_assisted"):
                         line = f"Secuencia de {who} iniciada: LinkedIn en cola."
                     elif out.get("gmail_sent"):
-                        line = f"Secuencia de {who} iniciada: email enviado."
+                        if (out.get("day1") or {}).get("already_sent"):
+                            line = (
+                                f"Secuencia de {who} iniciada: el email del día 1 "
+                                "ya estaba registrado (no se reenvió)."
+                            )
+                        else:
+                            prov = str((out.get("day1") or {}).get("mail_provider") or "").lower()
+                            if prov == "microsoft":
+                                line = f"Secuencia de {who} iniciada: email enviado por Outlook."
+                            else:
+                                line = f"Secuencia de {who} iniciada: email enviado."
                     elif out.get("waiting_calendar"):
                         line = f"Secuencia de {who} iniciada: primer toque queda para el calendario."
                     else:
@@ -97,7 +107,9 @@ def _schedule_individual_kickoffs_background(
                         db.rollback()
                 except Exception as exc:  # noqa: BLE001
                     db.rollback()
-                    reason = str(getattr(exc, "detail", None) or exc)[:300]
+                    from app.services.manual_sequence_kickoff import _kickoff_failure_detail
+
+                    reason = _kickoff_failure_detail(exc)[:500]
                     _logger.warning(
                         "[campaign-activation] bg kickoff failed campaign=%s prospect=%s: %s",
                         campaign_id,
@@ -142,6 +154,21 @@ def seller_has_gmail(db: Session, company_id: int, user_id: int) -> bool:
     return row is not None
 
 
+def seller_has_sequence_mail(db: Session, company_id: int, user_id: int) -> bool:
+    """Gmail u Outlook/Microsoft 365 listo para toques de email."""
+    if seller_has_gmail(db, company_id, user_id):
+        return True
+    ms = db.scalars(
+        select(ConnectedAccount).where(
+            ConnectedAccount.company_id == company_id,
+            ConnectedAccount.user_id == user_id,
+            ConnectedAccount.provider == IntegrationProvider.microsoft_mail.value,
+            ConnectedAccount.status == IntegrationStatus.connected.value,
+        )
+    ).first()
+    return ms is not None
+
+
 def _get_or_create_sequence(db: Session, campaign_id: int) -> OutreachSequence:
     seq = db.scalars(
         select(OutreachSequence).where(OutreachSequence.campaign_id == campaign_id)
@@ -175,7 +202,7 @@ def activate_campaign(db: Session, campaign_id: int) -> dict[str, Any]:
             "gmail_connected": False,
         }
 
-    gmail_ok = seller_has_gmail(db, campaign.company_id, int(campaign.seller_id))
+    gmail_ok = seller_has_sequence_mail(db, campaign.company_id, int(campaign.seller_id))
 
     from app.services.postergados_campaign import is_postergados_campaign
 

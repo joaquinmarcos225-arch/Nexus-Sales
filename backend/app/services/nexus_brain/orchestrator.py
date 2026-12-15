@@ -92,36 +92,24 @@ def _run_plan_specialists(
     trace: list[dict[str, Any]],
 ) -> None:
     """Ejecuta subagentes faltantes según el plan (gap-fill post-agente o pre-fallback)."""
+    from app.services.inbound_turn_orchestrator import inbound_asks_for_available_hours
+
     body = (inbound_text or "").strip()
-    if plan.need_research and not (state.get("research") or {}).get("found"):
-        state["research"] = run_research(
-            db, campaign=campaign, prospect=prospect, inbound_text=body
-        )
-        trace.append(
-            {
-                "event": "gapfill_research",
-                "competitor": (state["research"] or {}).get("competitor"),
-            }
-        )
+    schedule_first = plan.intent == "schedule" or inbound_asks_for_available_hours(body)
 
-    if plan.need_writer and not (state.get("writer") or {}).get("reply_body"):
-        contrast = (state.get("research") or {}).get("contrast_reply") or ""
-        state["writer"] = run_writer(
-            db,
-            campaign=campaign,
-            prospect=prospect,
-            inbound_text=body,
-            channel=channel,
-            intent=plan.intent,
-            research_contrast=contrast,
-            reply_objective=reply_objective,
-            sig=sig,
-        )
-        trace.append(
-            {"event": "gapfill_writer", "source": (state["writer"] or {}).get("source")}
-        )
+    def _booker_needs_run() -> bool:
+        if not plan.need_booker:
+            return False
+        booker = state.get("booker") or {}
+        action = (booker.get("action") or "").strip().lower()
+        if not action:
+            return True
+        # Agente dejó normal_reply pero el inbound pide huecos → volver a Booker.
+        return action == "normal_reply" and inbound_asks_for_available_hours(body)
 
-    if plan.need_booker and not (state.get("booker") or {}).get("action"):
+    def _run_booker() -> None:
+        if not _booker_needs_run():
+            return
         suggested = (state.get("writer") or {}).get("reply_body") or ""
         state["booker"] = run_booker(
             db,
@@ -137,6 +125,54 @@ def _run_plan_specialists(
         trace.append(
             {"event": "gapfill_booker", "action": (state["booker"] or {}).get("action")}
         )
+
+    def _writer_needs_run() -> bool:
+        if not plan.need_writer:
+            return False
+        if schedule_first:
+            booker = state.get("booker") or {}
+            if (booker.get("action") or "") in (
+                "offer_hours",
+                "alternatives",
+                "ask_slot",
+                "ask_email",
+                "calendar_link",
+                "booked",
+            ) and (booker.get("reply_body") or "").strip():
+                return False
+        return not (state.get("writer") or {}).get("reply_body")
+
+    if plan.need_research and not (state.get("research") or {}).get("found"):
+        state["research"] = run_research(
+            db, campaign=campaign, prospect=prospect, inbound_text=body
+        )
+        trace.append(
+            {
+                "event": "gapfill_research",
+                "competitor": (state["research"] or {}).get("competitor"),
+            }
+        )
+
+    if schedule_first:
+        _run_booker()
+    if _writer_needs_run():
+        contrast = (state.get("research") or {}).get("contrast_reply") or ""
+        state["writer"] = run_writer(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_text=body,
+            channel=channel,
+            intent=plan.intent,
+            research_contrast=contrast,
+            reply_objective=reply_objective,
+            sig=sig,
+        )
+        trace.append(
+            {"event": "gapfill_writer", "source": (state["writer"] or {}).get("source")}
+        )
+    if not schedule_first:
+        _run_booker()
 
 
 def run_inbound_brain_turn(
@@ -175,7 +211,7 @@ def run_inbound_brain_turn(
         )
 
     plan = plan_specialists(
-        inbound_text, sig=sig, reply_objective=reply_objective
+        inbound_text, sig=sig, reply_objective=reply_objective, channel=ch
     )
     trace.append(
         {
@@ -329,6 +365,7 @@ def run_inbound_brain_turn(
         used_agent=bool(use_agent and finish is not None),
         trace=trace,
         notes="agent_merge" if finish else "specialists_only",
+        inbound_text=inbound_text,
     )
     if merged is not None:
         return merged
@@ -362,6 +399,7 @@ def run_inbound_brain_turn(
         used_agent=bool(use_agent and finish is not None),
         trace=trace,
         notes="emergency_merge",
+        inbound_text=inbound_text,
     )
     if merged is not None:
         return merged

@@ -38,11 +38,35 @@ export function stripAutoReplyMarker(text) {
     const parts = body.split('\n\n')
     return parts.length > 1 ? parts.slice(1).join('\n\n').trim() : body
   }
-  if (body.startsWith('[auto-reply:gmail:')) {
+  if (
+    body.startsWith('[auto-reply:gmail:') ||
+    body.startsWith('[auto-reply:microsoft:') ||
+    body.startsWith('[auto-reply:outlook:')
+  ) {
     const parts = body.split('\n\n')
     return parts.length > 1 ? parts.slice(1).join('\n\n').trim() : body
   }
   return body
+}
+
+/** Título legible para filas system/ai de auto-reply mail (Actividad). */
+export function autoReplyMailActivityLine(raw, prospectName) {
+  const name = prospectName || 'prospecto'
+  const text = stripAutoReplyMarker(raw || '')
+  const isDraft =
+    /\[Borrador (Gmail|Outlook)/i.test(text) ||
+    /Borrador (Gmail|Outlook)/i.test(raw || '')
+  const isOutlook = /Outlook/i.test(text) || /Outlook/i.test(raw || '')
+  const channel = isOutlook ? 'Outlook' : 'Gmail'
+  if (isDraft) {
+    const subj = text.match(/Asunto:\s*(.+?)(?:\n|$)/i)
+    const subjBit = subj ? ` — «${subj[1].trim().slice(0, 80)}»` : ''
+    return `Borrador en ${channel} (no enviado al prospecto; revisá Borradores en ${channel}) · ${name}${subjBit}`
+  }
+  if (/respuesta automática/i.test(text)) {
+    return `Respuesta automática por ${channel} · ${name}`
+  }
+  return null
 }
 
 /** Quita prefijos de canal ([WhatsApp · respuesta real], [LinkedIn · enviado por SDR], …). */

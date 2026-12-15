@@ -69,6 +69,7 @@ def merge_turn(
     used_agent: bool,
     trace: list[dict[str, Any]],
     notes: str = "",
+    inbound_text: str = "",
 ) -> BrainTurnResult | None:
     """
     Arma BrainTurnResult priorizando especialistas:
@@ -107,13 +108,28 @@ def merge_turn(
     prefer_writer_price = writer_body and (
         writer.get("source") == "price_unknown_gate" or writer_intent == "pricing"
     )
+    from app.services.inbound_turn_orchestrator import inbound_asks_for_available_hours
+
+    inbound_scheduling_hours = inbound_asks_for_available_hours(inbound_text)
+    # offer_hours/alternatives: respuesta de agenda (huecos o franja). No reemplazar con pitch.
     prefer_writer_info = (
-        booker_action in ("ask_slot", "offer_hours", "calendar_link")
+        booker_action in ("ask_slot", "calendar_link")
         and writer_body
         and not booker.get("meeting_booking")
         and turn_objective
         in ("informar", "seguimiento", "responder", "question", "pricing", "")
+        and not inbound_scheduling_hours
     )
+    if inbound_scheduling_hours and booker_action in (
+        "offer_hours",
+        "alternatives",
+        "ask_slot",
+        "ask_email",
+        "booked",
+        "booking_failed",
+    ):
+        prefer_writer_info = False
+        prefer_writer_price = False
     # Precio honesty / pregunta de producto: no pisar con horarios/ask_slot genéricos.
     if prefer_writer_price or prefer_writer_info:
         return BrainTurnResult(
@@ -148,6 +164,16 @@ def merge_turn(
         action = booker_action
         body = scrub_reply(booker.get("reply_body") or finish.get("reply_body"))
         meeting = booker.get("meeting_booking")
+        if channel == "email" and booker_action == "booked":
+            from app.services.meeting_booking import booking_has_verified_calendar_event
+
+            mb = meeting if isinstance(meeting, dict) else {}
+            has_calendar = booking_has_verified_calendar_event(mb)
+            if not has_calendar and writer_body:
+                action = "normal_reply"
+                body = writer_body
+                meeting = None
+                merge_note = "reject_email_booked_without_calendar"
         objective = (
             booker.get("reply_objective")
             or finish.get("reply_objective")

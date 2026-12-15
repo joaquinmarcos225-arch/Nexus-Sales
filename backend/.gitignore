@@ -16,3 +16,4 @@ _diag*
 _tmp*
 _*.txt
 *.zip
+.vercel

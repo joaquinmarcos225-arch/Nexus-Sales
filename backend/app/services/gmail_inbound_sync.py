@@ -346,10 +346,24 @@ def gmail_inbound_scan_skip_reason(db: Session, prospect: Prospect) -> str | Non
     return None
 
 
-def _conversation_digest_rows(db: Session, prospect_id: int, limit: int = 18) -> str:
+def gmail_sync_only_skip_reason(db: Session, prospect: Prospect) -> str | None:
+    """Solo tick Gmail: no duplicar inbox Outlook (Graph es la fuente)."""
+    base = gmail_inbound_scan_skip_reason(db, prospect)
+    if base:
+        return base
+    from app.services.inbound_auto_reply import prospect_email_outbound_via_outlook
+
+    if prospect_email_outbound_via_outlook(db, int(prospect.id)):
+        return "outlook_hilo_activo"
+    return None
+
+
+def _conversation_digest_rows(
+    db: Session, prospect_id: int, limit: int = 18, *, prospect: Prospect | None = None
+) -> str:
     from app.services.conversation_history import conversation_digest
 
-    return conversation_digest(db, prospect_id, limit=limit)
+    return conversation_digest(db, prospect_id, limit=limit, prospect=prospect)
 
 
 def _has_pending_review_inbound(db: Session, prospect_id: int) -> bool:
@@ -456,7 +470,7 @@ def process_gmail_inbound_for_prospect(
     mseq.on_inbound_pause_sequence(db, prospect)
 
     education = campaign_education_blob(db, campaign)
-    digest = _conversation_digest_rows(db, prospect.id)
+    digest = _conversation_digest_rows(db, prospect.id, prospect=prospect)
     from app.services.outreach_language import language_from_campaign_model
 
     sig = ci.classify_inbound_full(
@@ -668,6 +682,13 @@ def _handle_inbound_message(
 
     if imported_flag == 0 and not inbound_needs_auto_reply_retry(db, prospect.id, mid):
         trace.append(f"auto_reply_skip_existing prospect={prospect.id} mid={mid}")
+        log_auto_reply_outcome_to_activity(
+            campaign,
+            prospect,
+            mid,
+            "skipped_existing_inbound",
+            detail="inbound ya en DB sin reintento pendiente",
+        )
         return imported_flag, "skipped_existing_inbound"
 
     try:
@@ -884,17 +905,20 @@ def _sync_prospect_via_thread(
     imported = 0
     last_auto = "skipped"
 
-    prior_gmail_inbound = int(
-        db.scalar(
-            select(func.count(OutreachMessage.id)).where(
-                OutreachMessage.prospect_id == prospect.id,
-                OutreachMessage.direction == "inbound",
-                OutreachMessage.sender_type == "prospect",
-                OutreachMessage.gmail_message_id.isnot(None),
-            )
-        )
-        or 0
+    from app.services.conversation_history import active_sequence_started_at
+
+    since_started = active_sequence_started_at(prospect)
+    inbound_count_stmt = select(func.count(OutreachMessage.id)).where(
+        OutreachMessage.prospect_id == prospect.id,
+        OutreachMessage.direction == "inbound",
+        OutreachMessage.sender_type == "prospect",
+        OutreachMessage.gmail_message_id.isnot(None),
     )
+    if since_started is not None:
+        inbound_count_stmt = inbound_count_stmt.where(
+            OutreachMessage.created_at >= since_started
+        )
+    prior_gmail_inbound = int(db.scalar(inbound_count_stmt) or 0)
 
     candidates: list[tuple[dict, int]] = []
     for gm in messages:
@@ -1070,7 +1094,7 @@ def sync_campaign_gmail_inbound(
             skipped += 1
             trace.append(f"scan_skip_meeting_booked prospect={p.id}")
             continue
-        gate = gmail_inbound_scan_skip_reason(db, p)
+        gate = gmail_sync_only_skip_reason(db, p)
         if gate:
             skipped += 1
             if (p.gmail_thread_id or "").strip() and gate == "sin_outbound_email_nexus":
@@ -1234,7 +1258,11 @@ def sync_campaign_gmail_inbound(
 
     worker_meta: dict[str, Any] = {}
     if inbound_auto_reply_enabled():
-        worker_meta = process_due_inbound_auto_reply_tasks(db)
+        worker_meta = process_due_inbound_auto_reply_tasks(
+            db,
+            campaign_id=campaign_id,
+            force_due=bool(allow_manual),
+        )
         if int(worker_meta.get("sent") or 0) > 0:
             auto_sent += int(worker_meta["sent"])
         if int(worker_meta.get("drafted") or 0) > 0:

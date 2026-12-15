@@ -374,4 +374,8 @@ def test_day_preference_without_clock_time():
         defer_resume_at_iso=None,
     )
     assert should_force_draft_only(low, "¿Te sirve el jueves?") is False
+    assert (
+        should_force_draft_only(low, "Decime en qué horarios tenés libre esta semana")
+        is False
+    )
     assert should_force_draft_only(low, "ok") is True

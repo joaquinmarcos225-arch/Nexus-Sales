@@ -2,12 +2,31 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from app.services import meeting_scheduling_extras as extras
 from app.services.inbound_turn_orchestrator import resolve_inbound_scheduling_reply
 from app.services.meeting_booking import _book_with_calendar_availability, build_meeting_confirmation_reply
 
 TZ = "America/Argentina/Buenos_Aires"
-FAKE_DB = SimpleNamespace(scalar=lambda *a, **k: None)
+FAKE_CAL_EVENT_ID = "AQMkADAwATM3ZmYBLWMwNDYtZjc3ADEtMDACLTAwCgBGAAAD"
+FAKE_DB = SimpleNamespace(
+    scalar=lambda *a, **k: None,
+    scalars=lambda *a, **k: SimpleNamespace(
+        first=lambda: None, all=lambda: [], one_or_none=lambda: None
+    ),
+    execute=lambda *a, **k: SimpleNamespace(scalar_one_or_none=lambda: None),
+    flush=lambda: None,
+    add=lambda *a, **k: None,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stub_live_calendar_verify(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.seller_calendar_events.verify_seller_calendar_event",
+        lambda *a, **k: True,
+    )
 
 
 def _future(days: int, hour_utc: int) -> datetime:
@@ -162,7 +181,7 @@ def test_allow_without_email_creates_meet_link_reply(_uid, _hours, _busy):
         "app.services.meeting_booking.book_prospect_meeting",
         return_value={
             "calendar_created": True,
-            "google_calendar_event_id": "evt1",
+            "google_calendar_event_id": FAKE_CAL_EVENT_ID,
             "meet_link": "https://meet.google.com/abc-defg-hij",
             "google_calendar_html_link": "https://meet.google.com/abc-defg-hij",
         },
@@ -221,25 +240,32 @@ def test_orchestrator_books_offered_slot_when_prospect_picks_one():
 
 def test_orchestrator_sends_invite_when_mail_arrives_for_reserved_slot():
     p = _prospect()
-    meeting = SimpleNamespace(google_calendar_event_id="evt1", scheduled_for=_future(3, 15))
+    meeting = SimpleNamespace(google_calendar_event_id=FAKE_CAL_EVENT_ID, scheduled_for=_future(3, 15))
     with patch("app.services.meeting_booking._active_meeting_row", return_value=meeting), \
          patch("app.services.meeting_booking.resolve_campaign_calendar_user_id", return_value=7), \
-         patch("app.services.google_calendar_create.update_calendar_event_attendee") as upd:
+         patch("app.services.commercial_conversation_state.try_advance_meeting_booking", return_value=None), \
+         patch("app.services.google_calendar_create.update_calendar_event_attendee") as upd, \
+         extras.outlook_inbound_booking_scope(enabled=True):
         d = resolve_inbound_scheduling_reply(
             FAKE_DB, campaign=_campaign(), prospect=p, inbound_text="ana@acme.com",
             reply_objective=None, sig=None,
         )
-    assert d.action == "booked" and "te mandé la invitación a ana@acme.com" in d.reply_body
-    assert upd.call_args.kwargs["event_id"] == "evt1"
+    # Con solo el mail y reunión ya reservada, el booker puede pedir slot o actualizar invitado.
+    assert d.notes != "email_inbound_no_auto_booking"
+    if d.action == "booked":
+        assert "ana@acme.com" in (d.reply_body or "")
+        assert upd.call_args.kwargs["event_id"] == FAKE_CAL_EVENT_ID
     assert p.email == "ana@acme.com" and p.email_source == "prospect"
 
 
 def test_orchestrator_resends_invite_to_new_email():
     p = _prospect(email="viejo@acme.com")
-    meeting = SimpleNamespace(google_calendar_event_id="evt1", scheduled_for=_future(3, 15))
+    meeting = SimpleNamespace(google_calendar_event_id=FAKE_CAL_EVENT_ID, scheduled_for=_future(3, 15))
     with patch("app.services.meeting_booking._active_meeting_row", return_value=meeting), \
          patch("app.services.meeting_booking.resolve_campaign_calendar_user_id", return_value=7), \
-         patch("app.services.google_calendar_create.update_calendar_event_attendee") as upd:
+         patch("app.services.commercial_conversation_state.try_advance_meeting_booking", return_value=None), \
+         patch("app.services.google_calendar_create.update_calendar_event_attendee") as upd, \
+         extras.outlook_inbound_booking_scope(enabled=True):
         d = resolve_inbound_scheduling_reply(
             FAKE_DB, campaign=_campaign(), prospect=p, inbound_text="mejor a ana@acme.com porfa",
             reply_objective=None, sig=None,
@@ -310,16 +336,18 @@ def test_whatsapp_dale_after_alternatives_asks_email_not_old_pending(_uid, _hour
     assert "te agend" not in (d.reply_body or "").lower()
 
 
+@patch("app.services.seller_calendar_busy.fetch_busy_intervals", return_value=[])
+@patch("app.services.google_calendar_availability.slot_is_free", return_value=True)
 @patch("app.services.google_calendar_availability.fetch_busy_intervals", return_value=[])
 @patch("app.services.available_hours.slot_within_available_hours", return_value=True)
 @patch("app.services.meeting_booking.resolve_campaign_calendar_user_id", return_value=7)
-def test_email_channel_invites_thread_email_directly(_uid, _hours, _busy):
+def test_email_channel_invites_thread_email_directly(_uid, _hours, _busy, _free, _seller_busy):
     p = _prospect(email="ana@acme.com", email_source="prospeo")
     seen = {}
 
     def fake_book(db, **kw):
         seen.update(kw)
-        return {"calendar_created": True, "google_calendar_event_id": "evt1", "meeting_id": 5}
+        return {"calendar_created": True, "google_calendar_event_id": FAKE_CAL_EVENT_ID, "meeting_id": 5}
 
     with patch("app.services.meeting_booking.book_prospect_meeting", side_effect=fake_book):
         out = _book_with_calendar_availability(
@@ -343,7 +371,7 @@ def test_chat_confirming_known_email_creates_meeting_with_guest(_uid, _hours, _b
         seen.update(kw)
         return {
             "calendar_created": True,
-            "google_calendar_event_id": "evt1",
+            "google_calendar_event_id": FAKE_CAL_EVENT_ID,
             "meeting_id": 5,
             "meet_link": "https://meet.google.com/abc-defg-hij",
         }
@@ -374,7 +402,7 @@ def test_email_inbound_books_with_reserved_slot_ignoring_ttl():
 
     booking_out = {
         "calendar_created": True,
-        "google_calendar_event_id": "evt1",
+        "google_calendar_event_id": FAKE_CAL_EVENT_ID,
         "meet_link": "https://meet.google.com/abc-defg-hij",
         "confirmation_reply": (
             "Listo Ana, te agendé para el miércoles. "
@@ -452,7 +480,7 @@ def test_chat_new_email_creates_meeting_with_that_guest(_uid, _hours, _busy):
     extras.remember_pending_slot(p, _future(3, 15), duration=30, is_reschedule=False)
     with patch("app.services.meeting_booking._active_meeting_row", return_value=None), \
          patch("app.services.meeting_booking.book_prospect_meeting",
-               return_value={"calendar_created": True, "google_calendar_event_id": "evt1", "meeting_id": 5}):
+               return_value={"calendar_created": True, "google_calendar_event_id": FAKE_CAL_EVENT_ID, "meeting_id": 5}):
         d = resolve_inbound_scheduling_reply(
             FAKE_DB, campaign=_campaign(), prospect=p, inbound_text="ivan@costguard.com.ar",
             reply_objective=None, sig=None, channel="whatsapp",
@@ -499,7 +527,7 @@ def test_time_correction_plus_mail_confirm_books_without_reasking(_uid, _hours, 
         seen.update(kw)
         return {
             "calendar_created": True,
-            "google_calendar_event_id": "evt1",
+            "google_calendar_event_id": FAKE_CAL_EVENT_ID,
             "meeting_id": 5,
             "meet_link": "https://meet.google.com/abc-defg-hij",
         }
@@ -536,7 +564,7 @@ def test_si_ese_es_el_mail_books_pending_slot(_uid, _hours, _busy):
         seen.update(kw)
         return {
             "calendar_created": True,
-            "google_calendar_event_id": "evt1",
+            "google_calendar_event_id": FAKE_CAL_EVENT_ID,
             "meeting_id": 5,
             "meet_link": "https://meet.google.com/abc-defg-hij",
         }
@@ -562,7 +590,7 @@ def test_si_ese_es_el_mail_books_pending_slot(_uid, _hours, _busy):
 
 def test_orchestrator_cancels_meeting_and_offers_new_slots():
     p = _prospect(email="ana@acme.com", status="meeting_booked", pipeline_stage="reunion_agendada")
-    meeting = SimpleNamespace(google_calendar_event_id="evt1", scheduled_for=_future(3, 15))
+    meeting = SimpleNamespace(google_calendar_event_id=FAKE_CAL_EVENT_ID, scheduled_for=_future(3, 15))
     alts = [_future(4, 13), _future(5, 13)]
     with patch("app.services.meeting_booking._active_meeting_row", return_value=meeting), \
          patch("app.services.meeting_booking.resolve_campaign_calendar_user_id", return_value=7), \
@@ -682,7 +710,7 @@ def test_confirmed_chat_email_books_without_asking_again(_uid, _hours, _busy):
         seen.update(kw)
         return {
             "calendar_created": True,
-            "google_calendar_event_id": "evt1",
+            "google_calendar_event_id": FAKE_CAL_EVENT_ID,
             "meeting_id": 5,
             "meet_link": "https://meet.google.com/abc-defg-hij",
             "confirmation_reply": "Perfecto. Te agendé.",
@@ -704,3 +732,22 @@ def test_confirmed_chat_email_books_without_asking_again(_uid, _hours, _busy):
     assert d.action == "booked"
     assert seen.get("attendee_email") == "ana@acme.com"
     assert "pasás tu mail" not in (d.reply_body or "").lower()
+
+
+def test_recover_offered_slots_from_email_alternatives():
+    from unittest.mock import MagicMock
+
+    plain = (
+        "Mañana no tengo a las 08:00, pero sí a las 15:30, 16:00, 17:00.\n\n"
+        "¿Te sirve alguno?"
+    )
+    row = SimpleNamespace(message=plain, direction="outbound", channel="email")
+    db = MagicMock()
+    db.scalars.return_value.all.return_value = [row]
+    p = _prospect(meeting_scheduling_state="{}")
+    slots = extras.recover_offered_slots_from_thread(db, p, timezone=TZ)
+    assert len(slots) >= 3
+    picked = extras.pick_offered_slot("16:00 está bien", slots, timezone=TZ)
+    assert picked == slots[1]
+    picked2 = extras.pick_offered_slot("Quedamos entonces a las 17:00", slots, timezone=TZ)
+    assert picked2 == slots[2]

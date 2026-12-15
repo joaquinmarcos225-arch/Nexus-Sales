@@ -1432,6 +1432,22 @@ export async function fetchGoogleIntegrationVerify(companyId, userId, { deep = t
   return request(`/users/${userId}/integrations/google/verify?${qs.toString()}`)
 }
 
+export async function fetchMicrosoftIntegrationVerify(companyId, userId, { deep = true } = {}) {
+  const qs = new URLSearchParams({
+    company_id: String(companyId),
+    deep: deep ? 'true' : 'false',
+  })
+  return request(`/users/${userId}/integrations/microsoft/verify?${qs.toString()}`)
+}
+
+export async function fetchMicrosoftOAuthStartUrl(companyId, userId) {
+  const qs = new URLSearchParams({
+    company_id: String(companyId),
+    user_id: String(userId),
+  })
+  return request(`/auth/microsoft/start-url?${qs.toString()}`)
+}
+
 export async function fetchWhatsAppIntegrationVerify(companyId, userId, { deep = true } = {}) {
   const qs = new URLSearchParams({
     company_id: String(companyId),

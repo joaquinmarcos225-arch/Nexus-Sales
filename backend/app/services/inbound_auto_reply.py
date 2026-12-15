@@ -111,6 +111,29 @@ def _task_is_due(due_at: datetime, now: datetime | None = None) -> bool:
     return _as_utc(due_at) <= ref
 
 
+def _inbound_email_task_should_run(db: Session, task: OutreachTask, now: datetime | None = None) -> bool:
+    """True si la tarea de auto-reply email debe ejecutarse (due o recuperación de snap viejo)."""
+    ref = _as_utc(now or _utc_now())
+    if _task_is_due(task.due_at, ref):
+        return True
+    meta = _parse_task_notes(task.notes)
+    ch = str(meta.get("channel") or "email").strip().lower() or "email"
+    if ch != "email" or task.campaign_id is None:
+        return False
+    campaign = db.get(Campaign, int(task.campaign_id))
+    if campaign is None or _inbound_reply_delay_minutes(campaign) > 0:
+        return False
+    created = getattr(task, "created_at", None)
+    if created is None:
+        return False
+    raw = created
+    if getattr(raw, "tzinfo", None) is not None:
+        raw = raw.astimezone(UTC).replace(tzinfo=None)
+    ref_naive = ref.replace(tzinfo=None)
+    age_sec = (ref_naive - raw).total_seconds()
+    return age_sec >= 45
+
+
 def _auto_send_env_snapshot() -> dict[str, Any]:
     return {
         "NEXUS_INBOUND_AUTO_REPLY": (os.getenv("NEXUS_INBOUND_AUTO_REPLY") or "1").strip(),
@@ -121,12 +144,96 @@ def _auto_send_env_snapshot() -> dict[str, Any]:
     }
 
 
-def auto_reply_marker(inbound_gmail_message_id: str) -> str:
-    return f"{AUTO_REPLY_MARKER_PREFIX}{inbound_gmail_message_id}]"
+def auto_reply_marker(inbound_gmail_message_id: str, *, mail_provider: str | None = None) -> str:
+    mid = (inbound_gmail_message_id or "").strip()
+    if (mail_provider or "").strip().lower() == "microsoft":
+        return f"[auto-reply:microsoft:{mid}]"
+    return f"{AUTO_REPLY_MARKER_PREFIX}{mid}]"
+
+
+def auto_reply_marker_variants(inbound_gmail_message_id: str) -> tuple[str, ...]:
+    """Gmail-style marker (legacy M365 rows) + marker explícito Microsoft."""
+    mid = (inbound_gmail_message_id or "").strip()
+    return (
+        f"{AUTO_REPLY_MARKER_PREFIX}{mid}]",
+        f"[auto-reply:microsoft:{mid}]",
+    )
 
 
 def _norm_gmail_mid(gmail_message_id: str | None) -> str:
     return (gmail_message_id or "").strip()
+
+
+def _is_graph_message_id(mid: str | None) -> bool:
+    m = (mid or "").strip()
+    if not m or m.startswith("ms-"):
+        return False
+    return len(m) > 16
+
+
+def resolve_microsoft_reply_message_id(
+    db: Session, prospect_id: int, inbound_message_id: str
+) -> str | None:
+    """Graph exige ID de mensaje M365; el inbound pudo importarse vía Gmail sync por error."""
+    mid = _norm_gmail_mid(inbound_message_id)
+    if _is_graph_message_id(mid):
+        return mid
+    anchor = _get_inbound_row(db, prospect_id, mid)
+    anchor_ts = getattr(anchor, "created_at", None)
+    rows = db.scalars(
+        select(OutreachMessage)
+        .where(
+            OutreachMessage.prospect_id == int(prospect_id),
+            OutreachMessage.direction == "inbound",
+            OutreachMessage.channel == "email",
+        )
+        .order_by(OutreachMessage.id.desc())
+        .limit(20)
+    ).all()
+    best: str | None = None
+    for row in rows:
+        gid = (row.gmail_message_id or "").strip()
+        if not _is_graph_message_id(gid):
+            continue
+        if anchor_ts is not None and row.created_at is not None:
+            try:
+                delta = abs((row.created_at - anchor_ts).total_seconds())
+            except Exception:
+                delta = 999999.0
+            if delta <= 900:
+                return gid
+        if best is None:
+            best = gid
+    return best
+
+
+def prospect_email_outbound_via_outlook(db: Session, prospect_id: int) -> bool:
+    """Último mail Nexus saliente a esta persona fue por Outlook (no Gmail)."""
+    return _last_outbound_email_provider(db, prospect_id) == "microsoft"
+
+
+def _scheduling_inbound_exempt_from_ai_cap(body: str) -> bool:
+    """Agenda / confirmación de horario no consume el tope anti-spam de réplicas IA."""
+    from app.services.inbound_turn_orchestrator import (
+        inbound_asks_for_available_hours,
+        inbound_text_supports_scheduling_turn,
+    )
+
+    text = (body or "").strip()
+    if not text:
+        return False
+    if inbound_asks_for_available_hours(text) or inbound_text_supports_scheduling_turn(text):
+        return True
+    if ci.inbound_has_explicit_meeting_slot(text):
+        return True
+    try:
+        from app.services.meeting_slot_parser import parse_meeting_day_preference
+
+        if parse_meeting_day_preference(text) is not None:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def get_auto_reply_receipt(
@@ -307,7 +414,7 @@ def inbound_needs_auto_reply_retry(db: Session, prospect_id: int, inbound_gmail_
             task = get_pending_send_task(db, prospect_id, mid)
             if task is None:
                 return True
-            if _task_is_due(task.due_at, _utc_now()):
+            if _inbound_email_task_should_run(db, task):
                 return True
             return False
         if outcome == "failed":
@@ -334,7 +441,7 @@ def try_execute_overdue_scheduled_reply(
     if not mid or auto_reply_is_finished(db, prospect.id, mid):
         return None
     task = get_pending_send_task(db, prospect.id, mid)
-    if task is None or not _task_is_due(task.due_at, _utc_now()):
+    if task is None or not _inbound_email_task_should_run(db, task):
         return None
     logger.info(
         "[inbound_auto_reply] overdue_scheduled_execute task_id=%s prospect_id=%s inbound=%s",
@@ -426,6 +533,13 @@ def _whatsapp_skip_is_terminal(outcome: str) -> bool:
 
 def should_force_draft_only(sig: ci.InboundSignals, body: str) -> bool:
     """Alta ambigüedad / bajo riesgo: no enviar automático; dejar borrador."""
+    from app.services.inbound_turn_orchestrator import (
+        inbound_asks_for_available_hours,
+        inbound_text_supports_scheduling_turn,
+    )
+
+    if inbound_asks_for_available_hours(body) or inbound_text_supports_scheduling_turn(body):
+        return False
     if sig.explicit_meeting_commitment or sig.prospect_wants_meeting:
         return False
     if sig.interest_level == "high":
@@ -633,7 +747,12 @@ def log_auto_reply_outcome_to_activity(
         msg = f"Envío automático ya estaba programado ({tid or 'task pendiente'}) · {name}"
         kind = "info"
     elif o == "sent":
-        msg = f"Respuesta automática enviada por Gmail · {name}"
+        if channel == "email":
+            msg = f"Respuesta automática enviada por email · {name}"
+        elif channel == "whatsapp":
+            msg = f"Respuesta automática enviada por WhatsApp · {name}"
+        else:
+            msg = f"Respuesta automática enviada · {name}"
         kind = "outbound"
     elif o == "draft":
         if channel == "whatsapp":
@@ -641,8 +760,13 @@ def log_auto_reply_outcome_to_activity(
                 f"Borrador en cola WhatsApp asistida (Meow no auto-envía salvo "
                 f"NEXUS_MEOW_INBOUND_AUTO_SEND=1) · {name}"
             )
+        elif channel == "email":
+            msg = (
+                f"Borrador automático en Outlook/Gmail (no llegó al prospecto; "
+                f"revisá la bandeja de borradores) · {name}"
+            )
         else:
-            msg = f"Borrador automático creado en Gmail · {name}"
+            msg = f"Borrador automático creado · {name}"
         kind = "outbound"
     elif o == "skipped_already":
         msg = f"Auto-respuesta omitida (ya procesada){extra} · {name} · {mid_short}"
@@ -1042,6 +1166,195 @@ def _anchor_reply_thread_id(
     return stored
 
 
+def _last_outbound_email_provider(db: Session, prospect_id: int) -> str:
+    from app.models.outreach import OutreachMessage
+    from sqlalchemy import select
+
+    row = db.scalars(
+        select(OutreachMessage)
+        .where(
+            OutreachMessage.prospect_id == int(prospect_id),
+            OutreachMessage.channel == "email",
+            OutreachMessage.direction == "outbound",
+        )
+        .order_by(OutreachMessage.id.desc())
+    ).first()
+    if row is None:
+        return "gmail"
+    text = row.message or ""
+    if (
+        "[Outlook enviado" in text
+        or "[Borrador Outlook" in text
+        or "[Outlook ·" in text
+    ):
+        return "microsoft"
+    return "gmail"
+
+
+def _microsoft_inbound_from_address(access: str, inbound_message_id: str) -> str | None:
+    import urllib.parse
+
+    mid = (inbound_message_id or "").strip()
+    if not mid:
+        return None
+    url = f"https://graph.microsoft.com/v1.0/me/messages/{urllib.parse.quote(mid, safe='')}"
+    import httpx
+
+    with httpx.Client(timeout=30.0) as client:
+        res = client.get(url, headers={"Authorization": f"Bearer {access}"})
+        if res.status_code != 200:
+            return None
+        data = res.json()
+    return (
+        ((data.get("from") or {}).get("emailAddress") or {}).get("address") or ""
+    ).strip() or None
+
+
+def _gmail_inbound_from_address(
+    db: Session, *, company_id: int, user_id: int, inbound_message_id: str
+) -> str | None:
+    import httpx
+
+    from app.services.gmail_inbound_sync import parse_address_email
+    from app.services.gmail_threads import fetch_message_metadata
+
+    mid = (inbound_message_id or "").strip()
+    if not mid:
+        return None
+    try:
+        access, _row = get_valid_gmail_connection(db, company_id=company_id, user_id=user_id)
+        with httpx.Client(timeout=30.0) as client:
+            meta = fetch_message_metadata(client, access, mid)
+    except Exception:
+        return None
+    if not meta:
+        return None
+    headers = (meta.get("payload") or {}).get("headers") or []
+    for h in headers:
+        if isinstance(h, dict) and (h.get("name") or "").lower() == "from":
+            return parse_address_email(str(h.get("value") or "")) or None
+    return None
+
+
+def resolve_auto_reply_to_address(
+    db: Session,
+    *,
+    company_id: int,
+    user_id: int,
+    mail_provider: str,
+    inbound_message_id: str,
+    prospect: Prospect,
+) -> str:
+    """Responder al remitente real del inbound (p. ej. Gmail personal), no solo a ficha CRM."""
+    from app.services.gmail_inbound_sync import _norm_email
+
+    fallback = (prospect.email or "").strip()
+    inbound_from: str | None = None
+    provider = (mail_provider or "").strip().lower()
+    try:
+        if provider == "microsoft":
+            from app.services.microsoft_mail_connection import get_valid_microsoft_mail_connection
+
+            access, _row = get_valid_microsoft_mail_connection(
+                db, company_id=company_id, user_id=user_id
+            )
+            inbound_from = _microsoft_inbound_from_address(access, inbound_message_id)
+        elif provider == "gmail":
+            inbound_from = _gmail_inbound_from_address(
+                db,
+                company_id=company_id,
+                user_id=user_id,
+                inbound_message_id=inbound_message_id,
+            )
+    except Exception:
+        logger.warning(
+            "[inbound_auto_reply] inbound_from lookup failed prospect_id=%s",
+            prospect.id,
+            exc_info=True,
+        )
+
+    pick = fallback
+    if inbound_from and "@" in inbound_from:
+        skip = deliverable_email_skip_reason(inbound_from)
+        if not skip:
+            pick = inbound_from.strip()
+        elif not fallback:
+            pick = inbound_from.strip()
+    elif provider == "microsoft" and not _is_graph_message_id(inbound_message_id):
+        graph_mid = resolve_microsoft_reply_message_id(db, int(prospect.id), inbound_message_id)
+        if graph_mid:
+            try:
+                from app.services.microsoft_mail_connection import (
+                    get_valid_microsoft_mail_connection,
+                )
+
+                access, _row = get_valid_microsoft_mail_connection(
+                    db, company_id=company_id, user_id=user_id
+                )
+                inbound_from = _microsoft_inbound_from_address(access, graph_mid)
+                if inbound_from and "@" in inbound_from:
+                    skip = deliverable_email_skip_reason(inbound_from)
+                    if not skip:
+                        pick = inbound_from.strip()
+            except Exception:
+                pass
+
+    op_email = ""
+    try:
+        if provider == "microsoft":
+            from app.services.microsoft_mail_connection import get_valid_microsoft_mail_connection
+
+            _access, row = get_valid_microsoft_mail_connection(
+                db, company_id=company_id, user_id=user_id
+            )
+            op_email = (row.external_email or "").strip()
+        elif provider == "gmail":
+            _access, row = get_valid_gmail_connection(db, company_id=company_id, user_id=user_id)
+            op_email = (getattr(row, "external_email", None) or "").strip()
+    except Exception:
+        op_email = ""
+
+    if op_email and _norm_email(pick) == _norm_email(op_email) and inbound_from:
+        alt_skip = deliverable_email_skip_reason(inbound_from)
+        if inbound_from and "@" in inbound_from and not alt_skip:
+            logger.info(
+                "[inbound_auto_reply] reply_to corrected from self-mailbox to inbound_from "
+                "prospect_id=%s was=%s now=%s",
+                prospect.id,
+                pick,
+                inbound_from,
+            )
+            pick = inbound_from.strip()
+
+    return pick
+
+
+def _resolve_inbound_mail_operator(
+    db: Session,
+    *,
+    company_id: int,
+    campaign: Campaign,
+    prospect_id: int,
+) -> tuple[str | None, int | None]:
+    from app.models.user import User
+    from app.services.manual_sequence_kickoff import (
+        try_find_gmail_operator,
+        try_find_microsoft_mail_operator,
+    )
+
+    preferred = db.get(User, int(campaign.seller_id)) if campaign.seller_id else None
+    provider = _last_outbound_email_provider(db, prospect_id)
+    ms_op = try_find_microsoft_mail_operator(db, company_id=company_id, preferred=preferred)
+    gmail_op = try_find_gmail_operator(db, company_id=company_id, preferred=preferred)
+    if provider == "microsoft" and ms_op is not None:
+        return "microsoft", int(ms_op.id)
+    if gmail_op is not None:
+        return "gmail", int(gmail_op.id)
+    if ms_op is not None:
+        return "microsoft", int(ms_op.id)
+    return None, None
+
+
 def _execute_delivery(
     db: Session,
     *,
@@ -1054,17 +1367,20 @@ def _execute_delivery(
     timing_soft: bool,
     is_meeting_confirmation: bool = False,
 ) -> str:
-    to_addr = (prospect.email or "").strip()
     cid = int(campaign.company_id)
     thread_id = (prospect.gmail_thread_id or "").strip() or None
-    marker = auto_reply_marker(inbound_gmail_message_id)
+    from app.services.meeting_slot_parser import sanitize_email_body_for_send
     from app.services.outbound_text_normalize import (
         apply_email_thread_envelope,
         resolve_email_thread_phase,
     )
     from app.services.linkedin_reply_compose import _seller_first_name
 
-    history_rows = followup_engine._messages_desc(db, prospect.id)
+    reply_body = sanitize_email_body_for_send(reply_body)
+    if not reply_body.strip():
+        return "skipped"
+
+    history_rows = followup_engine._messages_desc(db, prospect.id, prospect=prospect)
     phase = resolve_email_thread_phase(
         history_rows,
         is_meeting_confirmation=bool(is_meeting_confirmation),
@@ -1088,30 +1404,193 @@ def _execute_delivery(
     )
     subject = (subject or "").strip() or "Re:"
 
-    # Misma cuenta Gmail que outbound/inbound sync (seller o fallback de empresa).
-    from app.models.user import User
-    from app.services.manual_sequence_kickoff import try_find_gmail_operator
-
-    preferred = db.get(User, int(campaign.seller_id)) if campaign.seller_id else None
-    operator = try_find_gmail_operator(db, company_id=cid, preferred=preferred)
-    if operator is None:
+    mail_provider, uid_opt = _resolve_inbound_mail_operator(
+        db, company_id=cid, campaign=campaign, prospect_id=int(prospect.id)
+    )
+    if mail_provider is None or uid_opt is None:
         logger.warning(
-            "[inbound_auto_reply] gmail skipped: no company gmail prospect_id=%s seller=%s",
+            "[inbound_auto_reply] mail skipped: no gmail/outlook operator prospect_id=%s seller=%s",
             prospect.id,
             campaign.seller_id,
         )
         return "skipped"
-    uid = int(operator.id)
-    # Anclar al hilo del inbound (antes de draft/send).
-    thread_id = _anchor_reply_thread_id(
+    uid = int(uid_opt)
+    to_addr = resolve_auto_reply_to_address(
         db,
         company_id=cid,
         user_id=uid,
+        mail_provider=mail_provider,
+        inbound_message_id=inbound_gmail_message_id,
         prospect=prospect,
-        inbound_gmail_message_id=inbound_gmail_message_id,
-    ) or thread_id
+    )
+    if not to_addr or "@" not in to_addr:
+        return "skipped"
 
-    if delivery == "send":
+    marker = auto_reply_marker(inbound_gmail_message_id, mail_provider=mail_provider)
+
+    if mail_provider == "gmail":
+        # Anclar al hilo del inbound (antes de draft/send).
+        thread_id = _anchor_reply_thread_id(
+            db,
+            company_id=cid,
+            user_id=uid,
+            prospect=prospect,
+            inbound_gmail_message_id=inbound_gmail_message_id,
+        ) or thread_id
+
+    if delivery == "send" and mail_provider == "microsoft":
+        from app.services import outreach_metrics as om
+        from app.services.microsoft_graph_send import send_email_for_user
+        from app.services.operational_safety import assert_live_email_send_allowed
+
+        if not om.is_real_mode():
+            return "skipped"
+        try:
+            assert_live_email_send_allowed(db, company_id=cid)
+        except HTTPException:
+            return "skipped"
+        skip = deliverable_email_skip_reason(to_addr)
+        if skip:
+            return "skipped"
+        ms_reply_id = resolve_microsoft_reply_message_id(
+            db, int(prospect.id), inbound_gmail_message_id
+        )
+        logger.info(
+            "[inbound_auto_reply] sending outlook prospect_id=%s campaign_id=%s to=%s "
+            "reply_anchor=%s",
+            prospect.id,
+            campaign.id,
+            to_addr,
+            (ms_reply_id or inbound_gmail_message_id)[:32],
+        )
+        try:
+            out = send_email_for_user(
+                db,
+                company_id=cid,
+                user_id=uid,
+                to_addr=to_addr,
+                subject=subject,
+                body=reply_body,
+                reply_to_message_id=ms_reply_id,
+            )
+            stamp = int(_utc_now().timestamp())
+            gid = f"ms-reply-{prospect.id}-{stamp}-{inbound_gmail_message_id[:20]}"
+            hist_text = (
+                f"{marker}\n[Outlook · respuesta automática Nexus]\nAsunto: {subject}\n\n{reply_body}"
+            )
+            db.add(
+                make_message(
+                    prospect_id=prospect.id,
+                    campaign_id=campaign.id,
+                    sender_type="ai",
+                    message=hist_text,
+                    channel="email",
+                    direction="outbound",
+                    gmail_message_id=gid,
+                )
+            )
+            followup_engine.record_ai_outbound(
+                db,
+                prospect,
+                campaign_calendar_link=campaign.calendar_link or "",
+                outbound_text=reply_body,
+                closes_inbound_review=True,
+            )
+            if prospect.status not in (
+                ProspectStatus.meeting_booked.value,
+                ProspectStatus.not_interested.value,
+            ):
+                prospect.status = ProspectStatus.replied.value
+            mseq._append_log(
+                campaign,
+                f"Nexus envió respuesta automática por Outlook · {prospect.name or prospect.email}",
+                kind="outbound",
+                channel="email",
+            )
+            record_auto_reply_receipt(
+                db,
+                company_id=cid,
+                campaign_id=int(campaign.id),
+                prospect_id=int(prospect.id),
+                inbound_gmail_message_id=inbound_gmail_message_id,
+                outcome="sent",
+            )
+            _maybe_schedule_followup(db, campaign, prospect, timing_soft=timing_soft)
+            del out  # envío real vía Graph
+            return "sent"
+        except Exception as exc:
+            logger.warning(
+                "[inbound_auto_reply] outlook threaded send fail prospect_id=%s: %s",
+                prospect.id,
+                exc,
+                exc_info=True,
+            )
+            if ms_reply_id:
+                try:
+                    send_email_for_user(
+                        db,
+                        company_id=cid,
+                        user_id=uid,
+                        to_addr=to_addr,
+                        subject=subject,
+                        body=reply_body,
+                        reply_to_message_id=None,
+                    )
+                    stamp = int(_utc_now().timestamp())
+                    gid = f"ms-reply-{prospect.id}-{stamp}-fallback"
+                    hist_text = (
+                        f"{marker}\n[Outlook · respuesta automática Nexus]\n"
+                        f"Asunto: {subject}\n\n{reply_body}"
+                    )
+                    db.add(
+                        make_message(
+                            prospect_id=prospect.id,
+                            campaign_id=campaign.id,
+                            sender_type="ai",
+                            message=hist_text,
+                            channel="email",
+                            direction="outbound",
+                            gmail_message_id=gid,
+                        )
+                    )
+                    followup_engine.record_ai_outbound(
+                        db,
+                        prospect,
+                        campaign_calendar_link=campaign.calendar_link or "",
+                        outbound_text=reply_body,
+                        closes_inbound_review=True,
+                    )
+                    if prospect.status not in (
+                        ProspectStatus.meeting_booked.value,
+                        ProspectStatus.not_interested.value,
+                    ):
+                        prospect.status = ProspectStatus.replied.value
+                    mseq._append_log(
+                        campaign,
+                        f"Nexus envió respuesta automática por Outlook · "
+                        f"{prospect.name or prospect.email}",
+                        kind="outbound",
+                        channel="email",
+                    )
+                    record_auto_reply_receipt(
+                        db,
+                        company_id=cid,
+                        campaign_id=int(campaign.id),
+                        prospect_id=int(prospect.id),
+                        inbound_gmail_message_id=inbound_gmail_message_id,
+                        outcome="sent",
+                    )
+                    _maybe_schedule_followup(db, campaign, prospect, timing_soft=timing_soft)
+                    return "sent"
+                except Exception as exc2:
+                    logger.exception(
+                        "[inbound_auto_reply] outlook fallback send fail prospect_id=%s: %s",
+                        prospect.id,
+                        exc2,
+                    )
+            delivery = "draft"
+
+    if delivery == "send" and mail_provider == "gmail":
         from app.services import outreach_metrics as om
         from app.services.operational_safety import assert_live_email_send_allowed
 
@@ -1250,6 +1729,83 @@ def _execute_delivery(
             logger.debug("finalize meeting after confirmation email send failed", exc_info=True)
         _maybe_schedule_followup(db, campaign, prospect, timing_soft=timing_soft)
         return "sent"
+
+    if mail_provider == "microsoft":
+        from app.services.microsoft_graph_send import create_draft_for_user as ms_create_draft
+
+        logger.info(
+            "[inbound_auto_reply] creating outlook draft prospect_id=%s campaign_id=%s to=%s",
+            prospect.id,
+            campaign.id,
+            to_addr,
+        )
+        draft_reply_id = resolve_microsoft_reply_message_id(
+            db, int(prospect.id), inbound_gmail_message_id
+        )
+        try:
+            ms_create_draft(
+                db,
+                company_id=cid,
+                user_id=uid,
+                to_addr=to_addr,
+                subject=subject,
+                body=reply_body,
+                reply_to_message_id=draft_reply_id,
+            )
+        except Exception:
+            ms_create_draft(
+                db,
+                company_id=cid,
+                user_id=uid,
+                to_addr=to_addr,
+                subject=subject,
+                body=reply_body,
+                reply_to_message_id=None,
+            )
+        hist_text = (
+            f"{marker}\n[Borrador Outlook · respuesta automática a inbound]\n"
+            f"Asunto: {subject}\n\n{reply_body}"
+        )
+        db.add(
+            make_message(
+                prospect_id=prospect.id,
+                campaign_id=campaign.id,
+                sender_type="system",
+                message=hist_text,
+                channel="email",
+                direction="outbound",
+            )
+        )
+        followup_engine.record_ai_outbound(
+            db,
+            prospect,
+            campaign_calendar_link=campaign.calendar_link or "",
+            outbound_text=reply_body,
+            closes_inbound_review=True,
+        )
+        if prospect.status in (
+            ProspectStatus.imported.value,
+            ProspectStatus.compatible.value,
+            ProspectStatus.contacted.value,
+        ):
+            prospect.status = ProspectStatus.replied.value
+        mseq._append_log(
+            campaign,
+            f"Borrador en Outlook (aún no llega al prospecto): enviá desde Borradores o reconectá M365 · "
+            f"Para: {to_addr} · {prospect.name or prospect.email}",
+            kind="info",
+            channel="email",
+        )
+        record_auto_reply_receipt(
+            db,
+            company_id=cid,
+            campaign_id=int(campaign.id),
+            prospect_id=int(prospect.id),
+            inbound_gmail_message_id=inbound_gmail_message_id,
+            outcome="draft",
+        )
+        _maybe_schedule_followup(db, campaign, prospect, timing_soft=timing_soft)
+        return "draft"
 
     logger.info(
         "[inbound_auto_reply] creating gmail draft prospect_id=%s campaign_id=%s to=%s",
@@ -1431,12 +1987,6 @@ def deliver_auto_reply_for_inbound(
         )
         return _skip("skipped", "IA pausada para prospecto")
 
-    from app.services.inbound_reply_limits import cap_skip_detail, sequence_ai_reply_cap_reached
-
-    capped, ai_count, ai_cap = sequence_ai_reply_cap_reached(db, prospect)
-    if capped:
-        return _skip("skipped_cap", cap_skip_detail(prospect, ai_count, ai_cap))
-
     if not campaign.seller_id:
         return _skip("skipped", "sin vendedor asignado")
 
@@ -1444,23 +1994,88 @@ def deliver_auto_reply_for_inbound(
     if inbound_row is None:
         return _skip("skipped_no_inbound")
 
+    from app.services.inbound_reply_limits import cap_skip_detail, sequence_ai_reply_cap_reached
+
+    body_for_cap = _extract_plain_body(inbound_plain, inbound_row)
+    capped, ai_count, ai_cap = sequence_ai_reply_cap_reached(db, prospect)
+    if capped and not _scheduling_inbound_exempt_from_ai_cap(body_for_cap):
+        return _skip("skipped_cap", cap_skip_detail(prospect, ai_count, ai_cap))
+
     if already_auto_replied(
         db,
         prospect.id,
         mid,
         executing_scheduled_task=force_immediate,
     ):
+        task = get_pending_send_task(db, prospect.id, mid)
+        if task is not None:
+            logger.info(
+                "[inbound_auto_reply] scheduled_duplicate prospect_id=%s inbound=%s task_id=%s",
+                prospect.id,
+                mid,
+                task.id,
+            )
+            return "scheduled_duplicate"
         logger.info(
             "[inbound_auto_reply] skipped_already prospect_id=%s inbound=%s force_immediate=%s",
             prospect.id,
             mid,
             force_immediate,
         )
-        task = get_pending_send_task(db, prospect.id, mid)
-        detail = "pendiente en cola" if task else "ya finalizado"
-        return _skip("skipped_already", detail)
+        return _skip("skipped_already", "ya finalizado")
 
-    to_addr = (prospect.email or "").strip()
+    mail_provider_early, uid_early = _resolve_inbound_mail_operator(
+        db,
+        company_id=int(campaign.company_id),
+        campaign=campaign,
+        prospect_id=int(prospect.id),
+    )
+    from app.services.meeting_scheduling_extras import outlook_inbound_booking_scope
+
+    _outlook_booking = (mail_provider_early or "").strip().lower() == "microsoft"
+    with outlook_inbound_booking_scope(enabled=_outlook_booking):
+        return _deliver_auto_reply_after_operator_resolved(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_gmail_message_id=inbound_gmail_message_id,
+            inbound_plain=inbound_plain,
+            force_immediate=force_immediate,
+            prior_prospect_status=prior_prospect_status,
+            mid=mid,
+            mail_provider_early=mail_provider_early,
+            uid_early=uid_early,
+            campaign_paused=campaign_paused,
+            _skip=_skip,
+        )
+
+
+def _deliver_auto_reply_after_operator_resolved(
+    db: Session,
+    *,
+    campaign: Campaign,
+    prospect: Prospect,
+    inbound_gmail_message_id: str,
+    inbound_plain: str | None,
+    force_immediate: bool,
+    prior_prospect_status: str | None,
+    mid: str,
+    mail_provider_early: str | None,
+    uid_early: int | None,
+    campaign_paused: bool,
+    _skip,
+) -> str:
+    if mail_provider_early and uid_early:
+        to_addr = resolve_auto_reply_to_address(
+            db,
+            company_id=int(campaign.company_id),
+            user_id=int(uid_early),
+            mail_provider=mail_provider_early,
+            inbound_message_id=mid,
+            prospect=prospect,
+        )
+    else:
+        to_addr = (prospect.email or "").strip()
     if not to_addr or "@" not in to_addr:
         return _skip("skipped", "email inválido")
 
@@ -1468,6 +2083,9 @@ def deliver_auto_reply_for_inbound(
     if allowed and "email" not in allowed:
         return _skip("skipped", "canal email no permitido en campaña")
 
+    inbound_row = _get_inbound_row(db, prospect.id, mid)
+    if inbound_row is None:
+        return _skip("skipped_no_inbound")
     body = _extract_plain_body(inbound_plain, inbound_row)
     if len(body) < 2:
         return _skip("skipped", "cuerpo inbound vacío")
@@ -1501,7 +2119,7 @@ def deliver_auto_reply_for_inbound(
             log_auto_reply_outcome_to_activity(campaign, prospect, mid, outcome)
         return outcome
 
-    history_rows = followup_engine._messages_desc(db, prospect.id)
+    history_rows = followup_engine._messages_desc(db, prospect.id, prospect=prospect)
     history_payload = followup_engine._payload(history_rows)
 
     sig = _classify_inbound(
@@ -1576,18 +2194,91 @@ def deliver_auto_reply_for_inbound(
         booking_priority = True
 
     # Nexus Brain: orquestador + especialistas (Research / Writer / Booker / Policy).
-    from app.services.nexus_brain import run_inbound_brain_turn
-
-    brain = run_inbound_brain_turn(
-        db,
-        campaign=campaign,
-        prospect=prospect,
-        inbound_text=body,
-        channel="email",
-        sig=sig,
-        reply_objective=reply_objective,
-        testing=False,
+    from app.services.inbound_turn_orchestrator import (
+        inbound_asks_for_available_hours,
+        resolve_inbound_scheduling_reply,
     )
+    from app.services.nexus_brain import run_inbound_brain_turn
+    from app.services.nexus_brain.contract import BrainTurnResult
+    from app.services.openai_service import inbound_text_needs_substantive_answer
+
+    pure_scheduling_ask = (
+        inbound_asks_for_available_hours(body)
+        and not inbound_text_needs_substantive_answer(body)
+        and not bool(sig.asks_concrete_questions)
+        and reply_objective not in ("rechazo",)
+    )
+    brain: BrainTurnResult | None = None
+    if pure_scheduling_ask:
+        sched = resolve_inbound_scheduling_reply(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_text=body,
+            reply_objective=reply_objective or "agendar",
+            sig=sig,
+            channel="email",
+        )
+        if sched.action in (
+            "offer_hours",
+            "alternatives",
+            "ask_slot",
+            "ask_email",
+            "calendar_link",
+        ) and (sched.reply_body or "").strip():
+            brain = BrainTurnResult(
+                action=sched.action,  # type: ignore[arg-type]
+                reply_body=str(sched.reply_body).strip(),
+                meeting_booking=sched.meeting_booking,
+                reply_objective=str(sched.reply_objective or "agendar"),
+                response_class=str(sched.response_class or "interesado"),
+                used_agent=False,
+                notes=f"scheduling_short_circuit|{sched.notes or ''}",
+                channel="email",
+            )
+    if brain is None:
+        brain = run_inbound_brain_turn(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_text=body,
+            channel="email",
+            sig=sig,
+            reply_objective=reply_objective,
+            testing=False,
+        )
+    if (
+        brain.action == "normal_reply"
+        and pure_scheduling_ask
+        and (brain.reply_body or "").strip()
+    ):
+        sched_fix = resolve_inbound_scheduling_reply(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_text=body,
+            reply_objective=reply_objective or "agendar",
+            sig=sig,
+            channel="email",
+        )
+        if sched_fix.action in (
+            "offer_hours",
+            "alternatives",
+            "ask_slot",
+            "ask_email",
+            "calendar_link",
+        ) and (sched_fix.reply_body or "").strip():
+            from dataclasses import replace
+
+            brain = replace(
+                brain,
+                action=sched_fix.action,  # type: ignore[arg-type]
+                reply_body=str(sched_fix.reply_body).strip(),
+                meeting_booking=sched_fix.meeting_booking,
+                reply_objective=str(sched_fix.reply_objective or "agendar"),
+                response_class=str(sched_fix.response_class or "interesado"),
+                notes=f"{brain.notes}|scheduling_override",
+            )
     record_ai_decision(
         db,
         company_id=campaign.company_id,
@@ -1615,9 +2306,40 @@ def deliver_auto_reply_for_inbound(
         return _skip("skipped", brain.skip_reason or "brain_escalate")
 
     subject = (brain.subject or "Re:").strip() or "Re:"
-    reply_body = (brain.reply_body or "").strip()
+    from app.services.meeting_slot_parser import sanitize_email_body_for_send
+
+    reply_body = sanitize_email_body_for_send(brain.reply_body or "")
     if not reply_body:
         return _skip("skipped", brain.skip_reason or "brain_empty_reply")
+
+    from app.services.meeting_booking import booking_has_verified_calendar_event
+
+    meeting_booking_early = brain.meeting_booking if isinstance(brain.meeting_booking, dict) else None
+    if brain.action == "booked" and not booking_has_verified_calendar_event(meeting_booking_early):
+        failed = (meeting_booking_early or {}).get("booking_failed_reply") or (
+            (meeting_booking_early or {}).get("alternatives_reply")
+        )
+        if failed:
+            reply_body = sanitize_email_body_for_send(str(failed))
+            from dataclasses import replace
+
+            brain = replace(
+                brain,
+                action="alternatives"
+                if (meeting_booking_early or {}).get("alternatives_reply")
+                else "booking_failed",
+                meeting_booking=meeting_booking_early,
+            )
+        else:
+            from app.services.outbound_text_normalize import strip_unverified_meeting_claims
+
+            reply_body = strip_unverified_meeting_claims(reply_body)
+            if not reply_body:
+                return _skip("skipped", "booked_without_calendar_event")
+            from dataclasses import replace
+
+            brain = replace(brain, action="normal_reply", meeting_booking=None)
+
     # Hard limit: sin Calendar real no se manda «quedamos / te enviaré el link / pitch post-confirm».
     if brain.action != "booked":
         from app.services.outbound_text_normalize import strip_unverified_meeting_claims
@@ -1655,8 +2377,9 @@ def deliver_auto_reply_for_inbound(
             booked_with_slot
             and inbound_text_needs_substantive_answer(norm_in or body)
         )
-    # Si Booker solo pidió slot pero hay pregunta concreta, regenerar respuesta sustantiva.
-    if brain.action == "ask_slot" and wants_side_answer:
+    substantive_inbound = inbound_text_needs_substantive_answer(norm_in or body)
+    # Si Booker solo pidió slot/mail pero el prospecto pidió info, regenerar respuesta sustantiva.
+    if brain.action in ("ask_slot", "ask_email") and (wants_side_answer or substantive_inbound):
         _, answer, _, _ = _generate_reply_content(
             db,
             campaign=campaign,
@@ -1774,8 +2497,19 @@ def deliver_auto_reply_for_inbound(
             channel="email",
         )
     booking_confirmed = bool(meeting_booking and meeting_booking.get("confirmation_reply"))
+    scheduling_auto_send_ok = pure_scheduling_ask or brain.action in (
+        "offer_hours",
+        "alternatives",
+        "ask_slot",
+        "ask_email",
+        "calendar_link",
+        "booked",
+        "booking_failed",
+    )
     force_draft = should_force_draft_only(sig, body) or not want_auto_send
     if booking_confirmed and want_auto_send:
+        force_draft = False
+    if want_auto_send and scheduling_auto_send_ok:
         force_draft = False
     hourly_cap = int(os.getenv("NEXUS_AUTO_SEND_HOURLY_CAP", "8"))
     at_hourly_cap = count_campaign_real_email_outbounds_last_hour(db, campaign.id) >= hourly_cap
@@ -1793,7 +2527,7 @@ def deliver_auto_reply_for_inbound(
         _auto_send_env_snapshot(),
     )
 
-    if at_hourly_cap and want_auto_send and not force_draft:
+    if at_hourly_cap and want_auto_send and not force_draft and not scheduling_auto_send_ok:
         mseq._append_log(
             campaign,
             f"Tope horario: borrador en lugar de envío automático · {prospect.name or prospect.email}",
@@ -1822,7 +2556,22 @@ def deliver_auto_reply_for_inbound(
         },
     )
 
-    if want_auto_send and not force_draft and not force_immediate and not at_hourly_cap:
+    cap_blocks_immediate = at_hourly_cap and not scheduling_auto_send_ok
+    if want_auto_send and not force_draft and not force_immediate and not cap_blocks_immediate:
+        # Sin delay configurado: enviar en el mismo tick (no depender del worker programado).
+        if _inbound_reply_delay_minutes(campaign) == 0:
+            return _execute_delivery(
+                db,
+                campaign=campaign,
+                prospect=prospect,
+                inbound_gmail_message_id=inbound_gmail_message_id,
+                subject=subject,
+                reply_body=reply_body,
+                delivery="send",
+                timing_soft=timing_soft,
+                is_meeting_confirmation=bool(booking_confirmed),
+            )
+
         # Conversación viva: no empujar al lunes por send window (el cold outbound sí lo respeta).
         # Si el prospecto responde un sábado, contestamos; el delay humano de campaña sigue valiendo.
         task_id = schedule_inbound_auto_send(
@@ -1887,6 +2636,88 @@ def deliver_auto_reply_for_inbound(
     return outcome
 
 
+def _has_outbound_auto_reply_for_inbound(db: Session, prospect_id: int, mid: str) -> bool:
+    markers = auto_reply_marker_variants(mid)
+    rows = db.scalars(
+        select(OutreachMessage)
+        .where(
+            OutreachMessage.prospect_id == int(prospect_id),
+            OutreachMessage.direction == "outbound",
+            OutreachMessage.channel == "email",
+        )
+        .order_by(OutreachMessage.id.desc())
+        .limit(48)
+    ).all()
+    return any(any(m in (row.message or "") for m in markers) for row in rows)
+
+
+def recover_stuck_inbound_auto_replies(db: Session, *, limit: int = 16) -> dict[str, Any]:
+    """Reintenta inbounds con receipt terminal erróneo y sin outbound de auto-respuesta."""
+    rows = db.scalars(
+        select(InboundAutoReplyReceipt)
+        .where(
+            InboundAutoReplyReceipt.outcome.in_(
+                ("skipped_already", "failed", "scheduled", "draft", "skipped_cap")
+            )
+        )
+        .order_by(InboundAutoReplyReceipt.updated_at.desc())
+        .limit(max(8, limit * 4))
+    ).all()
+    retried = sent = drafted = skipped = 0
+    for rec in rows:
+        if retried >= limit:
+            break
+        mid = _norm_gmail_mid(rec.inbound_gmail_message_id)
+        if not mid:
+            continue
+        prior_out = (rec.outcome or "").strip()
+        if prior_out == "sent":
+            continue
+        if prior_out == "skipped_cap":
+            prospect_row = db.get(Prospect, int(rec.prospect_id))
+            inbound_row = _get_inbound_row(db, int(rec.prospect_id), mid)
+            if prospect_row is None or inbound_row is None:
+                continue
+            body_rec = _extract_plain_body(None, inbound_row)
+            if not _scheduling_inbound_exempt_from_ai_cap(body_rec):
+                continue
+        # Borrador erróneo (p. ej. interés bajo forzó draft): la fila system lleva marker pero no llegó al prospecto.
+        if prior_out != "draft" and _has_outbound_auto_reply_for_inbound(
+            db, int(rec.prospect_id), mid
+        ):
+            continue
+        prospect = db.get(Prospect, int(rec.prospect_id))
+        campaign = db.get(Campaign, int(rec.campaign_id))
+        if prospect is None or campaign is None:
+            continue
+        if get_pending_send_task(db, int(prospect.id), mid) is not None:
+            continue
+        logger.info(
+            "[inbound_auto_reply] recover_stuck prospect_id=%s inbound=%s prior_outcome=%s",
+            prospect.id,
+            mid[:32],
+            prior_out,
+        )
+        rec.outcome = "failed"
+        db.flush()
+        retried += 1
+        out = deliver_auto_reply_for_inbound(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_gmail_message_id=mid,
+            force_immediate=True,
+        )
+        if out == "sent":
+            sent += 1
+        elif out == "draft":
+            drafted += 1
+        else:
+            skipped += 1
+            rec.outcome = f"recover_{(out or 'skipped')}"[:64]
+    return {"retried": retried, "sent": sent, "drafted": drafted, "skipped": skipped}
+
+
 def count_inbound_auto_reply_tasks(db: Session) -> dict[str, int]:
     """Conteos para debug del worker."""
     pending_all = int(
@@ -1921,11 +2752,16 @@ def count_inbound_auto_reply_tasks(db: Session) -> dict[str, int]:
 
 
 def process_due_inbound_auto_reply_tasks(
-    db: Session, *, channels: set[str] | None = None
+    db: Session,
+    *,
+    channels: set[str] | None = None,
+    campaign_id: int | None = None,
+    force_due: bool = False,
 ) -> dict[str, Any]:
     """Ejecuta envíos programados cuyo delay ya venció.
 
     `channels`: si se pasa, solo esos canales (el worker WA usa {'whatsapp'}).
+    `force_due`: sync manual — ejecutar pendientes aunque due_at sea futuro (horario laboral).
     """
     now = _utc_now()
     env = _auto_send_env_snapshot()
@@ -1939,7 +2775,7 @@ def process_due_inbound_auto_reply_tasks(
         counts,
     )
 
-    pending_rows = db.scalars(
+    stmt = (
         select(OutreachTask)
         .where(
             OutreachTask.task_kind == TASK_KIND_INBOUND_AUTO_REPLY,
@@ -1947,8 +2783,14 @@ def process_due_inbound_auto_reply_tasks(
         )
         .order_by(OutreachTask.due_at.asc())
         .limit(80)
-    ).all()
-    rows = [r for r in pending_rows if _task_is_due(r.due_at, now)][:40]
+    )
+    if campaign_id is not None:
+        stmt = stmt.where(OutreachTask.campaign_id == int(campaign_id))
+    pending_rows = db.scalars(stmt).all()
+    if force_due:
+        rows = list(pending_rows)[:40]
+    else:
+        rows = [r for r in pending_rows if _inbound_email_task_should_run(db, r, now)][:40]
 
     log(
         "[inbound_auto_reply] pending_tasks_found total_pending=%s due_now=%s future=%s",

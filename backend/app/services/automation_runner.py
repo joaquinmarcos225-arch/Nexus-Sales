@@ -27,8 +27,13 @@ from app.services.gmail_automation_flags import gmail_automation_enabled, log_gm
 from app.services.gmail_inbound_sync import sync_campaign_gmail_inbound
 from app.services.gmail_api_quota import GmailQuotaContext
 from app.services.google_calendar_sync import sync_calendar_events_for_seller
-from app.services.inbound_auto_reply import process_due_inbound_auto_reply_tasks
-from app.services.manual_sequence_kickoff import try_find_gmail_operator
+from app.services.inbound_auto_reply import (
+    inbound_auto_reply_enabled,
+    process_due_inbound_auto_reply_tasks,
+    recover_stuck_inbound_auto_replies,
+)
+from app.services.manual_sequence_kickoff import try_find_gmail_operator, try_find_outlook_operator
+from app.services.microsoft_inbound_sync import sync_campaign_microsoft_inbound
 from app.services.postergados_campaign import is_postergados_campaign, process_due_reactivation_tasks
 from app.services.real_initial_outreach import ensure_outreach_sequence_running, process_campaign_initial_outreach
 from app.models.user import User
@@ -169,20 +174,28 @@ def run_gmail_inbound_tick() -> dict[str, Any]:
         per_operator: list[dict[str, Any]] = []
 
         grouped: dict[tuple[int, int], list[tuple[Any, Any]]] = {}
+        outlook_only: list[tuple[Any, Any, Any]] = []
+        from app.services.manual_sequence_kickoff import try_find_microsoft_mail_operator
+
         for c in campaigns:
             preferred = db.get(User, int(c.seller_id)) if c.seller_id else None
             operator = try_find_gmail_operator(
                 db, company_id=int(c.company_id), preferred=preferred
             )
-            if operator is None:
+            if operator is not None:
+                key = (int(c.company_id), int(operator.id))
+                grouped.setdefault(key, []).append((c, operator))
+            ms_op = try_find_microsoft_mail_operator(
+                db, company_id=int(c.company_id), preferred=preferred
+            )
+            if ms_op is not None:
+                outlook_only.append((c, ms_op, preferred))
+            elif operator is None:
                 logger.info(
-                    "gmail inbound skip campaign=%s: no gmail in company (seller=%s)",
+                    "gmail inbound skip campaign=%s: no gmail/outlook in company (seller=%s)",
                     c.id,
                     c.seller_id,
                 )
-                continue
-            key = (int(c.company_id), int(operator.id))
-            grouped.setdefault(key, []).append((c, operator))
 
         for (company_id, operator_user_id), items in grouped.items():
             quota_ctx = GmailQuotaContext.for_tick()
@@ -251,6 +264,54 @@ def run_gmail_inbound_tick() -> dict[str, Any]:
                     **quota_ctx.public_stats(),
                 }
             )
+
+        for c, ms_op, _preferred in outlook_only:
+            try:
+                stats = sync_campaign_microsoft_inbound(
+                    db,
+                    company_id=int(c.company_id),
+                    user_id=int(ms_op.id),
+                    campaign_id=c.id,
+                    allow_company_outlook_operator=True,
+                )
+                db.commit()
+                imp = int(stats.get("imported") or 0)
+                imported_total += imp
+                threads_total += int(stats.get("threads_examined") or 0)
+                replies_total += int(stats.get("replies_detected") or 0)
+                matched_total += int(stats.get("prospects_matched") or 0)
+                per_campaign.append(
+                    {
+                        "campaign_id": c.id,
+                        "provider": "microsoft",
+                        "imported": imp,
+                        "replies_detected": stats.get("replies_detected"),
+                        "threads_examined": stats.get("threads_examined"),
+                        "prospects_matched": stats.get("prospects_matched"),
+                        "auto_drafts": stats.get("auto_drafts"),
+                        "auto_sent": stats.get("auto_sent"),
+                        "trace_tail": (stats.get("trace") or [])[-6:],
+                    }
+                )
+                for e in stats.get("errors") or []:
+                    if isinstance(e, str):
+                        errors.append(f"outlook campaign={c.id}: {e[:400]}")
+            except Exception as exc:
+                db.rollback()
+                errors.append(f"outlook campaign={c.id}: {type(exc).__name__}: {exc}"[:500])
+                logger.exception("microsoft inbound tick failed campaign_id=%s", c.id)
+
+        worker_meta: dict[str, Any] = {}
+        if inbound_auto_reply_enabled():
+            try:
+                worker_meta = process_due_inbound_auto_reply_tasks(db)
+                recover_meta = recover_stuck_inbound_auto_replies(db)
+                if int(recover_meta.get("retried") or 0) > 0:
+                    worker_meta = {**worker_meta, "recover": recover_meta}
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"inbound_auto_reply_worker: {type(exc).__name__}: {exc}"[:500])
+                logger.exception("inbound auto-reply worker after gmail/microsoft inbound tick")
+
         meta = {
             "campaigns_considered": len(campaigns),
             "campaign_ids": campaign_ids[:48],
@@ -260,14 +321,17 @@ def run_gmail_inbound_tick() -> dict[str, Any]:
             "prospects_matched": matched_total,
             "per_campaign": per_campaign[:24],
             "per_operator": per_operator[:12],
+            "inbound_auto_reply_worker": worker_meta,
             "errors": errors[:24],
             "finished_at": datetime.now(UTC).isoformat(),
         }
         logger.info(
-            "gmail inbound tick finished imported=%s replies_detected=%s campaigns=%s",
+            "gmail inbound tick finished imported=%s replies_detected=%s campaigns=%s "
+            "auto_reply_sent=%s",
             imported_total,
             replies_total,
             len(campaigns),
+            worker_meta.get("sent"),
         )
         finish_job_success(db, JOB_GMAIL_INBOUND, meta=meta)
         return meta
@@ -500,6 +564,9 @@ def run_inbound_auto_reply_tick() -> dict[str, Any]:
             logger.info("[inbound_auto_reply] tick skipped: job locked")
             return {"skipped": True, "reason": "locked"}
         meta = process_due_inbound_auto_reply_tasks(db)
+        recover_meta = recover_stuck_inbound_auto_replies(db)
+        if int(recover_meta.get("retried") or 0) > 0:
+            meta = {**meta, "recover": recover_meta}
         db.commit()
         meta["finished_at"] = datetime.now(UTC).isoformat()
         logger.info(

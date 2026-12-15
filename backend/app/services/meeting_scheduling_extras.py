@@ -44,6 +44,8 @@ _HOUR_RE = re.compile(
     r"\b(?:a\s+las|las|de\s+las)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:hs|hrs|h|am|pm)?\b"
     r"|"
     r"\b(\d{1,2})(?:[:.](\d{2}))?\s*(?:hs|hrs|h|am|pm)\b"
+    r"|"
+    r"\b(\d{1,2})[:.](\d{2})\b"
     r")"
     ,
     re.IGNORECASE,
@@ -109,6 +111,36 @@ def offered_slots(prospect: Any) -> list[datetime]:
     return out
 
 
+def _slots_from_alternative_times_in_text(plain: str, *, timezone: str) -> list[datetime]:
+    """«pero sí a las 12:30, 13:30, 12:00» sin día en cada hora → hoy si el mail dice hoy."""
+    from zoneinfo import ZoneInfo
+
+    from app.services.meeting_slot_parser import parse_meeting_slot
+
+    if not (plain or "").strip():
+        return []
+    low = fold_accents(plain.lower())
+    tz = ZoneInfo(timezone)
+    ctx = None
+    if re.search(r"\bmanana\b", low):
+        local = datetime.now(tz).replace(hour=12, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        ctx = local.astimezone(UTC)
+    elif re.search(r"\bhoy\b", low):
+        ctx = datetime.now(tz).replace(hour=12, minute=0, second=0, microsecond=0).astimezone(UTC)
+    seg = plain
+    alt_m = re.search(r"(?i)pero\s+s[ií]\s+a\s+las\s+(.+)", plain)
+    if alt_m:
+        seg = alt_m.group(1)
+    out: list[datetime] = []
+    for m in re.finditer(r"\b(\d{1,2})[:\.](\d{2})\s*(?:hs|hrs|h)?\b", seg, re.I):
+        day_word = "mañana" if re.search(r"\bmanana\b", low) else "hoy"
+        frag = f"{day_word} a las {int(m.group(1))}:{m.group(2)}"
+        s = parse_meeting_slot(frag, timezone=timezone, context_meeting_at=ctx)
+        if s is not None and s not in out:
+            out.append(s)
+    return out
+
+
 def recover_offered_slots_from_thread(
     db: Any,
     prospect: Any,
@@ -138,7 +170,7 @@ def recover_offered_slots_from_thread(
             .where(
                 OutreachMessage.prospect_id == int(pid),
                 OutreachMessage.direction == "outbound",
-                OutreachMessage.channel == "whatsapp",
+                OutreachMessage.channel.in_(("email", "whatsapp")),
             )
             .order_by(OutreachMessage.created_at.desc(), OutreachMessage.id.desc())
             .limit(12)
@@ -146,6 +178,12 @@ def recover_offered_slots_from_thread(
     except Exception:
         return []
     def _looks_like_offer(low: str) -> bool:
+        if "te sirve alguno" in low or "te sirve" in low and "?" in low:
+            return True
+        if "no tengo a las" in low and ("pero si" in low or "pero sí" in low or "pero si a" in low):
+            return True
+        if "ese horario" in low and "tengo:" in low:
+            return True
         if "te queda bien" in low or "llamada breve" in low:
             if " o " in low or " u " in low:
                 return True
@@ -190,7 +228,13 @@ def recover_offered_slots_from_thread(
         low = fold_accents(plain.lower())
         if not _looks_like_offer(low):
             continue
-        slots = parse_meeting_slots(plain, timezone=timezone)
+        slots: list[datetime] = []
+        if re.search(r"(?i)pero\s+s[ií]\s+a\s+las", plain):
+            slots = _slots_from_alternative_times_in_text(plain, timezone=timezone)
+        if not slots:
+            slots = parse_meeting_slots(plain, timezone=timezone)
+        if not slots:
+            slots = _slots_from_alternative_times_in_text(plain, timezone=timezone)
         for line in plain.splitlines():
             line = line.strip().lstrip("*-• ").strip()
             if not line:
@@ -247,8 +291,15 @@ def pick_offered_slot(text: str | None, offered: list[datetime], *, timezone: st
     asked_hour: int | None = None
     asked_minute = 0
     if hour_m:
-        raw_h = hour_m.group(1) or hour_m.group(3)
-        raw_m = hour_m.group(2) or hour_m.group(4)
+        raw_h = None
+        raw_m = None
+        for i in (1, 3, 5):
+            if hour_m.group(i) is not None:
+                raw_h = hour_m.group(i)
+                raw_m = hour_m.group(i + 1)
+                break
+        if raw_h is None:
+            return None
         asked_hour = int(raw_h)
         asked_minute = int(raw_m or 0)
         span = hour_m.group(0).lower()
@@ -274,6 +325,19 @@ def pick_offered_slot(text: str | None, offered: list[datetime], *, timezone: st
     if asked_hour is not None and not hits:
         return None
     return hits[0] if len(hits) == 1 else None
+
+
+def extract_email_from_inbound_reply(text: str | None) -> str | None:
+    """Mail que el prospecto escribió en la parte nueva — no firmas citadas del hilo."""
+    from app.services.meeting_slot_parser import strip_email_reply_quotes
+
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    stripped = (strip_email_reply_quotes(raw) or "").strip()
+    if not stripped:
+        return None
+    return extract_email(stripped)
 
 
 def extract_email(text: str | None) -> str | None:
@@ -309,6 +373,9 @@ def inbound_asks_reschedule(text: str | None) -> bool:
 
 _CHANNEL: ContextVar[str] = ContextVar("nexus_booking_channel", default="email")
 _SDR_COUNTRY: ContextVar[str] = ContextVar("nexus_sdr_country", default="")
+_OUTLOOK_INBOUND_BOOKING: ContextVar[bool] = ContextVar(
+    "nexus_outlook_inbound_booking", default=False
+)
 
 _CONFIRM_EMAIL_RE = re.compile(
     r"^\W*(?:si|sip|sii+|dale|ok|okey|okay|perfecto|correcto|exacto|genial|de\s+una|claro|joya|barbaro|"
@@ -335,6 +402,20 @@ def current_booking_channel() -> str:
 
 def chat_channel_active() -> bool:
     return current_booking_channel() != "email"
+
+
+@contextmanager
+def outlook_inbound_booking_scope(*, enabled: bool) -> Iterator[None]:
+    """True solo en auto-reply de mail inbound vía Microsoft Graph (no Gmail/WA/LI)."""
+    token = _OUTLOOK_INBOUND_BOOKING.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _OUTLOOK_INBOUND_BOOKING.reset(token)
+
+
+def outlook_inbound_booking_active() -> bool:
+    return bool(_OUTLOOK_INBOUND_BOOKING.get())
 
 
 def current_sdr_country() -> str:
@@ -798,16 +879,17 @@ def build_invite_sent_reply(
     first = _first_name(prospect_name)
     when = _format_slot_for_confirmation(slot, timezone)
     link = (meet_link or "").strip()
+    invite_line = build_invite_email_line(email, meet_link=link)
     if via_chat and link:
         return _localize(
             f"Listo {first}, te agendé para {when}.\n\n"
-            f"Te mandé la invitación a {email} (con Meet).\n\n"
+            f"{invite_line}\n\n"
             f"Link por acá:\n{link}\n\n"
             f"Gracias {first}, nos vemos ahí."
         )
     return _localize(
         f"Listo {first}, te agendé para {when}.\n\n"
-        f"Te mandé la invitación a {email} (con Meet).\n\n"
+        f"{invite_line}\n\n"
         f"Gracias {first}, nos vemos ahí."
     )
 
@@ -832,12 +914,23 @@ def build_meet_link_only_reply(
     )
 
 
-def build_invite_email_line(email: str | None) -> str:
+def build_invite_email_line(email: str | None, *, meet_link: str | None = None) -> str:
     """Aviso de invite enviado. Sin preguntar por el mail: ese chat ya se cierra."""
     em = (email or "").strip()
     if not em:
         return ""
-    return f"Te mandé la invitación a {em} (con Meet)."
+    link = (meet_link or "").lower()
+    if "teams.microsoft.com" in link:
+        return (
+            f"Te mandé la invitación a {em} por correo (Teams). "
+            f"Aceptala en Gmail para que figure en tu agenda."
+        )
+    if "meet.google.com" in link:
+        return f"Te mandé la invitación a {em} (con Meet)."
+    return (
+        f"Te mandé la invitación a {em} por correo. "
+        f"Aceptala para que figure en tu agenda."
+    )
 
 
 def build_email_updated_reply(*, prospect_name: str | None, email: str, resent: bool) -> str:

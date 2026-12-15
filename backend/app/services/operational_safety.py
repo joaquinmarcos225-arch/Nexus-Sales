@@ -70,6 +70,24 @@ def sequence_gmail_sent_prefix(day: int) -> str:
     return f"[Gmail enviado · secuencia Día {int(day)}]"
 
 
+def sequence_outlook_sent_prefix(day: int) -> str:
+    return f"[Outlook enviado · secuencia Día {int(day)}]"
+
+
+INITIAL_OUTREACH_GMAIL_PREFIX = "[Gmail · primer contacto automático Nexus]"
+
+
+def outbound_email_sent_message_filter():
+    """Historial que cuenta como envío real (no borradores ni simulación)."""
+    from sqlalchemy import or_
+
+    return or_(
+        OutreachMessage.message.startswith("[Gmail enviado · secuencia Día"),
+        OutreachMessage.message.startswith("[Outlook enviado · secuencia Día"),
+        OutreachMessage.message.startswith(INITIAL_OUTREACH_GMAIL_PREFIX),
+    )
+
+
 def find_confirmed_sequence_gmail_message(
     db: Session,
     *,
@@ -99,6 +117,71 @@ def find_confirmed_sequence_gmail_message(
     return row
 
 
+def find_confirmed_sequence_email_send(
+    db: Session,
+    *,
+    prospect_id: int,
+    campaign_id: int,
+    day: int,
+) -> OutreachMessage | None:
+    """Toque de secuencia (Gmail u Outlook) ya enviado — no borrador."""
+    from sqlalchemy import or_
+
+    prefixes = (sequence_gmail_sent_prefix(int(day)), sequence_outlook_sent_prefix(int(day)))
+    try:
+        row = db.scalars(
+            select(OutreachMessage)
+            .where(
+                OutreachMessage.prospect_id == int(prospect_id),
+                OutreachMessage.campaign_id == int(campaign_id),
+                OutreachMessage.direction == "outbound",
+                OutreachMessage.channel == "email",
+                OutreachMessage.gmail_message_id.isnot(None),
+                OutreachMessage.gmail_message_id != "",
+                or_(*[OutreachMessage.message.startswith(p) for p in prefixes]),
+            )
+            .order_by(OutreachMessage.id.desc())
+        ).first()
+    except Exception:  # noqa: BLE001
+        return None
+    if row is None or not confirmed_gmail_id(getattr(row, "gmail_message_id", None)):
+        return None
+    return row
+
+
+def find_confirmed_day1_sequence_or_blast_email(
+    db: Session,
+    *,
+    prospect_id: int,
+    campaign_id: int,
+) -> OutreachMessage | None:
+    """Día 1 de secuencia o blast inicial — evita doble primer mail."""
+    row = find_confirmed_sequence_email_send(
+        db, prospect_id=prospect_id, campaign_id=campaign_id, day=1
+    )
+    if row is not None:
+        return row
+    try:
+        row = db.scalars(
+            select(OutreachMessage)
+            .where(
+                OutreachMessage.prospect_id == int(prospect_id),
+                OutreachMessage.campaign_id == int(campaign_id),
+                OutreachMessage.direction == "outbound",
+                OutreachMessage.channel == "email",
+                OutreachMessage.gmail_message_id.isnot(None),
+                OutreachMessage.gmail_message_id != "",
+                OutreachMessage.message.startswith(INITIAL_OUTREACH_GMAIL_PREFIX),
+            )
+            .order_by(OutreachMessage.id.desc())
+        ).first()
+    except Exception:  # noqa: BLE001
+        return None
+    if row is None or not confirmed_gmail_id(getattr(row, "gmail_message_id", None)):
+        return None
+    return row
+
+
 def prospect_has_confirmed_gmail_outbound(db: Session, prospect_id: int) -> bool:
     n = db.scalar(
         select(func.count(OutreachMessage.id)).where(
@@ -107,6 +190,7 @@ def prospect_has_confirmed_gmail_outbound(db: Session, prospect_id: int) -> bool
             OutreachMessage.channel == "email",
             OutreachMessage.gmail_message_id.isnot(None),
             OutreachMessage.gmail_message_id != "",
+            outbound_email_sent_message_filter(),
         )
     )
     return int(n or 0) > 0

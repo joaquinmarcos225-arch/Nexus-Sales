@@ -33,10 +33,36 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _kickoff_failure_detail(exc: BaseException) -> str:
+    if isinstance(exc, HTTPException):
+        d = exc.detail
+        if isinstance(d, str):
+            return d.strip()
+        if isinstance(d, dict):
+            parts = [
+                str(d.get(k) or "").strip()
+                for k in ("message", "summary", "detail", "error")
+            ]
+            joined = " — ".join(p for p in parts if p)
+            if joined:
+                return joined
+        return str(d).strip()
+    return str(exc).strip()
+
+
 def _humanize_kickoff_failure(detail: str) -> str:
     """Mensaje corto para la UI/actividad: nunca jerga de compose/crédito."""
     raw = (detail or "").strip()
     low = raw.lower()
+    if "openai" in low and ("fallback" in low or "rate limit" in low or "modo fallback" in low):
+        return "OpenAI no generó el mensaje real todavía. Esperá 30 s y volvé a iniciar la secuencia."
+    if "fallback test" in low:
+        return "El mensaje quedó en modo prueba (FALLBACK TEST). Reintentá en unos segundos."
+    if "nexus ya agendó una reunión" in low or "reunión con este prospecto" in low:
+        return (
+            "Este contacto ya tiene reunión agendada en Nexus. "
+            "Usá otro prospecto o quitá la reunión si era una prueba."
+        )
     if "asunto" in low or "cuerpo" in low or "compose" in low:
         return "No se pudo armar el primer mensaje. Reintentá en un momento."
     if (
@@ -48,6 +74,25 @@ def _humanize_kickoff_failure(detail: str) -> str:
         )
     ):
         return "Google está desconectado. Conectalo de nuevo en Integraciones."
+    if "graph.microsoft.com" in low and ("401" in low or "403" in low or "unauthorized" in low):
+        return (
+            "Microsoft rechazó el envío de mail (sesión vencida o sin permiso). "
+            "Desconectá y volvé a conectar Microsoft 365 en Integraciones."
+        )
+    if "mail.send" in low or "rechazó el envío" in low:
+        return (
+            "Microsoft no puede mandar mail con esta sesión. "
+            "Reconectá Microsoft 365 en Integraciones (permiso enviar correo)."
+        )
+    if (
+        "microsoft" in low
+        or "outlook" in low
+        or "office 365" in low
+        or "m365" in low
+    ) and ("conect" in low or "no está" in low or "365" in low):
+        return "Microsoft 365 (Outlook) no está conectado. Conectalo en Integraciones."
+    if "no hay gmail ni microsoft" in low:
+        return "Conectá Gmail o Microsoft 365 en Integraciones para enviar el mail de la secuencia."
     if "whatsapp" in low and ("sesión" in low or "meow" in low or "conect" in low):
         return "WhatsApp no está conectado. Escaneá el QR e intentá de nuevo."
     if "mismo número conectado" in low or "no el tuyo" in low:
@@ -64,7 +109,12 @@ def _humanize_kickoff_failure(detail: str) -> str:
         " No se descontó el crédito.",
     ):
         raw = raw.replace(prefix, "").strip()
-    if len(raw) > 160:
+    if len(raw) > 220:
+        head = raw.split("\n", 1)[0].strip()
+        if len(head) > 220:
+            head = head[:217].rstrip() + "…"
+        if head:
+            return head
         return "No se pudo iniciar la secuencia. Revisá el contacto e intentá de nuevo."
     return raw or "No se pudo iniciar la secuencia. Reintentá en un momento."
 
@@ -109,6 +159,59 @@ def _user_has_gmail(db: Session, *, company_id: int, user_id: int) -> bool:
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+def _user_has_microsoft_mail(db: Session, *, company_id: int, user_id: int) -> bool:
+    from app.services.microsoft_mail_connection import user_has_microsoft_mail_connection
+
+    return user_has_microsoft_mail_connection(db, company_id=company_id, user_id=user_id)
+
+
+def try_find_microsoft_mail_operator(
+    db: Session, *, company_id: int, preferred: User | None = None
+) -> User | None:
+    """Usuario con Microsoft 365 / Outlook mail conectado."""
+    candidates: list[User] = []
+    if preferred is not None and preferred.company_id == company_id:
+        candidates.append(preferred)
+    others = db.scalars(
+        select(User).where(User.company_id == company_id, User.is_active.is_(True))
+    ).all()
+    for u in others:
+        if preferred is None or u.id != preferred.id:
+            candidates.append(u)
+    for u in candidates:
+        if _user_has_microsoft_mail(db, company_id=company_id, user_id=u.id):
+            return u
+    return None
+
+
+def try_find_outlook_operator(
+    db: Session, *, company_id: int, preferred: User | None = None
+) -> User | None:
+    """Usuario Outlook para inbound/sync: solo si no hay Gmail válido (Gmail-first)."""
+    if try_find_gmail_operator(db, company_id=company_id, preferred=preferred) is not None:
+        return None
+    return try_find_microsoft_mail_operator(db, company_id=company_id, preferred=preferred)
+
+
+def find_sequence_mail_operator(
+    db: Session, *, company_id: int, preferred: User | None = None
+) -> User:
+    """Operador para toques email: Gmail si hay; si no, Microsoft 365."""
+    found = try_find_gmail_operator(db, company_id=company_id, preferred=preferred)
+    if found is not None:
+        return found
+    ms = try_find_microsoft_mail_operator(db, company_id=company_id, preferred=preferred)
+    if ms is not None:
+        return ms
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "No hay Gmail ni Microsoft 365 conectados para enviar mail. "
+            "Conectá Google o Outlook en Integraciones."
+        ),
+    )
 
 
 def try_find_gmail_operator(
@@ -570,7 +673,7 @@ def kickoff_individual_sequence_for_prospect(
     if individual and actor.company_id == company_id and actor.is_active:
         operator = actor
     elif first_ready_ch == "email":
-        operator = find_gmail_operator(db, company_id=company_id, preferred=actor)
+        operator = find_sequence_mail_operator(db, company_id=company_id, preferred=actor)
     else:
         operator = find_sequence_operator(db, company_id=company_id, preferred=actor)
 
@@ -740,7 +843,7 @@ def kickoff_individual_sequence_for_prospect(
         try:
             result = _run_touch(day_i, channel_override=channel_override)
         except HTTPException as exc:
-            detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+            detail = _kickoff_failure_detail(exc)
             ch = (channel_override or "").strip().lower() or "canal"
             logger.warning(
                 "individual kickoff touch failed prospect=%s day=%s channel=%s: %s",
@@ -806,7 +909,7 @@ def kickoff_individual_sequence_for_prospect(
             # Falló ese canal: en individual seguimos buscando; no cortar el kickoff.
             if not individual:
                 break
-        if delivered_day is None and individual and not waiting_calendar:
+        if delivered_day is None and not waiting_calendar:
             fallback_day = int(planned_days[0]) if planned_days else 1
             for ch in channel_priority:
                 if not seq._channel_ready(prospect, ch):
@@ -830,7 +933,7 @@ def kickoff_individual_sequence_for_prospect(
                 if _try_touch(fallback_day, channel_override=ch):
                     break
     except HTTPException as exc:
-        detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        detail = _kickoff_failure_detail(exc)
         logger.warning("individual kickoff day1 failed prospect=%s: %s", prospect.id, detail[:300])
         if delivered_day is None:
             refunded = _undo_failed_individual_start(
@@ -870,7 +973,14 @@ def kickoff_individual_sequence_for_prospect(
     day1_channel = str((day1_result or {}).get("channel") or "").strip().lower()
     if day1_result and delivered_day is not None:
         if day1_result.get("gmail_sent"):
-            notes.append("Email: enviado ahora por Gmail. La secuencia sigue sola.")
+            if day1_result.get("already_sent"):
+                notes.append(
+                    "Email: ya estaba registrado como enviado; no se reenvió en este arranque."
+                )
+            elif str(day1_result.get("mail_provider") or "").lower() == "microsoft":
+                notes.append("Email: enviado por Outlook. La secuencia sigue sola.")
+            else:
+                notes.append("Email: enviado ahora por Gmail. La secuencia sigue sola.")
         elif day1_result.get("linkedin_assisted"):
             notes.append("LinkedIn: en cola (verificando conexión o listo para enviar).")
         elif day1_result.get("whatsapp_assisted"):

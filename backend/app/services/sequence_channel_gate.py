@@ -182,21 +182,35 @@ def seller_channel_block(
             "status": status,
         }
 
-    # email
-    try:
-        from app.services.gmail_drafts import get_valid_gmail_connection
+    # email — Gmail (histórico) u Outlook / Microsoft 365
+    from app.services.campaign_activation import seller_has_sequence_mail
 
-        get_valid_gmail_connection(db, company_id=company_id, user_id=seller_id)
+    if seller_has_sequence_mail(db, company_id, seller_id):
+        try:
+            from app.services.gmail_drafts import get_valid_gmail_connection
+
+            get_valid_gmail_connection(db, company_id=company_id, user_id=seller_id)
+            return None
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from app.services.microsoft_mail_connection import get_valid_microsoft_mail_connection
+
+            get_valid_microsoft_mail_connection(db, company_id=company_id, user_id=seller_id)
+            return None
+        except Exception:  # noqa: BLE001
+            pass
+        # Fila «conectada» en Integraciones (Outlook sin depender de refresh en este tick).
         return None
-    except Exception:  # noqa: BLE001
-        # Mensaje para la UI: práctico, sin jerga OAuth (invalid_grant, etc.).
-        return {
-            "channel": "email",
-            "code": "gmail_disconnected",
-            "error": "Google está desconectado. Conectalo de nuevo en Integraciones.",
-            "action": "reconnect_gmail",
-            "status": IntegrationStatus.error.value,
-        }
+    return {
+        "channel": "email",
+        "code": "gmail_disconnected",
+        "error": (
+            "No hay correo conectado. Conectá Google o Microsoft 365 en Integraciones."
+        ),
+        "action": "reconnect_gmail",
+        "status": IntegrationStatus.error.value,
+    }
 
 
 def _humanize_integration_block_error(*, channel: str, code: str, error: str) -> str:
@@ -205,9 +219,15 @@ def _humanize_integration_block_error(*, channel: str, code: str, error: str) ->
     cd = (code or "").strip().lower()
     low = (error or "").lower()
     if (
-        ch == "email"
-        or cd == "gmail_disconnected"
-        or "invalid_grant" in low
+        cd == "gmail_disconnected"
+        or ch == "email"
+        or "microsoft 365" in low
+        or "google o microsoft" in low
+        or "no hay correo conectado" in low
+    ):
+        return "No hay correo conectado. Conectá Google o Microsoft 365 en Integraciones."
+    if (
+        "invalid_grant" in low
         or ("google" in low and ("revoc" in low or "desconect" in low or "conect" in low))
         or ("gmail" in low and ("conect" in low or "token" in low or "oauth" in low))
     ):

@@ -22,6 +22,7 @@ def health() -> dict[str, str | bool]:
     real_mode = cfg["real_mode"]
     prod_ready = bool(real_mode and skip_demo and jwt_ok)
     from app.services import google_oauth as goauth
+    from app.services import microsoft_oauth as moauth
 
     return {
         "status": "ok" if prod_ready or not real_mode else "degraded",
@@ -29,6 +30,7 @@ def health() -> dict[str, str | bool]:
         # Marcador para confirmar que el worker carga código reciente (cola LinkedIn).
         "linkedin_queue_rev": "2026-12-10-reconcile-commit",
         "google_oauth_configured": goauth.oauth_is_configured(),
+        "microsoft_oauth_configured": moauth.oauth_is_configured(),
         "prod_ready": prod_ready,
         "jwt_secret_configured": jwt_ok,
         "demo_seed_disabled": skip_demo,

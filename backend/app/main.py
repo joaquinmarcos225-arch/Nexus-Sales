@@ -45,6 +45,7 @@ from app.routes.teams import router as teams_router
 from app.routes.users import router as users_router
 from app.routes.connections import router as connections_router
 from app.routes.auth_google import router as auth_google_router
+from app.routes.auth_microsoft import router as auth_microsoft_router
 from app.routes.gmail import router as gmail_router
 from app.routes.google_calendar import router as google_calendar_router
 from app.routes.onboarding import router as onboarding_router
@@ -235,6 +236,7 @@ app.include_router(teams_router)
 app.include_router(prospect_ownership_router)
 app.include_router(prospect_sequence_router)
 app.include_router(auth_google_router)
+app.include_router(auth_microsoft_router)
 app.include_router(gmail_router)
 app.include_router(google_calendar_router)
 app.include_router(connections_router)

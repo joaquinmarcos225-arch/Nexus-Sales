@@ -7,9 +7,12 @@ import {
   disconnectUserProvider,
   fetchGoogleIntegrationVerify,
   fetchGoogleOAuthStartUrl,
+  fetchMicrosoftIntegrationVerify,
+  fetchMicrosoftOAuthStartUrl,
   fetchUserConnections,
 } from '../utils/api.js'
 import { GoogleConnectPanel } from '../components/integrations/GoogleConnectPanel.jsx'
+import { MicrosoftConnectPanel } from '../components/integrations/MicrosoftConnectPanel.jsx'
 import { WhatsAppConnectPanel } from '../components/integrations/WhatsAppConnectPanel.jsx'
 
 function resolveEffectiveStatus(cardRow, verifyRow, { verifying = false } = {}) {
@@ -37,12 +40,14 @@ export default function IntegracionesPage() {
   const userId = user?.user_id ?? user?.id ?? null
   const [cards, setCards] = useState([])
   const [verify, setVerify] = useState(null)
+  const [msVerify, setMsVerify] = useState(null)
   const [loadingCards, setLoadingCards] = useState(false)
   const [verifying, setVerifying] = useState(false)
   const [error, setError] = useState(null)
   const [oauthBanner, setOauthBanner] = useState(null)
   const [runDeepVerifyAfterOAuth, setRunDeepVerifyAfterOAuth] = useState(false)
   const [googleBusy, setGoogleBusy] = useState(false)
+  const [microsoftBusy, setMicrosoftBusy] = useState(false)
 
   useEffect(() => {
     const ok = searchParams.get('google')
@@ -65,6 +70,28 @@ export default function IntegracionesPage() {
       })
       const next = new URLSearchParams(searchParams)
       next.delete('google_error')
+      next.delete('msg')
+      setSearchParams(next, { replace: true })
+    }
+    const msOk = searchParams.get('microsoft')
+    const msErr = searchParams.get('microsoft_error')
+    if (msOk === 'connected') {
+      setOauthBanner({
+        type: 'ok',
+        text: 'Microsoft 365 quedó vinculado correctamente.',
+      })
+      setRunDeepVerifyAfterOAuth(true)
+      const next = new URLSearchParams(searchParams)
+      next.delete('microsoft')
+      setSearchParams(next, { replace: true })
+    } else if (msErr) {
+      const decoded = msg ? decodeURIComponent(msg) : ''
+      setOauthBanner({
+        type: 'err',
+        text: `OAuth Microsoft: ${msErr}${decoded ? ` — ${decoded}` : ''}`,
+      })
+      const next = new URLSearchParams(searchParams)
+      next.delete('microsoft_error')
       next.delete('msg')
       setSearchParams(next, { replace: true })
     }
@@ -97,11 +124,16 @@ export default function IntegracionesPage() {
       }
       setVerifying(true)
       try {
-        const googleRes = await fetchGoogleIntegrationVerify(companyId, userId, { deep })
+        const [googleRes, microsoftRes] = await Promise.all([
+          fetchGoogleIntegrationVerify(companyId, userId, { deep }),
+          fetchMicrosoftIntegrationVerify(companyId, userId, { deep }).catch(() => null),
+        ])
         setVerify(googleRes)
+        setMsVerify(microsoftRes)
         if (deep) await refreshCards()
       } catch (e) {
         setVerify(null)
+        setMsVerify(null)
         setError(e instanceof Error ? e.message : String(e))
       } finally {
         setVerifying(false)
@@ -166,6 +198,38 @@ export default function IntegracionesPage() {
 
   const googleAccount = gmailVerify?.external_email || calVerify?.external_email || gmailRow?.external_email || calRow?.external_email
 
+  const msMailRow = byProvider.get('microsoft_mail')
+  const msCalRow = byProvider.get('microsoft_calendar')
+  const msMailVerify = msVerify?.microsoft_mail
+  const msCalVerify = msVerify?.microsoft_calendar
+  const msCalEffective =
+    verifying && !msCalVerify && String(msCalRow?.status || '').toLowerCase() === 'connected'
+      ? 'pending'
+      : resolveEffectiveStatus(msCalRow, msCalVerify, { verifying })
+  const msMailEffective =
+    verifying && !msMailVerify && String(msMailRow?.status || '').toLowerCase() === 'connected'
+      ? 'pending'
+      : resolveEffectiveStatus(msMailRow, msMailVerify, { verifying })
+  const microsoftNeedsReconnect =
+    msMailEffective === 'reconnect_required' ||
+    msCalEffective === 'reconnect_required' ||
+    msMailEffective === 'error' ||
+    msCalEffective === 'error' ||
+    Boolean(msMailVerify?.requires_reconnect) ||
+    Boolean(msCalVerify?.requires_reconnect)
+  const microsoftConnected =
+    !microsoftNeedsReconnect &&
+    msMailEffective !== 'not_connected' &&
+    msCalEffective !== 'not_connected' &&
+    msMailEffective !== 'error' &&
+    msCalEffective !== 'error'
+  const microsoftAccount =
+    msMailVerify?.external_email ||
+    msCalVerify?.external_email ||
+    msMailRow?.external_email ||
+    msCalRow?.external_email
+  const microsoftOAuthConfigured = msVerify?.oauth_configured !== false
+
   async function handleReconnectGoogle() {
     if (!companyId || userId == null || googleBusy) return
     setGoogleBusy(true)
@@ -178,6 +242,38 @@ export default function IntegracionesPage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
       setGoogleBusy(false)
+    }
+  }
+
+  async function handleReconnectMicrosoft() {
+    if (!companyId || userId == null || microsoftBusy) return
+    setMicrosoftBusy(true)
+    setError(null)
+    try {
+      const res = await fetchMicrosoftOAuthStartUrl(companyId, userId)
+      const url = res?.authorization_url
+      if (!url) throw new Error('No se obtuvo la URL de Microsoft.')
+      window.location.assign(url)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setMicrosoftBusy(false)
+    }
+  }
+
+  async function handleDisconnectMicrosoft() {
+    if (!companyId || userId == null || microsoftBusy) return
+    if (!window.confirm('¿Desconectar Microsoft 365 (Outlook y Calendar) de este usuario?')) return
+    setMicrosoftBusy(true)
+    setError(null)
+    try {
+      const data = await disconnectUserProvider(companyId, userId, 'microsoft_mail')
+      setCards(Array.isArray(data) ? data : [])
+      setMsVerify(null)
+      setOauthBanner({ type: 'ok', text: 'Microsoft 365 quedó desconectado.' })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setMicrosoftBusy(false)
     }
   }
 
@@ -227,6 +323,16 @@ export default function IntegracionesPage() {
             verifying={verifying}
             onConnect={handleReconnectGoogle}
             onDisconnect={handleDisconnectGoogle}
+          />
+          <MicrosoftConnectPanel
+            connected={microsoftConnected}
+            needsReconnect={microsoftNeedsReconnect}
+            account={microsoftAccount}
+            busy={microsoftBusy}
+            verifying={verifying}
+            oauthConfigured={microsoftOAuthConfigured}
+            onConnect={handleReconnectMicrosoft}
+            onDisconnect={handleDisconnectMicrosoft}
           />
           <div className="lg:col-span-2">
             <WhatsAppConnectPanel companyId={companyId} userId={userId} />

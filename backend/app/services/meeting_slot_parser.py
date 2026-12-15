@@ -29,6 +29,10 @@ _REPLY_QUOTE_MARKERS = (
     r"\n\s*-{2,}\s*(?:original message|mensaje original|forwarded message|mensaje reenviado)",
     r"\n\s*_{3,}\s*",
     r"\n\s*from:\s*.+\n\s*(?:sent|date):",
+    # Outlook / una sola línea tras HTML colapsado
+    r"(?i)\s+from:\s*.+?\bsent:\s*",
+    r"(?i)\s+from:\s*.+?\bdate:\s*",
+    r"(?i)-----+\s*original message",
 )
 
 
@@ -52,6 +56,25 @@ def strip_email_reply_quotes(text: str | None) -> str:
             break
         lines.append(line)
     return "\n".join(lines).strip()
+
+
+def sanitize_email_body_for_send(text: str | None) -> str:
+    """Solo el texto nuestro: sin citas ni cabeceras From/Sent al enviar auto-reply."""
+    t = strip_email_reply_quotes(text) or (text or "").strip()
+    if not t:
+        return ""
+    for pat in (
+        r"(?i)\s+from:\s*.+\bsent:\s*",
+        r"(?i)\n\s*from:\s*",
+        r"(?i)\n\s*de:\s*",
+        r"(?i)\n\s*sent:\s*",
+        r"(?i)\n\s*-----+\s*original message",
+        r"(?i)\n\s*_{3,}\s*",
+    ):
+        m = re.search(pat, t)
+        if m and m.start() > 0:
+            t = t[: m.start()].strip()
+    return t.strip()
 
 
 _WEEKDAYS = {

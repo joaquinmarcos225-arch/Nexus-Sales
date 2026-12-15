@@ -140,34 +140,23 @@ def deliver_sequence_email_touch_via_gmail(
     if _campaign_wants_auto_send(campaign):
         from app.services.operational_safety import (
             assert_live_email_send_allowed,
-            find_confirmed_sequence_gmail_message,
+            find_confirmed_day1_sequence_or_blast_email,
+            find_confirmed_sequence_email_send,
         )
 
         assert_live_email_send_allowed(db, company_id=cid)
         if isinstance(getattr(prospect, "id", None), int) and isinstance(getattr(campaign, "id", None), int):
-            existing = find_confirmed_sequence_gmail_message(
-                db, prospect_id=int(prospect.id), campaign_id=int(campaign.id), day=int(day)
-            )
-            # Día 1: también cuenta el blast «primer contacto automático Nexus»
-            # (otro prefijo de historial) para no mandar dos veces el primer toque.
-            if existing is None and int(day) == 1:
-                from app.services.operational_safety import prospect_has_confirmed_gmail_outbound
-                from app.models.outreach import OutreachMessage
-                from sqlalchemy import select
-
-                if prospect_has_confirmed_gmail_outbound(db, int(prospect.id)):
-                    existing = db.scalars(
-                        select(OutreachMessage)
-                        .where(
-                            OutreachMessage.prospect_id == int(prospect.id),
-                            OutreachMessage.campaign_id == int(campaign.id),
-                            OutreachMessage.direction == "outbound",
-                            OutreachMessage.channel == "email",
-                            OutreachMessage.gmail_message_id.isnot(None),
-                            OutreachMessage.gmail_message_id != "",
-                        )
-                        .order_by(OutreachMessage.id.desc())
-                    ).first()
+            if int(day) == 1:
+                existing = find_confirmed_day1_sequence_or_blast_email(
+                    db, prospect_id=int(prospect.id), campaign_id=int(campaign.id)
+                )
+            else:
+                existing = find_confirmed_sequence_email_send(
+                    db,
+                    prospect_id=int(prospect.id),
+                    campaign_id=int(campaign.id),
+                    day=int(day),
+                )
             if existing is not None:
                 gid = (existing.gmail_message_id or "").strip()
                 return {
@@ -178,6 +167,7 @@ def deliver_sequence_email_touch_via_gmail(
                     "gmail_web_link": f"https://mail.google.com/mail/u/0/#all/{gid}" if gid else None,
                     "sent": True,
                     "already_sent": True,
+                    "mail_provider": "gmail",
                 }
     sender_id: int | None = None
     row = None
@@ -309,4 +299,5 @@ def deliver_sequence_email_touch_via_gmail(
         "thread_id": tid,
         "gmail_web_link": web_link,
         "sent": auto_send,
+        "mail_provider": "gmail",
     }

@@ -70,7 +70,7 @@ def main() -> None:
             if (block.get("channel") or "").lower() != "whatsapp":
                 continue
             clear_campaign_integration_block(
-                db, camp, note="clear false WA disconnect (recipient≠session)"
+                camp, channel="whatsapp", note="clear false WA disconnect (recipient≠session)"
             )
             cleared += 1
             print(f"cleared block campaign={camp.id} name={getattr(camp, 'name', '')}")

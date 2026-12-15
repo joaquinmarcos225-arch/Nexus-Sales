@@ -494,6 +494,68 @@ def test_sequence_gmail_day1_skips_if_initial_blast_already_sent(
     mock_send.assert_not_called()
 
 
+@patch("app.services.daily_send_limits.can_send", return_value=True)
+@patch("app.services.daily_send_limits.email_address_bounced", return_value=False)
+@patch("app.services.sequence_touch_gmail.send_email_for_user")
+@patch("app.services.sequence_touch_gmail.get_valid_gmail_connection")
+@patch("app.services.sequence_touch_gmail.om.is_real_mode", return_value=True)
+def test_sequence_gmail_day1_still_sends_after_draft_only_log(
+    _real, mock_conn, mock_send, _bounced, _can, monkeypatch
+):
+    """Un borrador previo no debe marcarse como 'enviado' ni saltear el auto-send."""
+    from app.models.outreach import OutreachMessage
+    from app.models.user import User
+    from app.services.operational_safety import prospect_has_confirmed_gmail_outbound
+    from app.services.sequence_touch_gmail import deliver_sequence_email_touch_via_gmail
+    from tests.test_explorar import _campaign, _prospect, _session, _setup
+
+    monkeypatch.setenv("NEXUS_AUTO_SEND_ENABLED", "1")
+    mock_conn.return_value = ("token", SimpleNamespace(external_email="sdr@test.com"))
+    mock_send.return_value = {
+        "gmail_message_id": "gm-real",
+        "thread_id": "th1",
+        "gmail_web_link": "https://mail.google.com/",
+    }
+    db = _session()
+    cid, uid = _setup(db)
+    user = db.get(User, uid)
+    camp = _campaign(db, cid, uid, prospect_count=1)
+    camp.outreach_email_mode = "auto_send"
+    p = _prospect(
+        db,
+        camp,
+        name="Joaquin Fernandez",
+        email="fernandezjoaquinjose@gmail.com",
+        owner_user_id=uid,
+    )
+    db.add(
+        OutreachMessage(
+            prospect_id=p.id,
+            campaign_id=camp.id,
+            sender_type="system",
+            message="[Borrador Gmail · secuencia Día 1]\nAsunto: Hola\n\nCuerpo",
+            channel="email",
+            direction="outbound",
+            gmail_message_id="draft-only-id",
+        )
+    )
+    db.commit()
+    assert prospect_has_confirmed_gmail_outbound(db, p.id) is False
+
+    out = deliver_sequence_email_touch_via_gmail(
+        db,
+        user=user,
+        campaign=camp,
+        prospect=p,
+        day=1,
+        subject="Hola",
+        body="Cuerpo real",
+    )
+    assert out.get("already_sent") is not True
+    assert out["sent"] is True
+    mock_send.assert_called_once()
+
+
 def test_initial_outreach_skips_when_sequence_already_claimed(monkeypatch):
     from app.services.real_initial_outreach import deliver_initial_outreach_via_gmail
 

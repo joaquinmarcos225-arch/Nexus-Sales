@@ -1,0 +1,257 @@
+"""Entrega Outlook / Microsoft Graph para toques de email de secuencia."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from app.models.campaign import Campaign
+from app.models.enums import OutreachEmailMode
+from app.models.prospect import Prospect
+from app.models.user import User
+from app.services import outreach_metrics as om
+from app.services.email_deliverability import deliverable_email_skip_reason, is_real_deliverable_email
+from app.services.microsoft_graph_send import create_draft_for_user, send_email_for_user
+from app.services.microsoft_mail_connection import get_valid_microsoft_mail_connection
+from app.services.outreach_simulation import make_message
+from app.services.sequence_touch_gmail import sequence_email_touch_uses_gmail
+
+logger = logging.getLogger(__name__)
+
+
+def _campaign_wants_auto_send(campaign: Campaign) -> bool:
+    from app.services.operational_safety import auto_send_operations_allowed
+
+    mode = (getattr(campaign, "outreach_email_mode", None) or OutreachEmailMode.draft_only.value).strip()
+    return mode == OutreachEmailMode.auto_send.value and auto_send_operations_allowed()
+
+
+def deliver_sequence_email_touch_via_microsoft(
+    db: Session,
+    *,
+    user: User,
+    campaign: Campaign,
+    prospect: Prospect,
+    day: int,
+    subject: str,
+    body: str,
+) -> dict[str, Any]:
+    if not sequence_email_touch_uses_gmail(day=day, channel="email"):
+        raise HTTPException(status_code=400, detail="Este toque no está configurado para email real.")
+
+    from app.core.permissions import is_company_admin
+
+    seller_id = int(campaign.seller_id or 0)
+    if seller_id <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="La campaña no tiene vendedor asignado. Asigná un SDR antes de enviar.",
+        )
+
+    actor_is_seller = int(user.id) == seller_id
+    actor_is_owner_admin = is_company_admin(user.role) and prospect.owner_user_id == user.id
+    if not actor_is_seller and not actor_is_owner_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Solo el vendedor asignado a la campaña puede enviar el email de la secuencia.",
+        )
+
+    gmail_candidates: list[int] = []
+    for uid in (int(user.id), seller_id):
+        if uid > 0 and uid not in gmail_candidates:
+            gmail_candidates.append(uid)
+
+    from app.services import daily_send_limits as dsl
+
+    to_addr = (prospect.email or "").strip()
+    if not to_addr or "@" not in to_addr:
+        raise HTTPException(status_code=400, detail="El prospecto no tiene email válido.")
+    skip_reason = deliverable_email_skip_reason(to_addr)
+    if skip_reason:
+        raise HTTPException(status_code=400, detail=f"No se puede enviar a este email: {skip_reason}")
+    if not is_real_deliverable_email(to_addr):
+        raise HTTPException(
+            status_code=400,
+            detail="El email del prospecto no es entregable (dominio demo o interno bloqueado).",
+        )
+
+    subj = (subject or "").strip()
+    text = (body or "").strip()
+    if not subj or not text:
+        company = (getattr(prospect, "company_name", None) or "").strip()
+        first = (getattr(prospect, "name", None) or "").strip().split()
+        greet = first[0] if first else ""
+        prod = ""
+        try:
+            prod_obj = getattr(campaign, "product", None)
+            prod = (getattr(prod_obj, "name", None) or "").strip() if prod_obj else ""
+        except Exception:
+            prod = ""
+        if not subj:
+            subj = (
+                f"Una idea para {company}"
+                if company
+                else (f"{prod}: ¿hablamos 15 minutos?" if prod else "¿Tenés 15 minutos esta semana?")
+            )
+        if not text:
+            hello = f"Hola {greet}," if greet else "Hola,"
+            pitch = prod or "nuestra solución"
+            text = (
+                f"{hello}\n\n"
+                f"Te escribo por {pitch}. "
+                f"¿Te viene bien una charla corta esta semana?\n\n"
+                f"Saludos"
+            )
+        logger.warning(
+            "sequence email empty compose patched (microsoft) prospect_id=%s day=%s",
+            getattr(prospect, "id", None),
+            day,
+        )
+
+    cid = int(campaign.company_id)
+    if _campaign_wants_auto_send(campaign):
+        from app.services.operational_safety import (
+            assert_live_email_send_allowed,
+            find_confirmed_day1_sequence_or_blast_email,
+            find_confirmed_sequence_email_send,
+        )
+
+        assert_live_email_send_allowed(db, company_id=cid)
+        if isinstance(getattr(prospect, "id", None), int) and isinstance(getattr(campaign, "id", None), int):
+            if int(day) == 1:
+                existing = find_confirmed_day1_sequence_or_blast_email(
+                    db, prospect_id=int(prospect.id), campaign_id=int(campaign.id)
+                )
+            else:
+                existing = find_confirmed_sequence_email_send(
+                    db,
+                    prospect_id=int(prospect.id),
+                    campaign_id=int(campaign.id),
+                    day=int(day),
+                )
+            if existing is not None:
+                gid = (existing.gmail_message_id or "").strip()
+                return {
+                    "message_id": existing.id,
+                    "gmail_draft_id": None,
+                    "gmail_message_id": gid,
+                    "thread_id": None,
+                    "gmail_web_link": None,
+                    "sent": True,
+                    "already_sent": True,
+                    "mail_provider": "microsoft",
+                }
+
+    sender_id: int | None = None
+    row = None
+    last_exc: Exception | None = None
+    for candidate in gmail_candidates:
+        try:
+            _, row = get_valid_microsoft_mail_connection(db, company_id=cid, user_id=candidate)
+            sender_id = candidate
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            continue
+    if sender_id is None or row is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Microsoft 365 (Outlook) no está conectado. Conectalo en Integraciones.",
+        ) from last_exc
+
+    if dsl.email_address_bounced(db, to_addr):
+        raise HTTPException(
+            status_code=400,
+            detail="Este email rebotó antes (la dirección no existe). No lo volvemos a intentar.",
+        )
+    if not dsl.can_send(db, sender_id, dsl.KIND_EMAIL):
+        cap = int(dsl.email_cap_today(db, sender_id)["cap"])
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Límite de emails alcanzado ({cap} en 24 h para esta casilla). "
+                "Se retoma cuando se libere cupo."
+            ),
+        )
+
+    auto_send = _campaign_wants_auto_send(campaign)
+    from_addr = (row.external_email or "").strip()
+    draft_id = None
+    gid = None
+    web_link = None
+
+    try:
+        if auto_send:
+            if not from_addr:
+                raise HTTPException(status_code=400, detail="Outlook conectado sin email de remitente.")
+            out = send_email_for_user(
+                db,
+                company_id=cid,
+                user_id=sender_id,
+                to_addr=to_addr,
+                subject=subj,
+                body=text,
+            )
+            gid = f"ms-{uuid.uuid4().hex[:24]}"
+            web_link = out.get("outlook_web_link")
+            hist_prefix = f"[Outlook enviado · secuencia Día {day}]"
+            log_event = "sequence_touch_microsoft_sent"
+        else:
+            out = create_draft_for_user(
+                db,
+                company_id=cid,
+                user_id=sender_id,
+                to_addr=to_addr,
+                subject=subj,
+                body=text,
+            )
+            draft_id = (out.get("draft_id") or "").strip() or None
+            gid = (out.get("message_id") or draft_id or "").strip() or None
+            web_link = out.get("gmail_web_link")
+            hist_prefix = f"[Borrador Outlook · secuencia Día {day}]"
+            log_event = "sequence_touch_microsoft_draft"
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    hist_text = f"{hist_prefix}\nAsunto: {subj}\n\n{text}"
+    msg = make_message(
+        prospect_id=prospect.id,
+        campaign_id=campaign.id,
+        sender_type="system",
+        message=hist_text,
+        channel="email",
+        direction="outbound",
+        gmail_message_id=gid,
+    )
+    db.add(msg)
+    db.flush()
+    if auto_send and gid:
+        db.commit()
+        db.refresh(msg)
+        db.refresh(prospect)
+
+    logger.info(
+        "%s prospect_id=%s day=%s draft_id=%s message_id=%s",
+        log_event,
+        prospect.id,
+        day,
+        (draft_id or "")[:20],
+        (gid or "")[:20],
+    )
+    return {
+        "message_id": msg.id,
+        "gmail_draft_id": draft_id,
+        "gmail_message_id": gid,
+        "thread_id": None,
+        "gmail_web_link": web_link,
+        "sent": auto_send,
+        "mail_provider": "microsoft",
+    }

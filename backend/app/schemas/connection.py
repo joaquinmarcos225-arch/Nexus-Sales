@@ -47,6 +47,18 @@ class GoogleIntegrationVerifyRead(BaseModel):
     google_calendar: GoogleCalendarVerifyRead
 
 
+class MicrosoftCalendarVerifyRead(IntegrationProviderVerifyRead):
+    can_read_availability: bool = False
+    can_create_events: bool = False
+    create_event_verified: bool = False
+
+
+class MicrosoftIntegrationVerifyRead(BaseModel):
+    oauth_configured: bool = True
+    microsoft_mail: IntegrationProviderVerifyRead
+    microsoft_calendar: MicrosoftCalendarVerifyRead
+
+
 class WhatsAppIntegrationVerifyRead(BaseModel):
     configured: bool = False
     api_reachable: bool = False

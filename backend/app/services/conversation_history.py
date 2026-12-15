@@ -7,6 +7,7 @@ sin notas internas de Nexus y sin el mail citado debajo de cada respuesta.
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from typing import Any, Sequence
 
 from sqlalchemy import select
@@ -110,17 +111,54 @@ def digest_from_payload(payload: Sequence[dict[str, str]], *, limit: int = 18) -
     return "\n".join(lines) if lines else "(vacío)"
 
 
+def active_sequence_started_at(prospect: Any) -> datetime | None:
+    started = getattr(prospect, "sequence_started_at", None)
+    if started is None:
+        return None
+    if isinstance(started, datetime) and started.tzinfo is None:
+        return started.replace(tzinfo=UTC)
+    return started
+
+
 def load_conversation(
-    db: Session, prospect_id: int, *, channel: str | None = None
+    db: Session,
+    prospect_id: int,
+    *,
+    channel: str | None = None,
+    since: datetime | None = None,
 ) -> list[OutreachMessage]:
     """Solo mensajes de *este* prospecto. channel=whatsapp aísla el hilo WA (como Gmail)."""
     stmt = select(OutreachMessage).where(OutreachMessage.prospect_id == int(prospect_id))
     if channel:
         stmt = stmt.where(OutreachMessage.channel == channel.strip().lower())
+    if since is not None:
+        stmt = stmt.where(OutreachMessage.created_at >= since)
     return list(
         db.scalars(stmt.order_by(OutreachMessage.created_at.asc(), OutreachMessage.id.asc())).all()
     )
 
 
-def conversation_digest(db: Session, prospect_id: int, *, limit: int = 18) -> str:
-    return digest_from_payload(conversation_payload(load_conversation(db, prospect_id)), limit=limit)
+def load_conversation_for_active_sequence(
+    db: Session,
+    prospect: Any,
+    *,
+    channel: str | None = None,
+) -> list[OutreachMessage]:
+    """Historial de la secuencia en curso (no hilos viejos al reiniciar outreach)."""
+    since = active_sequence_started_at(prospect)
+    return load_conversation(db, int(prospect.id), channel=channel, since=since)
+
+
+def conversation_digest(
+    db: Session,
+    prospect_id: int,
+    *,
+    limit: int = 18,
+    prospect: Any | None = None,
+    channel: str | None = None,
+) -> str:
+    if prospect is not None:
+        msgs = load_conversation_for_active_sequence(db, prospect, channel=channel)
+    else:
+        msgs = load_conversation(db, prospect_id, channel=channel)
+    return digest_from_payload(conversation_payload(msgs), limit=limit)

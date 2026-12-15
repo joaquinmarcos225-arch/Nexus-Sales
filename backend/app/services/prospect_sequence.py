@@ -2870,10 +2870,8 @@ def execute_sequence_touch(
         raise
 
     from app.services import outreach_metrics as om
-    from app.services.sequence_touch_gmail import (
-        deliver_sequence_email_touch_via_gmail,
-        sequence_email_touch_uses_gmail,
-    )
+    from app.services.sequence_email_delivery import deliver_sequence_email_touch
+    from app.services.sequence_touch_gmail import sequence_email_touch_uses_gmail
 
     message_body = content["message_body"]
     if had_linkedin_mention:
@@ -2902,7 +2900,7 @@ def execute_sequence_touch(
 
     gmail_delivery: dict[str, Any] | None = None
     if sequence_email_touch_uses_gmail(day=day, channel=step.channel):
-        gmail_delivery = deliver_sequence_email_touch_via_gmail(
+        gmail_delivery = deliver_sequence_email_touch(
             db,
             user=user,
             campaign=campaign,
@@ -2915,15 +2913,17 @@ def execute_sequence_touch(
     whatsapp_delivery: dict[str, Any] | None = None
     linkedin_assisted = False
     whatsapp_assisted = False
-    gmail_assisted = False  # borrador Gmail pendiente de envío manual
-    gmail_sent_now = False  # auto_send: ya salió por Gmail API
+    gmail_assisted = False  # borrador de mail pendiente de envío manual
+    gmail_sent_now = False  # auto_send: ya salió por API (Gmail u Outlook)
+    mail_provider: str | None = None
     msg = None
     try:
         if gmail_delivery is not None:
             msg_id = int(gmail_delivery["message_id"])
             msg = db.get(OutreachMessage, msg_id)
             if msg is None:
-                raise RuntimeError("No se encontró el mensaje outbound tras crear borrador Gmail")
+                raise RuntimeError("No se encontró el mensaje outbound tras entregar email de secuencia")
+            mail_provider = (gmail_delivery.get("mail_provider") or "gmail").strip().lower()
             if gmail_delivery.get("sent"):
                 gmail_sent_now = True
             else:
@@ -3242,8 +3242,9 @@ def execute_sequence_touch(
         }
 
     if gmail_assisted:
+        mail_label = "Outlook" if mail_provider == "microsoft" else "Gmail"
         touch_message = (
-            f"Día {day} — borrador creado en Gmail para {(prospect.email or '').strip()}. "
+            f"Día {day} — borrador creado en {mail_label} para {(prospect.email or '').strip()}. "
             "Revisá Borradores, enviá manualmente y marcá como enviado en Nexus."
         )
         return {
@@ -3266,7 +3267,14 @@ def execute_sequence_touch(
     sent_label = "FALLBACK TEST" if content.get("fallback_test") else TOUCH_STATUS_LABELS[TOUCH_ENVIADO]
     if gmail_sent_now:
         to_email = (prospect.email or "").strip()
-        touch_message = f"Día {day} — email enviado por Gmail a {to_email}."
+        mail_label = "Outlook" if mail_provider == "microsoft" else "Gmail"
+        if (gmail_delivery or {}).get("already_sent"):
+            touch_message = (
+                f"Día {day} — ya había un email de secuencia registrado como enviado; "
+                f"no se volvió a mandar a {to_email}."
+            )
+        else:
+            touch_message = f"Día {day} — email enviado por {mail_label} a {to_email}."
     elif whatsapp_delivery is not None:
         phone = (prospect.whatsapp or prospect.phone or "").strip()
         if whatsapp_delivery.get("whatsapp_dry_run"):
@@ -3293,6 +3301,8 @@ def execute_sequence_touch(
         "gmail_draft_created": False,
         "gmail_message_id": (gmail_delivery or {}).get("gmail_message_id") if gmail_sent_now else None,
         "gmail_web_link": (gmail_delivery or {}).get("gmail_web_link") if gmail_sent_now else None,
+        "mail_provider": mail_provider,
+        "already_sent": bool((gmail_delivery or {}).get("already_sent")),
         "whatsapp_sent": whatsapp_delivery is not None,
         "whatsapp_dry_run": bool((whatsapp_delivery or {}).get("whatsapp_dry_run")),
         "whatsapp_message_id": (whatsapp_delivery or {}).get("whatsapp_message_id"),

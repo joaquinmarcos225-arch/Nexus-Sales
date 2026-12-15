@@ -185,6 +185,29 @@ def _first_name(name: str | None) -> str:
     return raw.split()[0] if raw else "ahí"
 
 
+def _is_plausible_calendar_event_id(event_id: str | None) -> bool:
+    eid = (event_id or "").strip()
+    if len(eid) < 12:
+        return False
+    for prefix in ("testing-meeting-", "ms-reply-", "ms-sent", "reply-sent"):
+        if eid.startswith(prefix):
+            return False
+    if eid in {"sent", "ms-sent", "reply-sent", "draft"}:
+        return False
+    return True
+
+
+def booking_has_verified_calendar_event(booking: dict[str, Any] | None) -> bool:
+    """True solo si hay evento real (Google u Outlook) — no Meeting fantasma ni copy."""
+    if not booking or not booking.get("calendar_created"):
+        return False
+    eid = (
+        booking.get("google_calendar_event_id")
+        or booking.get("microsoft_calendar_event_id")
+    )
+    return _is_plausible_calendar_event_id(str(eid) if eid else None)
+
+
 def build_meeting_confirmation_reply(
     *,
     prospect_name: str | None,
@@ -208,15 +231,18 @@ def build_meeting_confirmation_reply(
         ]
     from app.services.meeting_scheduling_extras import build_invite_email_line
 
-    email_line = build_invite_email_line(attendee_email)
     meet = (meet_link or "").strip()
     if meet and "meet.google.com" not in meet.lower() and "calendar.google.com" in meet.lower():
         meet = ""
     link = (meet or html_link or "").strip()
+    email_line = build_invite_email_line(attendee_email, meet_link=meet or link)
     if email_line:
         lines.append(email_line)
         if meet:
-            lines.append(f"Meet: {meet}")
+            if "teams.microsoft.com" in meet.lower():
+                lines.append(f"Link de Teams: {meet}")
+            else:
+                lines.append(f"Meet: {meet}")
     elif link:
         lines.append(f"Entrá con este link:\n{link}")
     else:
@@ -341,6 +367,47 @@ def build_meeting_not_created_reply(
     )
 
 
+def _ensure_booking_event_live(
+    db: Session,
+    *,
+    company_id: int,
+    calendar_user_id: int,
+    booking: dict[str, Any],
+    attendee_email: str | None,
+) -> dict[str, Any]:
+    if not booking_has_verified_calendar_event(booking):
+        return booking
+    eid = (
+        booking.get("google_calendar_event_id")
+        or booking.get("microsoft_calendar_event_id")
+    )
+    from app.services.seller_calendar_events import verify_seller_calendar_event
+
+    guest = (attendee_email or "").strip() or None
+    if not verify_seller_calendar_event(
+        db,
+        company_id=int(company_id),
+        seller_user_id=int(calendar_user_id),
+        event_id=str(eid),
+        attendee_email=guest,
+    ):
+        logger.warning(
+            "booking_event_live_verify_failed event_id=%s guest=%s meeting_id=%s",
+            str(eid)[:32],
+            bool(guest),
+            booking.get("meeting_id"),
+        )
+        out = dict(booking)
+        out["calendar_created"] = False
+        out["google_calendar_event_id"] = None
+        out["microsoft_calendar_event_id"] = None
+        out["calendar_error"] = (
+            "No pude verificar el evento en Calendar o falta el invitado en la invitación."
+        )
+        return out
+    return booking
+
+
 def _attach_booking_reply(
     booking: dict[str, Any],
     *,
@@ -350,13 +417,34 @@ def _attach_booking_reply(
     calendar_link: str | None,
     is_reschedule: bool = False,
     attendee_email: str | None = None,
+    db: Session | None = None,
+    company_id: int | None = None,
+    calendar_user_id: int | None = None,
 ) -> dict[str, Any]:
     """Solo confirma agendamiento si hay evento Calendar real (event_id)."""
+    if db is not None and company_id and calendar_user_id:
+        booking = _ensure_booking_event_live(
+            db,
+            company_id=int(company_id),
+            calendar_user_id=int(calendar_user_id),
+            booking=booking,
+            attendee_email=attendee_email,
+        )
     booking.pop("confirmation_reply", None)
     booking.pop("booking_failed_reply", None)
     booking.pop("requires_calendar_reconnect", None)
     booking.pop("operator_alert", None)
-    if booking.get("calendar_created") and booking.get("google_calendar_event_id"):
+    if booking.get("reused_existing") and booking_has_verified_calendar_event(booking):
+        dur = max(15, min(int(booking.get("duration_minutes") or 30), 240))
+        booking["confirmation_reply"] = build_context_recall_confirmation_reply(
+            prospect_name=prospect_name,
+            scheduled_for=scheduled_for,
+            duration_minutes=dur,
+            html_link=(booking.get("google_calendar_html_link") or "").strip() or None,
+            timezone=timezone,
+        )
+        return booking
+    if booking_has_verified_calendar_event(booking):
         booking["confirmation_reply"] = build_meeting_confirmation_reply(
             prospect_name=prospect_name,
             scheduled_for=scheduled_for,
@@ -445,7 +533,7 @@ def find_real_alternative_slots(
     Alternativas reales vía freeBusy: mismo día primero; si no hay, otros días.
     Nunca inventa huecos: si Calendar falla, lista vacía.
     """
-    from app.services.google_calendar_availability import find_available_slots
+    from app.services.seller_calendar_slots import find_available_slots
 
     tz = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
     hours_text = getattr(campaign, "available_hours", None)
@@ -525,11 +613,29 @@ def build_calendar_link_reply(
 
 def resolve_campaign_calendar_user_id(db: Session, campaign: Campaign) -> int | None:
     """
-    Usuario con Google Calendar OAuth válido para la campaña.
+    Usuario con agenda conectada (Google Calendar u Outlook / M365).
     Preferí el seller; si no tiene Calendar, usá otro de la empresa con token válido.
     """
     from app.models.user import User
     from app.services.gmail_drafts import get_valid_google_calendar_connection
+    from app.services.manual_sequence_kickoff import (
+        try_find_gmail_operator,
+        try_find_microsoft_mail_operator,
+    )
+    from app.services.microsoft_mail_connection import user_has_microsoft_mail_connection
+
+    preferred = None
+    if campaign.seller_id:
+        preferred = db.get(User, int(campaign.seller_id))
+    # Mismo usuario que manda mail Outlook: si no hay Gmail operador, la agenda es la suya.
+    if try_find_gmail_operator(db, company_id=int(campaign.company_id), preferred=preferred) is None:
+        ms_op = try_find_microsoft_mail_operator(
+            db, company_id=int(campaign.company_id), preferred=preferred
+        )
+        if ms_op is not None and user_has_microsoft_mail_connection(
+            db, company_id=int(campaign.company_id), user_id=int(ms_op.id)
+        ):
+            return int(ms_op.id)
 
     def _has_calendar(uid: int) -> bool:
         try:
@@ -540,7 +646,11 @@ def resolve_campaign_calendar_user_id(db: Session, campaign: Campaign) -> int | 
             )
             return True
         except Exception:
-            return False
+            return user_has_microsoft_mail_connection(
+                db,
+                company_id=int(campaign.company_id),
+                user_id=int(uid),
+            )
 
     if campaign.seller_id and _has_calendar(int(campaign.seller_id)):
         return int(campaign.seller_id)
@@ -627,9 +737,9 @@ def _cancel_superseded_meetings(
             continue
         if row.google_calendar_event_id and seller_id:
             try:
-                from app.services.google_calendar_create import delete_calendar_event
+                from app.services.seller_calendar_events import delete_seller_calendar_event
 
-                delete_calendar_event(
+                delete_seller_calendar_event(
                     db,
                     company_id=campaign.company_id,
                     seller_user_id=int(seller_id),
@@ -735,58 +845,48 @@ def book_prospect_meeting(
                 Meeting.meeting_status != MeetingStatus.canceled.value,
             )
         ).all():
-            if (
-                existing.scheduled_for
-                and existing.google_calendar_event_id
-                and _slot_matches_meeting(existing.scheduled_for, anchor)
+            if existing.scheduled_for and _slot_matches_meeting(
+                existing.scheduled_for, anchor
             ):
                 slot_iso = (
                     existing.scheduled_for
                     if existing.scheduled_for.tzinfo
                     else existing.scheduled_for.replace(tzinfo=UTC)
                 ).isoformat()
+                eid = (existing.google_calendar_event_id or "").strip() or None
                 return {
                     "meeting_id": existing.id,
                     "scheduled_for": slot_iso,
-                    "google_calendar_event_id": existing.google_calendar_event_id,
+                    "google_calendar_event_id": eid,
                     "google_calendar_html_link": existing.google_calendar_html_link,
                     "meet_link": existing.google_calendar_html_link,
-                    "calendar_created": True,
+                    "calendar_created": bool(eid),
                     "calendar_error": None,
                     "creation_method": existing.creation_method or creation_method,
                     "created_by_user_id": existing.created_by_user_id or seller_id,
                     "reused_existing": True,
+                    "duration_minutes": int(existing.duration_minutes or duration),
                     "commercial_state": prospect.commercial_state,
                     "commercial_state_label": pcs.commercial_state_label(
                         prospect.commercial_state
                     ),
                 }
 
-    # Cancelar TODAS las activas antes de crear (incluye mismo slot sin evento vivo).
-    _cancel_superseded_meetings(
-        db,
-        campaign=campaign,
-        prospect=prospect,
-        keep_slot=None,
-        seller_id=int(seller_id) if seller_id else None,
-    )
-    db.flush()
-
-    if (
-        check_availability
-        and create_google_event
+    must_verify_busy = (
+        create_google_event
         and seller_id
         and scheduled_for is not None
         and not testing
-    ):
+    )
+    if must_verify_busy:
         from app.services.available_hours import slot_within_available_hours
-        from app.services.google_calendar_availability import (
-            fetch_busy_intervals,
-            slot_is_free,
-        )
+        from app.services.google_calendar_availability import slot_is_free
+        from app.services.seller_calendar_busy import fetch_busy_intervals
 
         hours_text = getattr(campaign, "available_hours", None)
-        if not slot_within_available_hours(anchor, timezone=tz, available_hours=hours_text):
+        if check_availability and not slot_within_available_hours(
+            anchor, timezone=tz, available_hours=hours_text
+        ):
             alts = find_real_alternative_slots(
                 db,
                 campaign=campaign,
@@ -812,36 +912,80 @@ def book_prospect_meeting(
                 "creation_method": creation_method,
                 "created_by_user_id": seller_id,
             }
-        try:
-            from zoneinfo import ZoneInfo as _ZoneInfo
+        if must_verify_busy:
+            try:
+                from zoneinfo import ZoneInfo as _ZoneInfo
 
-            local_day = anchor.astimezone(_ZoneInfo(tz)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            busy = fetch_busy_intervals(
-                db,
-                company_id=campaign.company_id,
-                seller_user_id=int(seller_id),
-                time_min=local_day.astimezone(UTC),
-                time_max=(local_day + timedelta(days=1)).astimezone(UTC),
-            )
-            end = anchor + timedelta(minutes=duration)
-            if not slot_is_free(busy, start=anchor, end=end):
-                alts = find_real_alternative_slots(
-                    db,
-                    campaign=campaign,
-                    calendar_user_id=int(seller_id),
-                    around=anchor,
-                    duration_minutes=duration,
+                local_day = anchor.astimezone(_ZoneInfo(tz)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
                 )
+                busy = fetch_busy_intervals(
+                    db,
+                    company_id=campaign.company_id,
+                    seller_user_id=int(seller_id),
+                    time_min=local_day.astimezone(UTC),
+                    time_max=(local_day + timedelta(days=1)).astimezone(UTC),
+                )
+                end = anchor + timedelta(minutes=duration)
+                logger.info(
+                    "book_prospect_meeting busy_check prospect_id=%s slot=%s blocks=%s",
+                    prospect.id,
+                    anchor.isoformat(),
+                    len(busy),
+                )
+                if not slot_is_free(busy, start=anchor, end=end):
+                    alts = find_real_alternative_slots(
+                        db,
+                        campaign=campaign,
+                        calendar_user_id=int(seller_id),
+                        around=anchor,
+                        duration_minutes=duration,
+                    )
+                    return {
+                        "meeting_id": None,
+                        "scheduled_for": anchor.isoformat(),
+                        "google_calendar_event_id": None,
+                        "google_calendar_html_link": None,
+                        "calendar_created": False,
+                        "calendar_error": "Ese horario ya está ocupado en el calendario del vendedor.",
+                        "slot_busy": True,
+                        "alternatives_reply": build_slot_alternatives_reply(
+                            prospect_name=prospect.name,
+                            alternatives=alts,
+                            timezone=tz,
+                            requested_slot=anchor,
+                        ),
+                        "alternative_slots": [a.isoformat() for a in alts],
+                        "creation_method": creation_method,
+                        "created_by_user_id": seller_id,
+                    }
+            except Exception as exc:
+                logger.warning(
+                    "book_prospect_meeting busy_check_failed prospect_id=%s err=%s",
+                    prospect.id,
+                    str(exc)[:200],
+                )
+                alts: list[datetime] = []
+                try:
+                    alts = find_real_alternative_slots(
+                        db,
+                        campaign=campaign,
+                        calendar_user_id=int(seller_id),
+                        around=anchor,
+                        duration_minutes=duration,
+                    )
+                except Exception:
+                    alts = []
                 return {
                     "meeting_id": None,
                     "scheduled_for": anchor.isoformat(),
                     "google_calendar_event_id": None,
                     "google_calendar_html_link": None,
                     "calendar_created": False,
-                    "calendar_error": "Ese horario ya está ocupado en Google Calendar.",
                     "slot_busy": True,
+                    "calendar_error": (
+                        "No pude verificar el calendario antes de agendar; no creé la reunión."
+                    ),
                     "alternatives_reply": build_slot_alternatives_reply(
                         prospect_name=prospect.name,
                         alternatives=alts,
@@ -852,20 +996,23 @@ def book_prospect_meeting(
                     "creation_method": creation_method,
                     "created_by_user_id": seller_id,
                 }
-        except Exception as exc:
-            # Si freeBusy falla, seguimos e intentamos crear (Calendar decide).
-            logger.warning(
-                "book_prospect_meeting freebusy_check_failed prospect_id=%s err=%s",
-                prospect.id,
-                str(exc)[:200],
-            )
+
+    # Después de validar libre/ocupado: recién ahí cancelar otras reuniones (no borrar el evento
+    # en Outlook antes del free/busy — eso dejaba el hueco «libre» y re-agendaba encima).
+    _cancel_superseded_meetings(
+        db,
+        campaign=campaign,
+        prospect=prospect,
+        keep_slot=anchor if scheduled_for is not None else None,
+        seller_id=int(seller_id) if seller_id else None,
+    )
+    db.flush()
 
     if create_google_event and seller_id:
         try:
-            from app.services.google_calendar_create import (
-                create_calendar_event,
-                delete_day_events_matching_title,
-            )
+            from app.services.gmail_drafts import get_valid_google_calendar_connection
+            from app.services.google_calendar_create import delete_day_events_matching_title
+            from app.services.seller_calendar_events import create_seller_calendar_event
 
             # Reglas duras Calendar: 1) Meet  2) mail del prospecto en Invitados.
             # Nunca tirar un mail tipado/confirmado en chat por “unreliable” (ej. test@gmail.com).
@@ -887,7 +1034,7 @@ def book_prospect_meeting(
                 raise RuntimeError(
                     "No se puede crear el evento sin el mail del prospecto en Invitados."
                 )
-            created = create_calendar_event(
+            created = create_seller_calendar_event(
                 db,
                 company_id=campaign.company_id,
                 seller_user_id=int(seller_id),
@@ -905,8 +1052,46 @@ def book_prospect_meeting(
             meet_link = (created.get("meet_link") or "").strip() or None
             cal_html = (created.get("html_link") or "").strip() or None
             google_html_link = meet_link or cal_html
+            if google_event_id and seller_id:
+                from app.services.seller_calendar_events import verify_seller_calendar_event
+
+                verify_guest = guest if invite_attendee and guest else None
+                if not verify_seller_calendar_event(
+                    db,
+                    company_id=int(campaign.company_id),
+                    seller_user_id=int(seller_id),
+                    event_id=str(google_event_id),
+                    attendee_email=verify_guest,
+                ):
+                    logger.warning(
+                        "book_prospect_meeting verify_failed prospect_id=%s event_id=%s",
+                        prospect.id,
+                        str(google_event_id)[:32],
+                    )
+                    try:
+                        from app.services.seller_calendar_events import delete_seller_calendar_event
+
+                        delete_seller_calendar_event(
+                            db,
+                            company_id=int(campaign.company_id),
+                            seller_user_id=int(seller_id),
+                            event_id=str(google_event_id),
+                        )
+                    except Exception:
+                        pass
+                    google_event_id = None
+                    meet_link = None
+                    google_html_link = None
+                    calendar_error = (
+                        "No se verificó el evento en Calendar (o el invitado no quedó en la invitación)."
+                    )
             if google_event_id:
                 try:
+                    get_valid_google_calendar_connection(
+                        db,
+                        company_id=campaign.company_id,
+                        user_id=int(seller_id),
+                    )
                     delete_day_events_matching_title(
                         db,
                         company_id=campaign.company_id,
@@ -917,8 +1102,8 @@ def book_prospect_meeting(
                         keep_event_id=str(google_event_id),
                     )
                 except Exception as sweep_exc:
-                    logger.warning(
-                        "book_prospect_meeting orphan_sweep_failed prospect_id=%s err=%s",
+                    logger.debug(
+                        "book_prospect_meeting orphan_sweep_skipped prospect_id=%s err=%s",
                         prospect.id,
                         str(sweep_exc)[:200],
                     )
@@ -1035,6 +1220,7 @@ def book_prospect_meeting(
             "meeting_id": row.id,
             "scheduled_for": anchor.isoformat(),
             "google_calendar_event_id": google_event_id,
+            "microsoft_calendar_event_id": google_event_id,
             "google_calendar_html_link": google_html_link,
             "meet_link": meet_link,
             "calendar_created": bool(google_event_id),
@@ -1047,9 +1233,9 @@ def book_prospect_meeting(
     except Exception:
         if google_event_id and seller_id:
             try:
-                from app.services.google_calendar_create import delete_calendar_event
+                from app.services.seller_calendar_events import delete_seller_calendar_event
 
-                delete_calendar_event(
+                delete_seller_calendar_event(
                     db,
                     company_id=campaign.company_id,
                     seller_user_id=int(seller_id),
@@ -1211,9 +1397,20 @@ def attempt_fulfill_from_conversation_context(
             )
             if pending is not None:
                 return pending
+            if not meeting.google_calendar_event_id:
+                return {
+                    "calendar_created": False,
+                    "meeting_id": meeting.id,
+                    "from_conversation_context": True,
+                    "booking_failed_reply": build_meeting_not_created_reply(
+                        prospect_name=prospect.name,
+                        calendar_link=cal_link,
+                    ),
+                }
             html = (meeting.google_calendar_html_link or "").strip() or None
             return {
-                "calendar_created": bool(meeting.google_calendar_event_id),
+                "calendar_created": True,
+                "google_calendar_event_id": meeting.google_calendar_event_id,
                 "meeting_id": meeting.id,
                 "from_conversation_context": True,
                 "duration_minutes": old_dur,
@@ -1373,6 +1570,8 @@ def _existing_booking_result_for_slot(
         if pending is not None:
             return pending
         if row.google_calendar_event_id:
+            booking["duration_minutes"] = int(row.duration_minutes or 30)
+            cal_uid = row.created_by_user_id or campaign.seller_id
             return _attach_booking_reply(
                 booking,
                 prospect_name=prospect.name,
@@ -1380,6 +1579,10 @@ def _existing_booking_result_for_slot(
                 timezone=tz,
                 calendar_link=cal_link,
                 is_reschedule=False,
+                attendee_email=(prospect.email or "").strip() or None,
+                db=db,
+                company_id=int(campaign.company_id),
+                calendar_user_id=int(cal_uid) if cal_uid else None,
             )
     return None
 
@@ -1456,10 +1659,8 @@ def _book_with_calendar_availability(
     duration = max(15, min(int(duration_minutes), 240))
     end = slot + timedelta(minutes=duration)
     from app.services.available_hours import slot_within_available_hours
-    from app.services.google_calendar_availability import (
-        fetch_busy_intervals,
-        slot_is_free,
-    )
+    from app.services.google_calendar_availability import slot_is_free
+    from app.services.seller_calendar_busy import fetch_busy_intervals
 
     hours_text = getattr(campaign, "available_hours", None)
     calendar_uid = resolve_campaign_calendar_user_id(db, campaign) or int(campaign.seller_id or 0)
@@ -1683,7 +1884,7 @@ def _book_with_calendar_availability(
             creation_method=CREATION_AUTO_NEXUS,
             created_by_user_id=calendar_uid,
             duration_minutes=duration,
-            check_availability=False,
+            check_availability=True,
             invite_attendee=bool(attendee),
             attendee_email=attendee,
         )
@@ -1723,6 +1924,9 @@ def _book_with_calendar_availability(
             calendar_link=cal_link,
             is_reschedule=is_reschedule,
             attendee_email=attendee,
+            db=db,
+            company_id=int(campaign.company_id),
+            calendar_user_id=int(calendar_uid),
         )
 
     alts = find_real_alternative_slots(
@@ -1832,10 +2036,8 @@ def attempt_duration_only_change(
 
     # Al alargar: chequear que el tramo extra esté libre.
     if new_duration > old_duration and calendar_uid and not testing:
-        from app.services.google_calendar_availability import (
-            fetch_busy_intervals,
-            slot_is_free,
-        )
+        from app.services.google_calendar_availability import slot_is_free
+        from app.services.seller_calendar_busy import fetch_busy_intervals
 
         old_end = scheduled + timedelta(minutes=old_duration)
         new_end = scheduled + timedelta(minutes=new_duration)

@@ -20,6 +20,7 @@ def plan_specialists(
     *,
     sig: Any | None = None,
     reply_objective: str | None = None,
+    channel: str = "email",
 ) -> RoutePlan:
     from app.services import conversation_intelligence as ci
     from app.services.competitor_contrast import extract_competitor_name
@@ -138,6 +139,17 @@ def plan_specialists(
             need_writer=True,
             intent="schedule",
             reason="scheduling",
+        )
+    from app.services import meeting_scheduling_extras as _extras
+
+    ch = (channel or "email").strip().lower()
+    if ch == "email" and not _extras.outlook_inbound_booking_active():
+        return RoutePlan(
+            need_research=False,
+            need_booker=False,
+            need_writer=True,
+            intent="followup",
+            reason="email_read_and_reply",
         )
     return RoutePlan(
         need_research=False,

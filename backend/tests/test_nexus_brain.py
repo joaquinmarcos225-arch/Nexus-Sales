@@ -266,7 +266,7 @@ def test_merge_prefers_writer_over_bare_ask_slot():
     assert "horario" not in (merged.reply_body or "").lower()
 
 
-def test_merge_prefers_writer_over_offer_hours_on_informar():
+def test_merge_prefers_booker_offer_hours_over_writer_pitch():
     merged = merge_turn(
         channel="email",
         finish={
@@ -294,11 +294,12 @@ def test_merge_prefers_writer_over_offer_hours_on_informar():
         reply_objective="informar",
         used_agent=True,
         trace=[],
+        inbound_text="Decime vos en que horarios podes.",
     )
     assert merged is not None
-    assert merged.action == "normal_reply"
-    assert "semanas" in (merged.reply_body or "").lower()
-    assert "horarios" not in (merged.reply_body or "").lower()
+    assert merged.action == "offer_hours"
+    assert "horarios" in (merged.reply_body or "").lower()
+    assert "semanas" not in (merged.reply_body or "").lower()
 
 
 def test_sanitize_and_scrub():

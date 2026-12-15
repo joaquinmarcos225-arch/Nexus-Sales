@@ -14,7 +14,13 @@ from app.deps import get_company
 from app.models.connected_account import ConnectedAccount
 from app.models.enums import IntegrationProvider, IntegrationStatus
 from app.models.user import User
-from app.schemas.connection import ConnectionCardRead, GoogleIntegrationVerifyRead, WhatsAppIntegrationVerifyRead
+from app.schemas.connection import (
+    ConnectionCardRead,
+    GoogleIntegrationVerifyRead,
+    MicrosoftIntegrationVerifyRead,
+    WhatsAppIntegrationVerifyRead,
+)
+from app.services.microsoft_integration_verify import verify_microsoft_integrations
 from app.schemas.linkedin_connect import LinkedInMockConnectBody
 from app.services import google_oauth
 from app.services.google_integration_verify import verify_google_integrations
@@ -26,11 +32,18 @@ _GOOGLE_PROVIDERS = (
     IntegrationProvider.google_calendar,
 )
 
+_MICROSOFT_PROVIDERS = (
+    IntegrationProvider.microsoft_mail,
+    IntegrationProvider.microsoft_calendar,
+)
+
 router = APIRouter(tags=["connections"])
 
 _PROVIDER_ORDER: tuple[IntegrationProvider, ...] = (
     IntegrationProvider.gmail,
     IntegrationProvider.google_calendar,
+    IntegrationProvider.microsoft_mail,
+    IntegrationProvider.microsoft_calendar,
     IntegrationProvider.whatsapp,
     IntegrationProvider.linkedin,
 )
@@ -156,6 +169,24 @@ def verify_google_integrations_by_query(
 
 
 @router.get(
+    "/users/{user_id}/integrations/microsoft/verify",
+    response_model=MicrosoftIntegrationVerifyRead,
+)
+def verify_microsoft_integrations_by_query(
+    user_id: int,
+    company_id: int = Query(..., ge=1, description="ID de empresa (multi-tenant)"),
+    deep: bool = Query(True, description="Verificar calendar vía Graph"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _company=Depends(get_company),
+) -> MicrosoftIntegrationVerifyRead:
+    _ensure_own_integrations(current_user, user_id)
+    _user_in_company(db, company_id, user_id)
+    data = verify_microsoft_integrations(db, company_id=company_id, user_id=user_id, deep=deep)
+    return MicrosoftIntegrationVerifyRead.model_validate(data)
+
+
+@router.get(
     "/users/{user_id}/integrations/whatsapp/verify",
     response_model=WhatsAppIntegrationVerifyRead,
 )
@@ -206,6 +237,11 @@ def mock_connect_provider(
         raise HTTPException(
             status_code=400,
             detail="Gmail y Google Calendar se conectan con OAuth: usá «Conectar Google» en la app.",
+        )
+    if prov in _MICROSOFT_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail="Outlook y Calendar M365 se conectan con OAuth: usá «Conectar Microsoft 365».",
         )
     now = datetime.now(UTC)
 
@@ -266,6 +302,16 @@ def mock_connect_provider_by_query(
     )
 
 
+def _disconnect_microsoft_pair(db: Session, *, company_id: int, user_id: int) -> None:
+    for row in (
+        _get_row(db, company_id, user_id, IntegrationProvider.microsoft_mail),
+        _get_row(db, company_id, user_id, IntegrationProvider.microsoft_calendar),
+    ):
+        if row is not None:
+            db.delete(row)
+    db.commit()
+
+
 def _disconnect_google_pair(db: Session, *, company_id: int, user_id: int) -> None:
     rows = [
         row
@@ -308,6 +354,9 @@ def disconnect_provider(
     prov = _parse_provider(provider)
     if prov in _GOOGLE_PROVIDERS:
         _disconnect_google_pair(db, company_id=company_id, user_id=user_id)
+        return _fetch_merged_cards(db, company_id, user_id)
+    if prov in _MICROSOFT_PROVIDERS:
+        _disconnect_microsoft_pair(db, company_id=company_id, user_id=user_id)
         return _fetch_merged_cards(db, company_id, user_id)
     row = _get_row(db, company_id, user_id, prov)
     if row is not None:

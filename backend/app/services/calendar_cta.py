@@ -151,7 +151,7 @@ def replace_meeting_question(body: str, question: str) -> str:
 
 
 def free_slots_for_campaign(db: Session, campaign: Campaign, *, count: int = 60) -> list[datetime]:
-    from app.services.google_calendar_availability import find_available_slots
+    from app.services.seller_calendar_slots import find_available_slots
     from app.services.meeting_booking import resolve_campaign_calendar_user_id
 
     try:

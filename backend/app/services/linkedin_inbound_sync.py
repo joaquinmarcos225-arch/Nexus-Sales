@@ -170,7 +170,7 @@ def process_linkedin_inbound_for_prospect(
     mseq.on_inbound_pause_sequence(db, prospect)
 
     education = campaign_education_blob(db, campaign)
-    digest = _conversation_digest_rows(db, prospect.id)
+    digest = _conversation_digest_rows(db, prospect.id, prospect=prospect)
     from app.services.outreach_language import language_from_campaign_model
 
     sig = ci.classify_inbound_full(

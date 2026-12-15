@@ -8,11 +8,11 @@ import {
   LinkedInRespondieronModal,
   LinkedInRespondieronPanel,
 } from './LinkedInRespondieronPanel.jsx'
-import { WhatsAppAutomatedPanel } from './WhatsAppAutomatedPanel.jsx'
+import { WhatsAppAssistQueue } from './WhatsAppAssistQueue.jsx'
 import { CallAssistQueue } from './CallAssistQueue.jsx'
-import { MailAutomatedPanel } from './MailAutomatedPanel.jsx'
 import { MailSentQueue } from './MailSentQueue.jsx'
 import { AlertBanner } from '../AlertBanner.jsx'
+import { autoReplyMailActivityLine } from '../../utils/conversationUi.js'
 import {
   createGmailDraft,
   sendGmailMessage,
@@ -27,6 +27,7 @@ import {
   fetchMailQueue,
   fetchCompanyOutreachTasks,
   fetchGoogleIntegrationVerify,
+  fetchMicrosoftIntegrationVerify,
   fetchLinkedInPendingConnectChecks,
   abandonLinkedInAssistedSession,
   beginLinkedInAssistedSession,
@@ -286,10 +287,20 @@ function buildUnifiedFeed(campaign, outreach, prospects, liveActivityLog = null)
     } else if (m.sender_type === 'system') {
       const raw = (m.message || '').trim()
       let line
-      if (raw.startsWith('[Borrador Gmail')) {
+      const autoLine = autoReplyMailActivityLine(raw, name)
+      if (autoLine) {
+        line = autoLine
+      } else if (raw.startsWith('[Borrador Gmail')) {
         line = `Borrador Gmail guardado (sin enviar) · ${name}`
+      } else if (
+        raw.startsWith('[Borrador Outlook') ||
+        raw.includes('[Borrador Outlook')
+      ) {
+        line = `Borrador Outlook guardado (sin enviar) · ${name}`
       } else if (raw.startsWith('[Google Calendar')) {
         line = `Reunión detectada (Google Calendar) · ${name}`
+      } else if (raw.startsWith('[auto-reply:')) {
+        line = `Auto-respuesta registrada (detalle en conversación del prospecto) · ${name}`
       } else {
         line = raw.slice(0, 220) || `Nexus dejó una nota operativa · ${name}`
       }
@@ -310,7 +321,11 @@ function buildUnifiedFeed(campaign, outreach, prospects, liveActivityLog = null)
         at: m.created_at,
         text: nativeAuto
           ? `WhatsApp enviado (respuesta Nexus) · ${name}`
-          : `Nexus generó mensaje (${ch}) · ${name}`,
+          : raw.includes('[Outlook · respuesta automática')
+            ? `Email enviado por Outlook (respuesta Nexus) · ${name}`
+            : raw.includes('[Gmail · respuesta automática')
+              ? `Email enviado por Gmail (respuesta Nexus) · ${name}`
+              : `Nexus generó mensaje (${ch}) · ${name}`,
         source: 'msg',
         kind: 'outbound',
         channel: m.channel || null,
@@ -444,6 +459,7 @@ export function CampaignOutreachSection({
   /** Countdown mientras el start espera Prospeo / enrich. */
   const [startEnrichWait, setStartEnrichWait] = useState(null)
   const [gmailConnected, setGmailConnected] = useState(null)
+  const [microsoftMailConnected, setMicrosoftMailConnected] = useState(null)
   const [sequenceFilter, setSequenceFilter] = useState('all')
   const [sequenceSearch, setSequenceSearch] = useState('')
   const [sequenceBlock, setSequenceBlock] = useState(null)
@@ -517,7 +533,8 @@ export function CampaignOutreachSection({
       setError(null)
     }
     try {
-      const [data, mrows, tasks, prospectsRows, queue, waQ, callQ, mailQ, googleVerify] = await Promise.all([
+      const [data, mrows, tasks, prospectsRows, queue, waQ, callQ, mailQ, googleVerify, msVerify] =
+        await Promise.all([
         fetchCampaignOutreach(campaignId),
         fetchCampaignMeetings(campaignId).catch(() => []),
         companyId
@@ -535,12 +552,27 @@ export function CampaignOutreachSection({
         companyId && campaign?.seller_id
           ? fetchGoogleIntegrationVerify(companyId, campaign.seller_id, { deep: false }).catch(() => null)
           : Promise.resolve(null),
+        companyId && campaign?.seller_id
+          ? fetchMicrosoftIntegrationVerify(companyId, campaign.seller_id, { deep: false }).catch(
+              () => null,
+            )
+          : Promise.resolve(null),
       ])
       const gmail = googleVerify?.gmail
       setGmailConnected(
         gmail == null
           ? null
           : Boolean(gmail.connected || gmail.effective_status === 'connected'),
+      )
+      const msMail = msVerify?.microsoft_mail
+      setMicrosoftMailConnected(
+        msMail == null
+          ? null
+          : Boolean(
+              msMail.connected ||
+                msMail.effective_status === 'connected' ||
+                msMail.effective_status === 'functional',
+            ),
       )
       setOutreach(data)
       outreachLoadedRef.current = true
@@ -1079,14 +1111,26 @@ export function CampaignOutreachSection({
     !isNexusLinkedInExtensionInstalled()
   const whatsappExtensionMissingLocal =
     whatsappAllowed && waPending > 0 && !isNexusWhatsAppExtensionReady()
-  const gmailMissingLocal = running && emailAllowed && gmailConnected === false
+  const sequenceMailReady =
+    gmailConnected === true ||
+    microsoftMailConnected === true
+  const gmailMissingLocal =
+    running &&
+    emailAllowed &&
+    !sequenceMailReady &&
+    (gmailConnected !== null || microsoftMailConnected !== null)
   const linkedinStallLocal =
     !LI_SAFE_NO_PROFILE_PROBE &&
     linkedinAllowed &&
     liVerifying > 0 &&
     isNexusLinkedInExtensionInstalled()
-  const rawSequenceBlock = sequenceBlock?.error
-    ? sequenceBlock
+  const serverSequenceBlock =
+    sequenceBlock?.error &&
+    !(sequenceMailReady && String(sequenceBlock.channel || '').toLowerCase() === 'email')
+      ? sequenceBlock
+      : null
+  const rawSequenceBlock = serverSequenceBlock
+    ? serverSequenceBlock
     : extensionMissingLocal
       ? {
           channel: 'linkedin',
@@ -1107,7 +1151,8 @@ export function CampaignOutreachSection({
           ? {
               channel: 'email',
               code: 'gmail_disconnected',
-              error: 'Google está desconectado. Conectalo de nuevo en Integraciones.',
+              error:
+                'No hay correo conectado. Conectá Google o Microsoft 365 en Integraciones.',
               action: 'reconnect_gmail',
             }
           : linkedinStallLocal
@@ -2510,6 +2555,14 @@ async function handleAbrirWhatsAppWeb(task) {
               {
                 const err = String(effectiveSequenceBlock.error || '').toLowerCase()
                 if (
+                  code === 'gmail_disconnected' &&
+                  (err.includes('microsoft 365') ||
+                    err.includes('google o microsoft') ||
+                    err.includes('no hay correo conectado'))
+                ) {
+                  return 'Correo no conectado'
+                }
+                if (
                   code === 'gmail_disconnected' ||
                   err.includes('invalid_grant') ||
                   (err.includes('google') &&
@@ -2552,6 +2605,16 @@ async function handleAbrirWhatsAppWeb(task) {
               const low = err.toLowerCase()
               if (
                 code === 'gmail_disconnected' ||
+                low.includes('microsoft 365') ||
+                low.includes('google o microsoft') ||
+                low.includes('no hay correo conectado')
+              ) {
+                return (
+                  err ||
+                  'No hay correo conectado. Conectá Google o Microsoft 365 en Integraciones.'
+                )
+              }
+              if (
                 low.includes('invalid_grant') ||
                 low.includes('revoc') ||
                 (low.includes('google') && low.includes('conect'))
@@ -2566,14 +2629,18 @@ async function handleAbrirWhatsAppWeb(task) {
           ) : null}
           <p className="mt-1 text-xs text-amber-900/80">
             {String(effectiveSequenceBlock.code || '') === 'gmail_disconnected' ||
-            String(effectiveSequenceBlock.error || '')
-              .toLowerCase()
-              .includes('invalid_grant') ||
-            (String(effectiveSequenceBlock.channel || '') === 'email' &&
-              /google|gmail|revoc/.test(
-                String(effectiveSequenceBlock.error || '').toLowerCase(),
-              ))
-              ? 'Sin Google conectado no se pueden enviar emails de la secuencia.'
+            /no hay correo|google o microsoft|microsoft 365/.test(
+              String(effectiveSequenceBlock.error || '').toLowerCase(),
+            )
+              ? 'Sin Google ni Microsoft 365 conectado no se pueden enviar emails de la secuencia.'
+              : String(effectiveSequenceBlock.error || '')
+                    .toLowerCase()
+                    .includes('invalid_grant') ||
+                  (String(effectiveSequenceBlock.channel || '') === 'email' &&
+                    /google|gmail|revoc/.test(
+                      String(effectiveSequenceBlock.error || '').toLowerCase(),
+                    ))
+                ? 'Sin Google conectado no se pueden enviar emails de la secuencia (o conectá Microsoft 365).'
               : String(effectiveSequenceBlock.code || '') === 'extension_not_installed' &&
                   effectiveSequenceBlock.channel === 'whatsapp'
                 ? 'Instalá o reactivá la extensión Nexus (Chrome Web Store) y recargá esta página.'
@@ -3212,7 +3279,7 @@ async function handleAbrirWhatsAppWeb(task) {
         title="WhatsApp"
         subtitle={
           focusChannel === 'whatsapp'
-            ? 'Canal activo · envío automático (Meow)'
+            ? 'Canal activo'
             : 'Se abre cuando Nexus llegue al canal WhatsApp'
         }
         tone="whatsapp"
@@ -3221,7 +3288,19 @@ async function handleAbrirWhatsAppWeb(task) {
         onOpenChange={setWaSectionOpen}
       >
         {showWhatsAppChannel ? (
-        <WhatsAppAutomatedPanel meowConnected={waQueue?.automation_native ? true : null} />
+          <WhatsAppAssistQueue
+            tasks={waTasks}
+            days={waQueue.days}
+            freeze={freeze}
+            busyProspectId={waBusy}
+            limit={waQueue.limit}
+            effectiveLimitToday={waQueue.effective_limit_today}
+            bonusFromReplies={waQueue.bonus_from_replies}
+            remainingToday={waQueue.remaining_today}
+            hiddenByCap={waQueue.hidden_by_cap}
+            onOpenWhatsAppWeb={(task) => void handleAbrirWhatsAppWeb(task)}
+            onMarkSent={(task) => void handleMarkWaSent(task)}
+          />
         ) : (
           <p className="rounded-lg border border-dashed border-[#25D366]/30 bg-white/80 px-3 py-4 text-center text-[12px] text-nx-muted">
             Nexus está en otro canal de la secuencia. WhatsApp aparece cuando toque ese paso.
@@ -3265,7 +3344,7 @@ async function handleAbrirWhatsAppWeb(task) {
         title="Mail"
         subtitle={
           focusChannel === 'email'
-            ? 'Canal activo · envío automático (Gmail)'
+            ? 'Canal activo'
             : 'Se abre cuando Nexus llegue al canal Mail'
         }
         tone="mail"
@@ -3281,7 +3360,29 @@ async function handleAbrirWhatsAppWeb(task) {
       >
         {showMailChannel ? (
           <div className="space-y-3">
-            <MailAutomatedPanel gmailConnected={gmailConnected} />
+            {sequenceMailReady && campaign?.seller_id ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    freeze || loading || busyAction !== '' || !campaignId || !companyId
+                  }
+                  className="rounded-lg border border-orange-300 bg-white px-3 py-1.5 text-[12px] font-semibold text-orange-950 shadow-sm hover:bg-orange-50 disabled:opacity-40"
+                  onClick={() => void handleSyncGmailInbound()}
+                >
+                  {busyAction === 'gmail-sync'
+                    ? 'Sincronizando respuestas…'
+                    : 'Sincronizar respuestas (Gmail/Outlook)'}
+                </button>
+                {gmailSyncOk && typeof gmailSyncOk.imported === 'number' ? (
+                  <span className="text-[11px] text-nx-muted">
+                    Última sync: {gmailSyncOk.imported} respuesta
+                    {gmailSyncOk.imported === 1 ? '' : 's'} nueva
+                    {(gmailSyncOk.imported || 0) === 0 ? ' (ninguna detectada)' : ''}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             <MailSentQueue
               items={mailQueue.items}
               days={mailQueue.days}

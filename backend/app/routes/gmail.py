@@ -552,7 +552,11 @@ def post_gmail_sync_inbound(
         raise HTTPException(status_code=404, detail="Usuario no encontrado en esta empresa")
 
     try:
-        from app.services.manual_sequence_kickoff import try_find_gmail_operator
+        from app.services.manual_sequence_kickoff import (
+            try_find_gmail_operator,
+            try_find_microsoft_mail_operator,
+        )
+        from app.services.microsoft_inbound_sync import sync_campaign_microsoft_inbound
 
         campaign = db.get(Campaign, payload.campaign_id)
         if campaign is None or int(campaign.company_id) != int(payload.company_id):
@@ -561,24 +565,73 @@ def post_gmail_sync_inbound(
         operator = try_find_gmail_operator(
             db, company_id=payload.company_id, preferred=preferred
         )
-        if operator is None:
+        ms_operator = try_find_microsoft_mail_operator(
+            db, company_id=payload.company_id, preferred=preferred
+        )
+        if operator is None and ms_operator is None:
             raise HTTPException(
                 status_code=400,
-                detail="No hay Gmail conectado en la empresa para sincronizar respuestas.",
+                detail=(
+                    "No hay Gmail ni Microsoft 365 conectados para sincronizar respuestas."
+                ),
             )
-        allow_op = int(operator.id) != int(campaign.seller_id)
-        from app.services.gmail_api_quota import GmailQuotaContext
 
-        quota_ctx = GmailQuotaContext.for_manual_sync()
-        stats = sync_campaign_gmail_inbound(
-            db,
-            company_id=payload.company_id,
-            user_id=operator.id,
-            campaign_id=payload.campaign_id,
-            allow_manual=True,
-            allow_company_gmail_operator=allow_op,
-            quota_ctx=quota_ctx,
-        )
+        stats: dict[str, object] = {
+            "imported": 0,
+            "skipped_no_thread": 0,
+            "threads_examined": 0,
+            "messages_fetched": 0,
+            "replies_detected": 0,
+            "prospects_matched": 0,
+            "auto_drafts": 0,
+            "auto_sent": 0,
+            "prospects_scanned": 0,
+            "errors": [],
+            "trace": [],
+        }
+        if operator is not None:
+            allow_op = int(operator.id) != int(campaign.seller_id)
+            from app.services.gmail_api_quota import GmailQuotaContext
+
+            quota_ctx = GmailQuotaContext.for_manual_sync()
+            stats = sync_campaign_gmail_inbound(
+                db,
+                company_id=payload.company_id,
+                user_id=operator.id,
+                campaign_id=payload.campaign_id,
+                allow_manual=True,
+                allow_company_gmail_operator=allow_op,
+                quota_ctx=quota_ctx,
+            )
+        if ms_operator is not None:
+            ms_stats = sync_campaign_microsoft_inbound(
+                db,
+                company_id=payload.company_id,
+                user_id=int(ms_operator.id),
+                campaign_id=payload.campaign_id,
+                allow_manual=True,
+                allow_company_outlook_operator=True,
+            )
+            for key in (
+                "imported",
+                "skipped_no_thread",
+                "threads_examined",
+                "messages_fetched",
+                "replies_detected",
+                "prospects_matched",
+                "auto_drafts",
+                "auto_sent",
+                "prospects_scanned",
+            ):
+                stats[key] = int(stats.get(key) or 0) + int(ms_stats.get(key) or 0)
+            errs = list(stats.get("errors") or [])
+            errs.extend(ms_stats.get("errors") or [])
+            stats["errors"] = errs[:12]
+            trace = list(stats.get("trace") or [])
+            trace.extend(ms_stats.get("trace") or [])
+            stats["trace"] = trace[-40:]
+            if int(ms_stats.get("imported") or 0) > 0:
+                stats["provider"] = "microsoft"
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 

@@ -242,6 +242,14 @@ def test_strip_unverified_meeting_claims_removes_deferred_link_and_pitch():
     assert "Quedo atento" in out
 
 
+def test_strip_unverified_quedamos_a_las_without_calendar():
+    raw = (
+        "Quedamos entonces a las 13:30. Quedo atenta a cualquier consulta "
+        "que tengas antes de la charla.\n\nSaludos, Joaquin"
+    )
+    assert strip_unverified_meeting_claims(raw) == "Saludos, Joaquin"
+
+
 def test_strip_unverified_invite_envio_claim_keeps_ask_email_question():
     fake = (
         "Te envío la invitación a bragaivan788@gmail.com para el miércoles 2/12 a las 15:00. "

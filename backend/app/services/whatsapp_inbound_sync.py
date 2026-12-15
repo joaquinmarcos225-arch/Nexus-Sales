@@ -352,7 +352,7 @@ def process_whatsapp_inbound_for_prospect(
 
     try:
         education = campaign_education_blob(db, campaign)
-        digest = _conversation_digest_rows(db, prospect.id)
+        digest = _conversation_digest_rows(db, prospect.id, prospect=prospect)
         from app.services.outreach_language import language_from_campaign_model
 
         sig = ci.classify_inbound_full(

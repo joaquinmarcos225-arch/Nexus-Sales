@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
@@ -355,7 +356,16 @@ def count_inbound_prospect_messages(db: Session, prospect_id: int) -> int:
     return int(res or 0)
 
 
-def _messages_desc(db: Session, prospect_id: int) -> list[OutreachMessage]:
+def _messages_desc(
+    db: Session,
+    prospect_id: int,
+    *,
+    prospect: Any | None = None,
+) -> list[OutreachMessage]:
+    from app.services.conversation_history import load_conversation_for_active_sequence
+
+    if prospect is not None and getattr(prospect, "sequence_started_at", None) is not None:
+        return load_conversation_for_active_sequence(db, prospect)[-500:]
     return list(
         db.scalars(
             select(OutreachMessage)
