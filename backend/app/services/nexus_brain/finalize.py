@@ -273,6 +273,17 @@ def merge_turn(
     if not body:
         return None
 
+    try:
+        from app.services.outbound_text_normalize import normalize_inbound_reply_body
+
+        structured = normalize_inbound_reply_body(body, channel=channel)
+        if structured:
+            if structured != body:
+                merge_note = f"{merge_note}|inbound_structure"
+            body = structured
+    except Exception:
+        pass
+
     return BrainTurnResult(
         action=action,
         reply_body=body,

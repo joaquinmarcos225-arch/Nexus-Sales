@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_module
 import re
 from typing import Any, Literal, Sequence
 
@@ -27,11 +28,21 @@ _TOPIC_CTA_START_RE = re.compile(
     r"si\s+quer[eé]s|si\s+quieres|si\s+te\s+parece|si\s+te\s+sirve|si\s+te\s+viene|"
     r"cuando\s+quieras|decime\s+si|avisame\s+si|avisame|"
     r"puedo\s+contarte|puedo\s+mostrarte|puedo\s+explicarte|"
-    r"¿(?:te\s+parece|quer[eé]s|agendamos|coordinamos|te\s+queda)|"
+    r"¿(?:te\s+parece|quer[eé]s|te\s+gustar[ií]a|agendamos|coordinamos|te\s+queda)|"
     r"quedamos|coordinamos|agendamos"
     r")\b",
     re.IGNORECASE,
 )
+
+
+def _is_inbound_cta_sentence(sentence: str) -> bool:
+    """CTA suave o pregunta de reunión (incl. «¿Te gustaría…?»)."""
+    sent = (sentence or "").strip()
+    if not sent:
+        return False
+    if _TOPIC_CTA_START_RE.match(sent):
+        return True
+    return sent.startswith("¿") and bool(_MEETING_CTA_SENT_RE.search(sent))
 
 
 def _peel_opening_greeting(text: str) -> tuple[str, str]:
@@ -68,6 +79,11 @@ _MEETING_CTA_SENT_RE = re.compile(
 )
 
 
+_CLOSING_COLETILLA_RE = re.compile(
+    r"(?i)^(?:quedo atent\w*|un saludo|saludos|nos vemos)\b",
+)
+
+
 def _split_closing_cta(body: str) -> tuple[str, str]:
     """Separa el cierre CTA del bloque de respuesta. Un solo CTA (el mejor)."""
     raw = (body or "").strip()
@@ -76,10 +92,16 @@ def _split_closing_cta(body: str) -> tuple[str, str]:
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(raw) if s.strip()]
     if len(sentences) < 2:
         return raw, ""
+    last = sentences[-1]
+    if _CLOSING_COLETILLA_RE.match(last) and not _MEETING_CTA_SENT_RE.search(last):
+        main = " ".join(sentences[:-1]).strip()
+        return main or raw, last
     # Recolectar CTAs finales; si hay varios, quedarse con UNO (prioriza horarios).
     cta_idxs: list[int] = []
     for i in range(len(sentences) - 1, 0, -1):
-        if _TOPIC_CTA_START_RE.match(sentences[i]) and _MEETING_CTA_SENT_RE.search(sentences[i]):
+        cta_sent = _is_inbound_cta_sentence(sentences[i])
+        closing_soft = cta_sent and i == len(sentences) - 1
+        if cta_sent and (_MEETING_CTA_SENT_RE.search(sentences[i]) or closing_soft):
             cta_idxs.append(i)
         elif cta_idxs:
             break
@@ -156,7 +178,7 @@ def ensure_email_topic_paragraphs(text: str | None, *, max_paras: int = 6) -> st
     for chunk in chunks:
         paras.extend(_paragraph_units(chunk))
     def _is_cta_para(p: str) -> bool:
-        return bool(_TOPIC_CTA_START_RE.match(p.strip()) and _MEETING_CTA_SENT_RE.search(p))
+        return bool(_is_inbound_cta_sentence(p.strip()) and _MEETING_CTA_SENT_RE.search(p))
 
     def _pick_one_cta(cta_paras: list[str]) -> str:
         if not cta_paras:
@@ -239,7 +261,17 @@ def strip_unverified_meeting_claims(text: str | None) -> str:
     if not raw:
         return ""
     paras = [p.strip() for p in re.split(r"\n\s*\n+", raw) if p.strip()]
-    kept = [p for p in paras if not _UNVERIFIED_BOOKING_CLAIM_RE.search(p)]
+    kept: list[str] = []
+    for p in paras:
+        if not _UNVERIFIED_BOOKING_CLAIM_RE.search(p):
+            kept.append(p)
+            continue
+        # Coletilla amable sin afirmar agenda inventada.
+        if _CLOSING_COLETILLA_RE.match(p) and not re.search(
+            r"(?i)\b(?:te\s+agend|quedamos\s+entonces|invitaci[oó]n|a\s+la\s+reuni[oó]n)\b",
+            p,
+        ):
+            kept.append(p)
     if not kept:
         # Si todo el mensaje era claim falso, no mandar vacío engañoso.
         return ""
@@ -288,6 +320,136 @@ def normalize_outbound_email_body(text: str | None) -> str:
         else:
             out.append(_join_soft_lines(lines))
     return "\n\n".join(out)
+
+
+_ACK_FIRST_SENT_RE = re.compile(
+    r"^(?:"
+    r"gracias(?:\s+por)?|muchas\s+gracias|perfecto|dale|genial|entendido|claro|"
+    r"buena\s+pregunta|listo|de\s+acuerdo|comprendo|entiendo"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _expand_inbound_paragraph_block(para: str, *, channel: str) -> list[str]:
+    """Parte un bloque denso: ack · valor (1–2 bloques) · CTA suave."""
+    joined = re.sub(r"\s*\n\s*", " ", (para or "").strip()).strip()
+    if not joined:
+        return []
+    sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(joined) if s.strip()]
+    if not sents:
+        return [joined]
+
+    out: list[str] = []
+    idx = 0
+    if (
+        len(sents) >= 2
+        and _ACK_FIRST_SENT_RE.match(sents[0])
+        and len(sents[0]) <= 120
+    ):
+        out.append(sents[0])
+        idx = 1
+
+    remaining = sents[idx:]
+    if not remaining:
+        return out or [joined]
+
+    cta_i: int | None = None
+    for i in range(len(remaining) - 1, -1, -1):
+        if _is_inbound_cta_sentence(remaining[i]):
+            cta_i = i
+            break
+
+    if cta_i is not None and cta_i > 0:
+        value_sents = remaining[:cta_i]
+        cta_sent = remaining[cta_i]
+        tail = remaining[cta_i + 1 :]
+    else:
+        value_sents = remaining
+        cta_sent = None
+        tail = []
+
+    ch = (channel or "email").strip().lower()
+    if value_sents:
+        if ch == "email" and len(value_sents) >= 2:
+            out.extend(s.strip() for s in value_sents if s.strip())
+        else:
+            value_text = " ".join(value_sents).strip()
+            if value_text:
+                out.append(value_text)
+
+    if cta_sent:
+        out.append(cta_sent)
+    out.extend(tail)
+    return [p for p in out if p]
+
+
+def _structure_inbound_paragraphs(text: str, *, channel: str) -> str:
+    """Re-parte inbound denso (p. ej. todo en un párrafo salvo la firma)."""
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    greeting, rest = _peel_opening_greeting(raw)
+    chunks = [c.strip() for c in re.split(r"\n\s*\n+", rest) if c.strip()]
+    if not chunks and greeting:
+        return greeting
+
+    parts: list[str] = []
+    if greeting:
+        parts.append(greeting)
+    for chunk in chunks:
+        expanded = _expand_inbound_paragraph_block(chunk, channel=channel)
+        if len(expanded) > 1:
+            parts.extend(expanded)
+        else:
+            parts.extend(_paragraph_units(chunk))
+    return "\n\n".join(p for p in parts if p and p.strip())
+
+
+def normalize_inbound_reply_body(text: str | None, *, channel: str = "email") -> str:
+    """
+    Inbound (mail / WA / LI): misma lógica que outbound — sin muro de un párrafo.
+    Saludo · respuesta · CTA o cierre en bloques separados (\\n\\n).
+    """
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    ch = (channel or "email").strip().lower()
+    is_email = ch in ("email", "mail", "gmail", "outlook", "microsoft")
+    if is_email:
+        raw = strip_email_sign_off(raw)
+    body = normalize_outbound_email_body(raw)
+    body = _structure_inbound_paragraphs(body, channel=ch)
+    if ch in ("linkedin", "li", "whatsapp", "wa"):
+        from app.services.linkedin_copy_quality import split_linkedin_paragraphs_if_muro
+
+        min_len = 80 if ch in ("whatsapp", "wa") else 100
+        if "\n\n" not in body and len(body) >= min_len:
+            body = split_linkedin_paragraphs_if_muro(body)
+    return body
+
+
+def email_plain_to_graph_html(text: str | None) -> str:
+    """Párrafos reales en Outlook (Graph suele colapsar \\n\\n en Text plano)."""
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw) if b.strip()]
+    if not blocks:
+        return ""
+    parts: list[str] = []
+    for block in blocks:
+        inner = html_module.escape(block).replace("\n", "<br>")
+        parts.append(f'<p style="margin:0 0 12px 0;">{inner}</p>')
+    return "".join(parts)
+
+
+def outlook_reply_comment_from_plain(text: str | None) -> str:
+    """Legacy /reply `comment`: solo texto plano con CRLF entre párrafos."""
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    return re.sub(r"\n\s*\n+", "\r\n\r\n", raw).replace("\n", "\r\n")
 
 
 _LIST_ITEM_RE = re.compile(r"^(?:[•\-*·]|\d{1,2}[.)])\s+")

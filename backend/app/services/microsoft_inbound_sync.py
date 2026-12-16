@@ -701,6 +701,7 @@ def sync_campaign_microsoft_inbound(
                     inbound_plain=plain,
                     subject=subject,
                     trace=trace,
+                    mail_provider="microsoft",
                 )
                 imported += imp
                 if outcome == "draft":

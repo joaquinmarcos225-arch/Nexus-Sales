@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import urllib.parse
 from typing import Any
 
@@ -16,6 +17,8 @@ from app.services.microsoft_mail_connection import (
 
 GRAPH_SEND_MAIL = "https://graph.microsoft.com/v1.0/me/sendMail"
 GRAPH_MESSAGES = "https://graph.microsoft.com/v1.0/me/messages"
+
+logger = logging.getLogger(__name__)
 
 
 def _headers(access: str) -> dict[str, str]:
@@ -36,10 +39,17 @@ def _graph_message_payload(
     body: str,
     is_html: bool = False,
 ) -> dict[str, Any]:
-    content_type = "HTML" if is_html else "Text"
+    from app.services.outbound_text_normalize import email_plain_to_graph_html
+
+    content = body or ""
+    if is_html or "\n" in content:
+        content_type = "HTML"
+        content = email_plain_to_graph_html(content) if not is_html else content
+    else:
+        content_type = "Text"
     return {
         "subject": subject,
-        "body": {"contentType": content_type, "content": body},
+        "body": {"contentType": content_type, "content": content},
         "toRecipients": [{"emailAddress": {"address": to_addr}}],
     }
 
@@ -72,6 +82,21 @@ def _with_token_refresh(
     return res
 
 
+def _graph_reply_message_patch(body: str, *, to_addr: str | None = None) -> dict[str, Any]:
+    from app.services.outbound_text_normalize import email_plain_to_graph_html
+
+    raw = body or ""
+    msg_patch: dict[str, Any] = {
+        "body": {
+            "contentType": "HTML" if "\n" in raw else "Text",
+            "content": email_plain_to_graph_html(raw) if "\n" in raw else raw,
+        },
+    }
+    if to_addr and "@" in to_addr:
+        msg_patch["toRecipients"] = [{"emailAddress": {"address": to_addr.strip()}}]
+    return msg_patch
+
+
 def send_reply_in_thread_for_user(
     db: Session,
     *,
@@ -81,18 +106,39 @@ def send_reply_in_thread_for_user(
     body: str,
     to_addr: str | None = None,
 ) -> dict[str, Any]:
-    """Responde en el mismo hilo Graph (no abre conversación nueva)."""
+    """
+    Responde en el mismo hilo Graph.
+    Usa createReply + send con cuerpo HTML: el endpoint /reply solo acepta `comment`
+    en texto plano y Outlook colapsa todo en un párrafo.
+    """
     path = _message_path(inbound_message_id)
-    payload: dict[str, Any] = {"comment": body}
-    if to_addr and "@" in to_addr:
-        payload["message"] = {
-            "toRecipients": [{"emailAddress": {"address": to_addr.strip()}}],
-        }
+    create_payload = {"message": _graph_reply_message_patch(body, to_addr=to_addr)}
 
-    def do_post(client: httpx.Client, access: str) -> httpx.Response:
-        return client.post(f"{path}/reply", headers=_headers(access), json=payload)
+    def do_create(client: httpx.Client, access: str) -> httpx.Response:
+        return client.post(f"{path}/createReply", headers=_headers(access), json=create_payload)
 
-    _with_token_refresh(db, company_id=company_id, user_id=user_id, do_post=do_post)
+    res = _with_token_refresh(db, company_id=company_id, user_id=user_id, do_post=do_create)
+    draft_id = (res.json().get("id") or "").strip()
+    if not draft_id:
+        raise RuntimeError("Microsoft createReply no devolvió id de borrador")
+
+    draft_path = _message_path(draft_id)
+    patch_payload = _graph_reply_message_patch(body, to_addr=to_addr)
+
+    def do_patch(client: httpx.Client, access: str) -> httpx.Response:
+        return client.patch(draft_path, headers=_headers(access), json=patch_payload)
+
+    _with_token_refresh(db, company_id=company_id, user_id=user_id, do_post=do_patch)
+
+    def do_send(client: httpx.Client, access: str) -> httpx.Response:
+        return client.post(f"{draft_path}/send", headers=_headers(access))
+
+    _with_token_refresh(db, company_id=company_id, user_id=user_id, do_post=do_send)
+    logger.info(
+        "[microsoft_graph_send] thread reply sent via createReply+patch+send draft_id=%s html=%s",
+        draft_id[:24],
+        "\n" in (body or ""),
+    )
     _, row = get_valid_microsoft_mail_connection(db, company_id=company_id, user_id=user_id)
     return {
         "microsoft_message_id": "reply-sent",
@@ -115,11 +161,7 @@ def create_reply_draft_for_user(
 ) -> dict[str, Any]:
     """Borrador de respuesta en el hilo del inbound."""
     path = _message_path(inbound_message_id)
-    msg_patch: dict[str, Any] = {
-        "body": {"contentType": "Text", "content": body},
-    }
-    if to_addr and "@" in to_addr:
-        msg_patch["toRecipients"] = [{"emailAddress": {"address": to_addr.strip()}}]
+    msg_patch = _graph_reply_message_patch(body, to_addr=to_addr)
     if subject and subject.strip():
         msg_patch["subject"] = subject.strip()
     create_payload = {"message": msg_patch}

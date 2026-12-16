@@ -340,6 +340,9 @@ def already_auto_replied(
     # sent/draft: jamás duplicar. «sending» fresco bloquea; stale (crash) deja reintentar.
     if outcome in ("sent", "draft"):
         return True
+    if outcome == "failed":
+        # Evita tormenta de reintentos / borradores; tras cooldown dejá reintentar (M365 reconectado).
+        return _sending_receipt_is_fresh(row, max_age_sec=600)
     if outcome == "sending":
         if _sending_receipt_is_fresh(row):
             return True
@@ -418,7 +421,7 @@ def inbound_needs_auto_reply_retry(db: Session, prospect_id: int, inbound_gmail_
                 return True
             return False
         if outcome == "failed":
-            return True
+            return False
         if outcome == "skipped_disabled":
             return True
         if outcome == "skipped_closed":
@@ -487,7 +490,10 @@ def _get_inbound_row(
 
 
 def _inbound_reply_mode(campaign: Campaign) -> str:
-    return (getattr(campaign, "inbound_reply_mode", None) or InboundReplyMode.draft_only.value).strip()
+    raw = (getattr(campaign, "inbound_reply_mode", None) or "").strip()
+    if raw:
+        return raw
+    return InboundReplyMode.auto_send.value
 
 
 def _inbound_reply_delay_minutes(campaign: Campaign) -> int:
@@ -754,6 +760,12 @@ def log_auto_reply_outcome_to_activity(
         else:
             msg = f"Respuesta automática enviada · {name}"
         kind = "outbound"
+    elif o == "failed":
+        msg = (
+            f"No se pudo enviar la respuesta automática por email · {name}. "
+            "Revisá Microsoft 365 en Integraciones (reconectar si hace falta)."
+        )
+        kind = "error"
     elif o == "draft":
         if channel == "whatsapp":
             msg = (
@@ -1374,6 +1386,7 @@ def _execute_delivery(
     from app.services.meeting_slot_parser import sanitize_email_body_for_send
     from app.services.outbound_text_normalize import (
         apply_email_thread_envelope,
+        normalize_inbound_reply_body,
         resolve_email_thread_phase,
     )
     from app.services.linkedin_reply_compose import _seller_first_name
@@ -1381,6 +1394,7 @@ def _execute_delivery(
     reply_body = sanitize_email_body_for_send(reply_body)
     if not reply_body.strip():
         return "skipped"
+    reply_body = normalize_inbound_reply_body(reply_body, channel="email")
 
     history_rows = followup_engine._messages_desc(db, prospect.id, prospect=prospect)
     phase = resolve_email_thread_phase(
@@ -1429,6 +1443,17 @@ def _execute_delivery(
         return "skipped"
 
     marker = auto_reply_marker(inbound_gmail_message_id, mail_provider=mail_provider)
+    mid_norm = _norm_gmail_mid(inbound_gmail_message_id)
+    if mid_norm and _has_outbound_auto_reply_for_inbound(db, int(prospect.id), mid_norm):
+        record_auto_reply_receipt(
+            db,
+            company_id=cid,
+            campaign_id=int(campaign.id),
+            prospect_id=int(prospect.id),
+            inbound_gmail_message_id=mid_norm,
+            outcome="draft" if delivery == "draft" else "sent",
+        )
+        return "skipped_already"
 
     if mail_provider == "gmail":
         # Anclar al hilo del inbound (antes de draft/send).
@@ -1590,7 +1615,22 @@ def _execute_delivery(
                         prospect.id,
                         exc2,
                     )
-            delivery = "draft"
+            record_auto_reply_receipt(
+                db,
+                company_id=cid,
+                campaign_id=int(campaign.id),
+                prospect_id=int(prospect.id),
+                inbound_gmail_message_id=inbound_gmail_message_id,
+                outcome="failed",
+            )
+            mseq._append_log(
+                campaign,
+                f"Falló envío automático Outlook para {prospect.name or prospect.email} "
+                f"(no se creó otro borrador; reintentá o revisá M365).",
+                kind="error",
+                channel="email",
+            )
+            return "failed"
 
     if delivery == "send" and mail_provider == "gmail":
         from app.services import outreach_metrics as om
@@ -1732,7 +1772,16 @@ def _execute_delivery(
         _maybe_schedule_followup(db, campaign, prospect, timing_soft=timing_soft)
         return "sent"
 
-    if mail_provider == "microsoft":
+    if mail_provider == "microsoft" and delivery != "draft":
+        logger.error(
+            "[inbound_auto_reply] outlook send path fell through without send/draft "
+            "prospect_id=%s delivery=%s",
+            prospect.id,
+            delivery,
+        )
+        return "failed"
+
+    if mail_provider == "microsoft" and delivery == "draft":
         from app.services.microsoft_graph_send import create_draft_for_user as ms_create_draft
 
         logger.info(
@@ -2635,7 +2684,7 @@ def _deliver_auto_reply_after_operator_resolved(
         delivery,
         outcome,
     )
-    if outcome in ("sent", "draft"):
+    if outcome in ("sent", "draft", "failed"):
         log_auto_reply_outcome_to_activity(campaign, prospect, mid, outcome)
     return outcome
 
@@ -2661,7 +2710,7 @@ def recover_stuck_inbound_auto_replies(db: Session, *, limit: int = 16) -> dict[
         select(InboundAutoReplyReceipt)
         .where(
             InboundAutoReplyReceipt.outcome.in_(
-                ("skipped_already", "failed", "scheduled", "draft", "skipped_cap")
+                ("skipped_already", "scheduled", "skipped_cap")
             )
         )
         .order_by(InboundAutoReplyReceipt.updated_at.desc())
@@ -2675,7 +2724,7 @@ def recover_stuck_inbound_auto_replies(db: Session, *, limit: int = 16) -> dict[
         if not mid:
             continue
         prior_out = (rec.outcome or "").strip()
-        if prior_out == "sent":
+        if prior_out in ("sent", "draft"):
             continue
         if prior_out == "skipped_cap":
             prospect_row = db.get(Prospect, int(rec.prospect_id))
@@ -2685,10 +2734,8 @@ def recover_stuck_inbound_auto_replies(db: Session, *, limit: int = 16) -> dict[
             body_rec = _extract_plain_body(None, inbound_row)
             if not _scheduling_inbound_exempt_from_ai_cap(body_rec):
                 continue
-        # Borrador erróneo (p. ej. interés bajo forzó draft): la fila system lleva marker pero no llegó al prospecto.
-        if prior_out != "draft" and _has_outbound_auto_reply_for_inbound(
-            db, int(rec.prospect_id), mid
-        ):
+        # Ya hay fila outbound con marker (draft/sent): no duplicar borrador en Outlook/Gmail.
+        if _has_outbound_auto_reply_for_inbound(db, int(rec.prospect_id), mid):
             continue
         prospect = db.get(Prospect, int(rec.prospect_id))
         campaign = db.get(Campaign, int(rec.campaign_id))

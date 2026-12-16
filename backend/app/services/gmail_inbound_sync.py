@@ -392,6 +392,13 @@ def _has_pending_hot_lead(db: Session, prospect_id: int) -> bool:
     return int(n or 0) > 0
 
 
+def _inbound_mail_display_label(mail_provider: str | None) -> str:
+    src = (mail_provider or "gmail").strip().lower()
+    if src in ("microsoft", "outlook", "m365"):
+        return "Outlook"
+    return "Gmail"
+
+
 def process_gmail_inbound_for_prospect(
     db: Session,
     *,
@@ -400,6 +407,7 @@ def process_gmail_inbound_for_prospect(
     inbound_plain: str,
     gmail_message_id: str,
     subject: str,
+    mail_provider: str | None = None,
 ) -> bool:
     """
     Persiste un mensaje inbound real (dedupe por gmail_message_id) y dispara clasificación + reglas.
@@ -438,8 +446,9 @@ def process_gmail_inbound_for_prospect(
     from app.services import out_of_office
 
     away = out_of_office.is_out_of_office(subject, body)
+    mail_label = _inbound_mail_display_label(mail_provider)
     display = (
-        f"[Gmail · {'respuesta automática' if away else 'respuesta real'}]\n"
+        f"[{mail_label} · {'respuesta automática' if away else 'respuesta real'}]\n"
         f"Asunto: {(subject or '').strip() or '—'}\n\n"
         f"{body}"
     )
@@ -612,6 +621,7 @@ def _handle_inbound_message(
     inbound_plain: str,
     subject: str,
     trace: list[str],
+    mail_provider: str | None = None,
 ) -> tuple[int, str]:
     """
     Importa inbound si es nuevo y dispara auto-respuesta (idempotente).
@@ -644,6 +654,7 @@ def _handle_inbound_message(
             inbound_plain=inbound_plain,
             gmail_message_id=mid,
             subject=subject,
+            mail_provider=mail_provider,
         ):
             imported_flag = 1
             trace.append(f"imported prospect={prospect.id} mid={mid}")

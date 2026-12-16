@@ -1944,27 +1944,26 @@ def generate_linkedin_inbound_reply(
 
     system = VOICE_LINKEDIN_INBOUND_DM + _education_block(education)
     if inbound_product_passthrough:
-        from app.services.openai_inbound_free import (
-            INBOUND_PRODUCT_FINAL_BANNER,
-            WA_INBOUND_BUBBLE_FORMAT,
-        )
+        from app.services.openai_inbound_free import INBOUND_PRODUCT_FINAL_BANNER
 
         system = system + "\n\n" + INBOUND_PRODUCT_FINAL_BANNER
-        ch = (inbound_channel or "").strip().lower()
-        if ch == "whatsapp" or "whatsapp" in str(campaign.get("name") or "").lower():
-            system = system + "\n" + WA_INBOUND_BUBBLE_FORMAT
     from app.services.outreach_language import language_from_campaign_dict, language_prompt_block
 
     system = system + language_prompt_block(
         language_from_campaign_dict(campaign),
         country=(campaign or {}).get("seller_country") or (campaign or {}).get("style_country"),
     )
-    channel_label = (
-        "WhatsApp"
-        if (inbound_channel or "").lower() == "whatsapp"
-        or "whatsapp" in str(campaign.get("name") or "").lower()
-        else "LinkedIn"
-    )
+    ch_lower = (inbound_channel or "").strip().lower()
+    is_wa = ch_lower == "whatsapp" or "whatsapp" in str(campaign.get("name") or "").lower()
+    if is_wa:
+        from app.services.openai_inbound_free import WA_INBOUND_BUBBLE_FORMAT
+
+        system = system + "\n" + WA_INBOUND_BUBBLE_FORMAT
+    elif ch_lower in ("linkedin", "li", ""):
+        from app.services.openai_inbound_free import LI_INBOUND_DM_FORMAT
+
+        system = system + "\n" + LI_INBOUND_DM_FORMAT
+    channel_label = "WhatsApp" if is_wa else "LinkedIn"
     user_prompt = (
         f"Escribí UN solo mensaje de {channel_label} como réplica al prospecto.\n\n"
         f"Prospecto: {prospect.get('name')} | {prospect.get('company_name')} | {prospect.get('role')}\n"

@@ -332,7 +332,10 @@ def recover_unanswered_whatsapp_inbounds(db: Session, *, limit: int = 20) -> int
 
 
 def _inbound_reply_mode(campaign: Campaign) -> str:
-    return (getattr(campaign, "inbound_reply_mode", None) or InboundReplyMode.draft_only.value).strip()
+    raw = (getattr(campaign, "inbound_reply_mode", None) or "").strip()
+    if raw:
+        return raw
+    return InboundReplyMode.auto_send.value
 
 
 def park_draft_for_auto_send(prospect: Prospect, draft: str) -> None:

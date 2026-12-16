@@ -1812,6 +1812,12 @@ def ensure_info_question_handled(
     )
 
 
+def _polish_whatsapp_inbound_reply(text: str) -> str:
+    from app.services.outbound_text_normalize import normalize_inbound_reply_body
+
+    return normalize_inbound_reply_body((text or "").strip(), channel="whatsapp")
+
+
 def whatsapp_inbound_offline_draft(
     prospect: Prospect,
     campaign: Campaign,
@@ -2256,7 +2262,7 @@ def whatsapp_inbound_offline_draft(
     )
     body = enforce_one_meeting_cta_per_message(body)
     return strip_chat_name_vocative(
-        _trim_words(body, max_words=cap),
+        _polish_whatsapp_inbound_reply(_trim_words(body, max_words=cap)),
         prospect,
     )
 
@@ -2598,6 +2604,7 @@ def compose_whatsapp_inbound_reply(
                         pitched = _answer_open_product_ask_from_ficha(campaign)
                         if pitched:
                             safe = pitched
+                    safe = _polish_whatsapp_inbound_reply(safe)
                     return strip_chat_name_vocative(safe, prospect)
         except Exception:
             logger.exception(

@@ -26,6 +26,11 @@ WA_INBOUND_BUBBLE_FORMAT = (
     "(cada párrafo = una burbuja). Oración completa en cada uno; no cortes a mitad de frase.\n"
 )
 
+LI_INBOUND_DM_FORMAT = (
+    "FORMATO LinkedIn DM: 2–3 bloques cortos separados por línea en blanco "
+    "(mismo criterio que outbound LI: respuesta · valor breve · CTA). Sin firma.\n"
+)
+
 EMAIL_INBOUND_BODY_FORMAT = (
     "FORMATO email: 2–4 párrafos con línea en blanco entre temas; oraciones completas; "
     "contestá la pregunta antes del CTA suave al final.\n"

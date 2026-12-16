@@ -262,7 +262,10 @@ function buildUnifiedFeed(campaign, outreach, prospects, liveActivityLog = null)
       const raw = (m.message || '').trim()
       let text
       let preview = ''
-      if (raw.includes('[Gmail · respuesta real]')) {
+      if (raw.includes('[Outlook · respuesta real]') || raw.includes('[Microsoft ·')) {
+        text = `Respuesta por email (Outlook) · ${name}`
+        preview = raw.split('\n\n').slice(1).join('\n\n').trim()
+      } else if (raw.includes('[Gmail · respuesta real]')) {
         text = `Respuesta por email (Gmail) · ${name}`
         preview = raw.split('\n\n').slice(1).join('\n\n').trim()
       } else if (raw.includes('[LinkedIn · respuesta real]')) {

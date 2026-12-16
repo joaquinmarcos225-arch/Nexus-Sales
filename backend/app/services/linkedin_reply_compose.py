@@ -968,6 +968,12 @@ def product_value_sentence(product: str, value: str) -> str:
     return out if out.endswith(".") else out + "."
 
 
+def _polish_linkedin_inbound_reply(text: str) -> str:
+    from app.services.outbound_text_normalize import normalize_inbound_reply_body
+
+    return normalize_inbound_reply_body((text or "").strip(), channel="linkedin")
+
+
 def linkedin_inbound_offline_draft(
     prospect: Prospect,
     campaign: Campaign,
@@ -1028,7 +1034,7 @@ def linkedin_inbound_offline_draft(
     body = apply_opening_greeting_policy(body, allow_greeting=allow_opening_greeting)
     if body and body[0].islower():
         body = body[0].upper() + body[1:]
-    return _trim_words(body)
+    return _polish_linkedin_inbound_reply(_trim_words(body))
 
 
 def linkedin_reply_fallback_draft(
@@ -1122,7 +1128,7 @@ def compose_linkedin_inbound_reply(
                         prospect.id,
                     )
                 else:
-                    return draft
+                    return _polish_linkedin_inbound_reply(draft)
             if draft and utterance_looks_truncated(draft):
                 logger.warning(
                     "linkedin inbound openai truncated prospect_id=%s — fallback",
@@ -1144,7 +1150,7 @@ def compose_linkedin_inbound_reply(
                     prospect.id,
                 )
             elif draft:
-                return draft
+                return _polish_linkedin_inbound_reply(draft)
         except Exception:
             logger.exception(
                 "openai linkedin inbound reply failed prospect_id=%s — playbook fallback",
@@ -1172,17 +1178,19 @@ def compose_linkedin_inbound_reply(
         if draft and _looks_like_cold_email_template(draft):
             draft = ""
         if draft:
-            return draft
+            return _polish_linkedin_inbound_reply(draft)
     except Exception:
         logger.exception(
             "playbook linkedin inbound reply failed prospect_id=%s — offline fallback",
             prospect.id,
         )
 
-    return linkedin_inbound_offline_draft(
-        prospect,
-        campaign,
-        inbound_text=inbound_text,
-        db=db,
-        allow_opening_greeting=allow_greeting,
+    return _polish_linkedin_inbound_reply(
+        linkedin_inbound_offline_draft(
+            prospect,
+            campaign,
+            inbound_text=inbound_text,
+            db=db,
+            allow_opening_greeting=allow_greeting,
+        )
     )
