@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import urllib.parse
 from typing import Any
 
@@ -19,6 +20,12 @@ GRAPH_SEND_MAIL = "https://graph.microsoft.com/v1.0/me/sendMail"
 GRAPH_MESSAGES = "https://graph.microsoft.com/v1.0/me/messages"
 
 logger = logging.getLogger(__name__)
+
+
+def _ms_graph_html_thread_reply_enabled() -> bool:
+    """Kill-switch en Railway: NEXUS_MS_GRAPH_REPLY_HTML=0 → /reply plano (rollback sin redeploy)."""
+    raw = (os.getenv("NEXUS_MS_GRAPH_REPLY_HTML") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 def _headers(access: str) -> dict[str, str]:
@@ -111,6 +118,32 @@ def send_reply_in_thread_for_user(
     Usa createReply + send con cuerpo HTML: el endpoint /reply solo acepta `comment`
     en texto plano y Outlook colapsa todo en un párrafo.
     """
+    if not _ms_graph_html_thread_reply_enabled():
+        from app.services.outbound_text_normalize import outlook_reply_comment_from_plain
+
+        path = _message_path(inbound_message_id)
+        payload: dict[str, Any] = {"comment": outlook_reply_comment_from_plain(body)}
+        if to_addr and "@" in to_addr:
+            payload["message"] = {
+                "toRecipients": [{"emailAddress": {"address": to_addr.strip()}}],
+            }
+
+        def do_post_legacy(client: httpx.Client, access: str) -> httpx.Response:
+            return client.post(f"{path}/reply", headers=_headers(access), json=payload)
+
+        _with_token_refresh(db, company_id=company_id, user_id=user_id, do_post=do_post_legacy)
+        logger.warning(
+            "[microsoft_graph_send] thread reply LEGACY /reply (NEXUS_MS_GRAPH_REPLY_HTML=0)"
+        )
+        _, row = get_valid_microsoft_mail_connection(db, company_id=company_id, user_id=user_id)
+        return {
+            "microsoft_message_id": "reply-sent",
+            "gmail_message_id": "ms-reply-thread",
+            "from_addr": (row.external_email or "").strip(),
+            "outlook_web_link": "https://outlook.office.com/mail/",
+            "in_thread": True,
+        }
+
     path = _message_path(inbound_message_id)
     create_payload = {"message": _graph_reply_message_patch(body, to_addr=to_addr)}
 
