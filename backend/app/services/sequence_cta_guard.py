@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from typing import Any
 
 _QUESTION_RE = re.compile(r"¿[^¿?]*\?")
 _MEETING_WORDS_RE = re.compile(
@@ -102,9 +103,107 @@ def normalize_cta(cta: str) -> str:
     return text.strip()
 
 
+# Inbound agenda: pedir mail / mandar invite — no es CTA outbound pero ya cumple el objetivo.
+_INVITE_EMAIL_ASK_RE = re.compile(
+    r"(?i)(?:"
+    r"pas[aá]s tu mail|mando la invitaci[oó]n|te mando la invitaci[oó]n|"
+    r"mandar la invitaci[oó]n|mand[ao]\s+la\s+invitaci[oó]n|"
+    r"invitaci[oó]n a\s+[^\s]+@|otro mail"
+    r")"
+)
+
+# Post-book / confirmación: nunca sumar CTA outbound de «¿coordinamos?».
+_BOOKING_CONFIRMED_RE = re.compile(
+    r"(?i)(?:"
+    r"te agend[eé]|te mand[eé] la invitaci[oó]n|mand[eé] la invitaci[oó]n|"
+    r"nos vemos ah[ií]|acept[aá]la para que figure|link por ac[aá]|"
+    r"figur[eé] en tu agenda"
+    r")"
+)
+
+
+def inbound_invite_email_ask_present(body: str) -> bool:
+    """True si el mensaje ya pide mail o confirma envío de invite (fase post-slot)."""
+    text = (body or "").replace("\r\n", "\n")
+    for q in _QUESTION_RE.findall(text):
+        if _INVITE_EMAIL_ASK_RE.search(q):
+            return True
+    return bool(_INVITE_EMAIL_ASK_RE.search(text))
+
+
+def scheduling_agenda_cta_satisfied(body: str) -> bool:
+    """Fase inbound cerrada (mail/confirmación): no sumar CTA outbound genérico."""
+    text = (body or "").replace("\r\n", "\n")
+    if _BOOKING_CONFIRMED_RE.search(text):
+        return True
+    return inbound_invite_email_ask_present(body)
+
+
+def should_suppress_generic_meeting_cta_append(prospect: Any | None) -> bool:
+    """Slot/mail ya acordados: no pegar otra vez «esta semana o la próxima»."""
+    if prospect is None:
+        return False
+    from app.services import meeting_scheduling_extras as extras
+    from app.services.commercial_conversation_state import _commercial
+
+    if extras.pending_slot(prospect) or extras.reserved_slot_for_email_booking(prospect):
+        return True
+    st = (_commercial(prospect).get("status") or "").strip()
+    return st in {"collecting_email", "booked", "ready_to_book"}
+
+
+def strip_programmed_outbound_cta_lines(body: str) -> str:
+    """Saca formulaciones del banco outbound (_CTA_ALTERNATIVES) línea a línea."""
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    alts = {normalize_cta(a) for a in _CTA_ALTERNATIVES}
+    kept: list[str] = []
+    for ln in lines:
+        folded = normalize_cta(ln.strip())
+        if folded in alts:
+            continue
+        kept.append(ln)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def strip_extraneous_outbound_meeting_ctas(
+    body: str,
+    *,
+    prospect: Any | None = None,
+) -> str:
+    """Saca solo CTAs genéricos duplicados (banco outbound), no el CTA legítimo del mensaje."""
+    text = (body or "").replace("\r\n", "\n").strip()
+    if not text:
+        return text
+    if not (
+        scheduling_agenda_cta_satisfied(text)
+        or should_suppress_generic_meeting_cta_append(prospect)
+    ):
+        return text
+    text = strip_soft_meeting_ctas(text)
+    for alt in _CTA_ALTERNATIVES:
+        text = text.replace(alt, "").strip()
+    text = strip_programmed_outbound_cta_lines(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def polish_linkedin_assisted_queue_draft(
+    body: str | None,
+    *,
+    prospect: Any | None = None,
+) -> str:
+    """Última pasada antes de mostrar/persistir cola LI (inbound agenda)."""
+    return strip_extraneous_outbound_meeting_ctas(
+        (body or "").strip(),
+        prospect=prospect,
+    )
+
+
 def is_meeting_cta(question: str) -> bool:
     q = (question or "").strip()
     if not q or _SMALL_TALK_RE.match(q):
+        return False
+    if _INVITE_EMAIL_ASK_RE.search(q):
         return False
     if _MEETING_WORDS_RE.search(q):
         return True

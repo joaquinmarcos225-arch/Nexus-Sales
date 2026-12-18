@@ -26,6 +26,29 @@ def test_scrub_sponsorship_nosotros_ofrecemos_espacios():
     assert "trabajamos patrocinio" in out.lower()
 
 
+def test_apply_delivery_guards_does_not_add_second_cta_on_booking_confirm():
+    body = (
+        "Listo Joaquin, te agendé para el lunes 21/12 a las 09:00.\n\n"
+        "Te mandé la invitación a j@outlook.com por correo. Aceptala para que figure en tu agenda.\n\n"
+        "Link por acá:\nhttps://outlook.live.com/owa/?itemid=abc\n\n"
+        "Gracias Joaquin, nos vemos ahí."
+    )
+    out = apply_linkedin_openai_delivery_guards(body, product={}, prior_touches=[])
+    assert "nos vemos ahí" in out
+    assert "esta semana o la próxima" not in out
+
+
+def test_apply_delivery_guards_does_not_add_second_cta_when_asking_email():
+    body = (
+        "Genial, el lunes 21/12 a las 09:00 entonces.\n\n"
+        "¿Me pasás tu mail así te mando la invitación?"
+    )
+    out = apply_linkedin_openai_delivery_guards(body, product={}, prior_touches=[])
+    assert "¿Me pasás tu mail" in out
+    assert "esta semana o la próxima" not in out
+    assert len(extract_meeting_ctas(out)) == 0
+
+
 def test_apply_delivery_guards_adds_cta_for_sponsorship_linkedin():
     product = {"name": "Patrocinio Formula 1", "offering_kind": "sponsorship"}
     body = (

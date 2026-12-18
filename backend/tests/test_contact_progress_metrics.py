@@ -122,6 +122,38 @@ def test_started_sequence_without_real_send_is_not_contacted():
     assert distinct_prospects_contacted_campaign(db, campaign.id) == 0
 
 
+def test_subsecond_before_sequence_clock_still_counts_same_second():
+    db = _session()
+    campaign, prospect = _seed(db)
+    started = datetime(2026, 11, 2, 12, 0, 0, 500000, tzinfo=UTC)
+    prospect.sequence_started_at = started
+    _outbound(
+        db,
+        prospect,
+        created_at=datetime(2026, 11, 2, 12, 0, 0, 0, tzinfo=UTC),
+        whatsapp_message_id="wamid-ms",
+        message="[WhatsApp · secuencia Día 1]\nHola",
+    )
+    assert distinct_prospects_contacted_campaign(db, campaign.id) == 1
+
+
+def test_linkedin_mark_sent_before_reanchored_clock_still_counts():
+    """Primer LI confirmado segundos antes de sequence_started_at mal reanclado."""
+    db = _session()
+    campaign, prospect = _seed(db)
+    started = datetime(2026, 11, 2, 12, 0, 5, tzinfo=UTC)
+    prospect.sequence_started_at = started
+    _outbound(
+        db,
+        prospect,
+        created_at=datetime(2026, 11, 2, 12, 0, 0, tzinfo=UTC),
+        message="[LinkedIn · enviado por SDR]\nHola",
+        channel="linkedin",
+        sender_type="user",
+    )
+    assert distinct_prospects_contacted_campaign(db, campaign.id) == 1
+
+
 def test_real_send_after_sequence_start_counts():
     db = _session()
     campaign, prospect = _seed(db)

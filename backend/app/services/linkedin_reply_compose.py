@@ -451,6 +451,8 @@ _EMAILISH_CHAT_CLOSE_RE = re.compile(
 
 _LINKEDIN_INBOUND_COLD_TEMPLATE_RE = re.compile(
     r"(?:"
+    r"vuelvo a contactarte|"
+    r"vuelvo a escribirte|"
     r"vuelvo sobre el mensaje anterior|"
     r"armamos un espacio corto|"
     r"si te sirve,\s*avisame|"
@@ -458,6 +460,11 @@ _LINKEDIN_INBOUND_COLD_TEMPLATE_RE = re.compile(
     r")",
     re.I,
 )
+
+
+def linkedin_inbound_draft_looks_like_outbound_followup(draft: str | None) -> bool:
+    """Réplica inbound no puede sonar a follow-up de secuencia."""
+    return _looks_like_cold_email_template(draft)
 
 
 def strip_linkedin_chat_signoff(draft: str | None) -> str:
@@ -968,10 +975,14 @@ def product_value_sentence(product: str, value: str) -> str:
     return out if out.endswith(".") else out + "."
 
 
-def _polish_linkedin_inbound_reply(text: str) -> str:
+def _polish_linkedin_inbound_reply(text: str, *, from_openai: bool = False) -> str:
+    """OpenAI inbound: sin reestructurar. Offline/plantillas: normalize opcional."""
+    t = (text or "").strip()
+    if from_openai or not t:
+        return t
     from app.services.outbound_text_normalize import normalize_inbound_reply_body
 
-    return normalize_inbound_reply_body((text or "").strip(), channel="linkedin")
+    return normalize_inbound_reply_body(t, channel="linkedin")
 
 
 def linkedin_inbound_offline_draft(
@@ -1128,7 +1139,7 @@ def compose_linkedin_inbound_reply(
                         prospect.id,
                     )
                 else:
-                    return _polish_linkedin_inbound_reply(draft)
+                    return _polish_linkedin_inbound_reply(draft, from_openai=True)
             if draft and utterance_looks_truncated(draft):
                 logger.warning(
                     "linkedin inbound openai truncated prospect_id=%s — fallback",
@@ -1150,7 +1161,7 @@ def compose_linkedin_inbound_reply(
                     prospect.id,
                 )
             elif draft:
-                return _polish_linkedin_inbound_reply(draft)
+                return _polish_linkedin_inbound_reply(draft, from_openai=True)
         except Exception:
             logger.exception(
                 "openai linkedin inbound reply failed prospect_id=%s — playbook fallback",

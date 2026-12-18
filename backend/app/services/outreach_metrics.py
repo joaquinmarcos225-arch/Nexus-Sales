@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.outreach import OutreachMessage
@@ -132,7 +132,17 @@ def distinct_prospects_contacted_campaign(db: Session, campaign_id: int) -> int:
             OutreachMessage.direction == "outbound",
             OutreachMessage.sender_type.in_(("user", "ai", "system")),
             Prospect.sequence_started_at.isnot(None),
-            OutreachMessage.created_at >= Prospect.sequence_started_at,
+            or_(
+                # Normal: envío después del arranque de secuencia.
+                func.strftime("%Y-%m-%d %H:%M:%S", OutreachMessage.created_at)
+                >= func.strftime("%Y-%m-%d %H:%M:%S", Prospect.sequence_started_at),
+                # Mark-sent LinkedIn a veces queda segundos antes de un reanclaje erróneo.
+                and_(
+                    func.strftime("%Y-%m-%d %H:%M:%S", OutreachMessage.created_at)
+                    < func.strftime("%Y-%m-%d %H:%M:%S", Prospect.sequence_started_at),
+                    OutreachMessage.message.startswith("[LinkedIn · enviado"),
+                ),
+            ),
             exclude_testing_messages(),
             _sent_outbound_evidence(),
         )

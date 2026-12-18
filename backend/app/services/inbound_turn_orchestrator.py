@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, time
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -38,6 +38,19 @@ InboundAction = Literal[
     "normal_reply",
 ]
 
+_OFFERED_SLOTS_REJECT_RE = re.compile(
+    r"("
+    r"horarios?\s+propuestos?.{0,24}no\s+|"
+    r"no\s+te\s+resultan\s+convenient|"
+    r"(?:esos|estos|los)\s+horarios?\s+no\s+|"
+    r"ninguno\s+(?:de\s+)?(?:esos|estos|los)\s+horarios?|"
+    r"no\s+me\s+(?:sirven|sirve|cierra|conviene|queda|quedan)\s+(?:bien\s+)?(?:esos|estos|los)?\s*horarios?|"
+    r"(?:esos|estos)\s+(?:horarios?|huecos?)\s+no\s+me|"
+    r"no\s+puedo\s+(?:en|a)\s+(?:esos|estos)\s+horarios?"
+    r")",
+    re.IGNORECASE,
+)
+
 _HOURS_ASK_RE = re.compile(
     r"\b("
     r"que\s+horarios?|cuales?\s+horarios?|horarios?\s+(tenes|tienes|tenés|disponibles?|libres?)|"
@@ -48,7 +61,10 @@ _HOURS_ASK_RE = re.compile(
     r"(?:tenes|tienes|tenés|estas|estás|hay)\s+disponibles?|"
     r"mandame\s+horarios?|pasame\s+horarios?|"
     r"decime\s+(?:vos\s+)?(?:en\s+)?que\s+horarios?|"
-    r"en\s+que\s+horarios?\s+(?:podes|puedes|pod[eé]s)"
+    r"en\s+que\s+horarios?\s+(?:podes|puedes|pod[eé]s|tenes|tienes|tenés)|"
+    r"horarios?\s+libres?\s+asi\s+agend|"
+    r"para\s+esta\s+semana|\by\s+para\s+esta\s+semana\b|"
+    r"(?:esta|la)\s+semana\s*\?"
     r")\b",
     re.IGNORECASE,
 )
@@ -188,6 +204,64 @@ def _slots_on_other_days(
         if day == skip_date or day in seen:
             continue
         seen.add(day)
+        out.append(slot)
+        if len(out) >= count:
+            break
+    return out
+
+
+def _fetch_slots_next_calendar_week(
+    db: Session,
+    *,
+    campaign: Campaign,
+    count: int = 3,
+) -> list[datetime]:
+    """Huecos en días distintos dentro de la próxima semana calendaria (lun–vie)."""
+    from app.services.meeting_booking import resolve_campaign_calendar_user_id
+    from app.services.seller_calendar_slots import find_available_slots
+
+    uid = resolve_campaign_calendar_user_id(db, campaign)
+    if not uid:
+        return []
+    tz_name = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
+    zone = ZoneInfo(tz_name)
+    now_local = datetime.now(UTC).astimezone(zone)
+    days_until_monday = (7 - now_local.weekday()) % 7
+    if days_until_monday == 0:
+        days_until_monday = 7
+    week_start = now_local.date() + timedelta(days=days_until_monday)
+    week_end = week_start + timedelta(days=6)
+    anchor = datetime.combine(week_start, time(10, 0), tzinfo=zone)
+    try:
+        slots = find_available_slots(
+            db,
+            company_id=int(campaign.company_id),
+            seller_user_id=int(uid),
+            around=anchor.astimezone(UTC),
+            duration_minutes=30,
+            count=72,
+            timezone=tz_name,
+            available_hours=getattr(campaign, "available_hours", None),
+            same_day_only=False,
+        )
+    except Exception as exc:
+        logger.warning(
+            "next_calendar_week_slots_failed campaign_id=%s err=%s",
+            getattr(campaign, "id", None),
+            str(exc)[:200],
+        )
+        return []
+    out: list[datetime] = []
+    seen_days: set = set()
+    for slot in sorted(slots):
+        day = slot.astimezone(zone).date()
+        if day < week_start or day > week_end:
+            continue
+        if day.weekday() >= 5:
+            continue
+        if day in seen_days:
+            continue
+        seen_days.add(day)
         out.append(slot)
         if len(out) >= count:
             break
@@ -475,7 +549,7 @@ def _scheduling_extras_turn(
                 notes="Invitación enviada al mail que pasó/confirmó el prospecto",
             )
 
-    if email:
+    if email and not inbound_asks_for_available_hours(body):
         current = email_before
         apply_stated_email(prospect, email)
 
@@ -840,6 +914,69 @@ def inbound_asks_for_available_hours(text: str | None) -> bool:
     return bool(_HOURS_ASK_RE.search(folded))
 
 
+def inbound_asks_this_calendar_week(text: str | None) -> bool:
+    """Pide horarios/disponibilidad para esta semana (calendario actual)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    from app.services.meeting_slot_parser import strip_email_reply_quotes
+
+    core = strip_email_reply_quotes(raw) or raw
+    folded = ci.fold_accents(ci.normalize_inbound_text_for_classification(core))
+    if "esta semana" not in folded and "semana actual" not in folded:
+        return False
+    if inbound_asks_for_available_hours(core):
+        return True
+    return bool(
+        re.search(r"\bpara\s+esta\s+semana\b", folded)
+        or re.search(r"\bhorarios?\b|\blibres?\b|\bdisponib|\bagend", folded)
+    )
+
+
+def inbound_asks_next_calendar_week(text: str | None) -> bool:
+    """Pide horarios para la semana que viene (no un solo día del hilo citado)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    from app.services.meeting_slot_parser import strip_email_reply_quotes
+
+    core = strip_email_reply_quotes(raw) or raw
+    folded = ci.fold_accents(ci.normalize_inbound_text_for_classification(core))
+    if not (
+        "semana que viene" in folded
+        or "proxima semana" in folded
+        or "semana proxima" in folded
+        or "la otra semana" in folded
+    ):
+        return False
+    return inbound_asks_for_available_hours(core) or bool(
+        re.search(r"\bhorarios?\b|\blibres?\b|\bdisponib", folded)
+    )
+
+
+def inbound_rejects_offered_slots(text: str | None) -> bool:
+    """El prospecto dice que los horarios que le ofrecimos no le sirven (sigue en agenda)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if inbound_asks_for_available_hours(raw):
+        return False
+    folded = ci.fold_accents(ci.normalize_inbound_text_for_classification(raw))
+    return bool(_OFFERED_SLOTS_REJECT_RE.search(folded))
+
+
+def inbound_general_hours_request(text: str | None) -> bool:
+    """Pide disponibilidad sin proponer día/hora concreto en este mensaje."""
+    from app.services.commercial_conversation_state import substantive_inbound_body
+    from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+
+    raw = (text or "").strip()
+    if not inbound_asks_for_available_hours(raw):
+        return False
+    core = substantive_inbound_body(raw) or raw
+    return not prospect_proposed_meeting_slot(core)
+
+
 def prefer_explicit_day_hours_over_stale_alternatives(
     text: str | None,
     *,
@@ -861,6 +998,14 @@ def prefer_explicit_day_hours_over_stale_alternatives(
     day_pref = parse_meeting_day_preference(raw, timezone=timezone)
     folded = ci.fold_accents(ci.normalize_inbound_text_for_classification(raw))
     if day_pref is None:
+        # «¿en qué horario tenés libre?» sin nombrar día → lista nueva, no «el miércoles no…».
+        if inbound_asks_for_available_hours(raw):
+            from app.services.commercial_conversation_state import substantive_inbound_body
+            from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+
+            core = substantive_inbound_body(raw) or raw
+            if not prospect_proposed_meeting_slot(core):
+                return True
         # day_pref es None si hay clock time; igual no hay que re-pegar el día viejo.
         if inbound_has_explicit_day_anchor(raw) and re.search(
             r"\ba\s+las\b|\b\d{1,2}\s*(?:[:.]\d{2})?\s*(?:hs|hrs|h|am|pm)\b",
@@ -1015,6 +1160,7 @@ def build_proactive_availability_reply(
     calendar_link: str | None = None,
     existing_reply: str | None = None,
     preference_label: str | None = None,
+    after_slot_rejection: bool = False,
 ) -> str:
     """Ofrece horarios libres O link de calendar — nunca ambos."""
     from app.services.meeting_booking import _first_name
@@ -1026,7 +1172,11 @@ def build_proactive_availability_reply(
     if alternatives:
         bullets = "\n".join(f"• {format_slot_local(s, timezone)}" for s in alternatives)
         pref = (preference_label or "").strip()
-        if pref:
+        if after_slot_rejection:
+            intro = "Sin problema, busquemos otro momento. Estos horarios me quedan libres:"
+        elif pref and "semana que viene" in pref.lower():
+            intro = "Para la semana que viene me quedan libres estos horarios:"
+        elif pref:
             intro = f"Para {pref} me quedan libres estos horarios:"
         else:
             intro = "Estos horarios me quedan libres:"
@@ -1082,7 +1232,11 @@ def _resolve_scheduling_core(
     )
     from app.services.meeting_slot_parser import inbound_is_duration_only_change
 
-    body = (inbound_text or "").strip()
+    from app.services.commercial_conversation_state import inbound_focus_message
+
+    body = inbound_focus_message(inbound_text)
+    if not body:
+        body = (inbound_text or "").strip()
     if ci.inbound_busy_postpone_not_scheduling(body):
         return InboundTurnDecision(
             action="normal_reply",
@@ -1098,6 +1252,19 @@ def _resolve_scheduling_core(
             sig=sig,
             response_class=response_class,
         )
+        if response_class == "interesado" and objective == "seguimiento":
+            short = ci.fold_accents(body.strip().lower().rstrip("."))
+            if short in {
+                "me interesa",
+                "interesante",
+                "dale",
+                "perfecto",
+                "ok",
+                "si",
+                "sí",
+                "genial",
+            }:
+                objective = "agendar"
     else:
         response_class = "interesado" if ci.inbound_requests_meeting_or_demo(body) else "otro"
         objective = (reply_objective or "").strip().lower() or (
@@ -1180,20 +1347,61 @@ def _resolve_scheduling_core(
             notes="Pregunta de producto; no re-pedir mail ni slot",
         )
 
+    from app.services import meeting_scheduling_extras as _extras_reject
+
+    if inbound_rejects_offered_slots(body):
+        from app.services.meeting_booking import _seller_google_calendar_ready
+
+        tz_rej = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
+        live_cal = _seller_google_calendar_ready(db, campaign)
+        if live_cal:
+            prior = _extras_reject.offered_slots(prospect) or _extras_reject.recover_offered_slots_from_thread(
+                db, prospect, timezone=tz_rej
+            )
+            slots = _fetch_proactive_slots(db, campaign=campaign)
+            if prior and slots:
+                prior_keys = {s.astimezone(ZoneInfo(tz_rej)).strftime("%Y-%m-%dT%H:%M") for s in prior}
+                fresh = [
+                    s
+                    for s in slots
+                    if s.astimezone(ZoneInfo(tz_rej)).strftime("%Y-%m-%dT%H:%M") not in prior_keys
+                ]
+                if len(fresh) >= 2:
+                    slots = fresh
+            if slots:
+                reply = build_proactive_availability_reply(
+                    prospect_name=prospect.name,
+                    alternatives=slots,
+                    timezone=tz_rej,
+                    after_slot_rejection=True,
+                )
+                return InboundTurnDecision(
+                    action="offer_hours",
+                    reply_objective="agendar",
+                    response_class="interesado",
+                    reply_body=reply,
+                    offered_slots=[s.isoformat() for s in slots],
+                    notes="Rechazó horarios ofrecidos → nuevos huecos reales (sin postergar)",
+                )
+
     tz_name_early = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
-    skip_stale_day_alts = prefer_explicit_day_hours_over_stale_alternatives(
-        body, timezone=tz_name_early
+    general_hours = inbound_general_hours_request(body)
+    skip_stale_day_alts = (
+        general_hours
+        or prefer_explicit_day_hours_over_stale_alternatives(body, timezone=tz_name_early)
     )
 
-    meeting_booking = attempt_auto_book_from_message(
-        db,
-        campaign=campaign,
-        prospect=prospect,
-        inbound_text=body,
-        reply_objective=objective,
-        sig=sig,
-        testing=testing,
-    )
+    meeting_booking = None
+    if not general_hours:
+        meeting_booking = attempt_auto_book_from_message(
+            db,
+            campaign=campaign,
+            prospect=prospect,
+            inbound_text=body,
+            reply_objective=objective,
+            sig=sig,
+            testing=testing,
+        )
     if meeting_booking:
         ask = _ask_email_decision(meeting_booking, objective=objective, response_class=response_class)
         if ask is not None:
@@ -1240,15 +1448,19 @@ def _resolve_scheduling_core(
             reply_body=suggested_reply or None,
             notes="Ya hay reunión y el mensaje no habla de agenda",
         )
-    # Sin slot en este mensaje: recuperar día/hora/duración del hilo o reunión activa.
+    # Sin slot en este mensaje: recuperar contexto solo si ESTE inbound remite al hilo
+    # o propone día/hora explícito (nunca por interés viejo o quote citado).
+    from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+
+    explicit_in_focus = bool(
+        ci.inbound_has_explicit_meeting_slot(body) or prospect_proposed_meeting_slot(body)
+    )
     context_booking = None
-    if db is not None and inbound_mentions_scheduling(body) and (
-        refers_prior
-        or objective == "agendar"
-        or (
-            sig is not None
-            and (sig.prospect_wants_meeting or sig.explicit_meeting_commitment)
-        )
+    if (
+        db is not None
+        and not general_hours
+        and inbound_mentions_scheduling(body)
+        and (refers_prior or explicit_in_focus)
     ):
         try:
             context_booking = attempt_fulfill_from_conversation_context(
@@ -1314,11 +1526,12 @@ def _resolve_scheduling_core(
             )
             # Sin evento real: no fingir agendado; seguir al flujo de horarios/auto-book.
 
-    from app.services.meeting_slot_parser import parse_meeting_day_preference
+    from app.services.meeting_slot_parser import parse_meeting_day_preference, strip_email_reply_quotes
     from app.services.meeting_scheduling_extras import inbound_is_short_yes
 
     tz_name = (getattr(campaign, "timezone", None) or "America/Argentina/Buenos_Aires").strip()
-    day_pref = parse_meeting_day_preference(body, timezone=tz_name)
+    sched_body = strip_email_reply_quotes(body) or body
+    day_pref = parse_meeting_day_preference(sched_body, timezone=tz_name)
     scheduling_in_body = inbound_text_supports_scheduling_turn(body)
 
     # «Dale» / «ok» / «sí» a un CTA de reunión → negociar horario ya.
@@ -1421,8 +1634,49 @@ def _resolve_scheduling_core(
 
     live_calendar = _seller_google_calendar_ready(db, campaign)
 
+    if live_calendar and inbound_asks_this_calendar_week(body) and (asks_hours or scheduling_in_body):
+        week_slots = _fetch_proactive_slots(db, campaign=campaign)
+        if week_slots:
+            reply = build_proactive_availability_reply(
+                prospect_name=prospect.name,
+                alternatives=week_slots,
+                timezone=tz_name,
+                preference_label="esta semana",
+            )
+            return InboundTurnDecision(
+                action="offer_hours",
+                reply_objective=objective or "agendar",
+                response_class=response_class,
+                reply_body=reply,
+                offered_slots=[s.isoformat() for s in week_slots],
+                notes="Horarios libres esta semana (calendario)",
+            )
+
+    if live_calendar and inbound_asks_next_calendar_week(body) and (asks_hours or scheduling_in_body):
+        week_slots = _fetch_slots_next_calendar_week(db, campaign=campaign)
+        if week_slots:
+            reply = build_proactive_availability_reply(
+                prospect_name=prospect.name,
+                alternatives=week_slots,
+                timezone=tz_name,
+                preference_label="la semana que viene",
+            )
+            return InboundTurnDecision(
+                action="offer_hours",
+                reply_objective=objective or "agendar",
+                response_class=response_class,
+                reply_body=reply,
+                offered_slots=[s.isoformat() for s in week_slots],
+                notes="Horarios libres próxima semana calendario (días distintos)",
+            )
+
     # Día/franja sin hora («¿jueves?», «viernes a la tarde») → huecos reales ese día.
-    if live_calendar and day_pref is not None and not asks_link:
+    if (
+        live_calendar
+        and day_pref is not None
+        and not asks_link
+        and not inbound_asks_next_calendar_week(body)
+    ):
         slots = _fetch_slots_for_day_preference(db, campaign=campaign, preference=day_pref)
         if slots:
             reply = build_proactive_availability_reply(
@@ -1521,6 +1775,24 @@ def _resolve_scheduling_core(
                 reply_body=suggested_reply or None,
                 notes="Interés de agenda + pregunta de info: priorizar respuesta",
             )
+        if live_calendar:
+            slots = _fetch_proactive_slots(db, campaign=campaign)
+            if slots:
+                reply = build_proactive_availability_reply(
+                    prospect_name=prospect.name,
+                    alternatives=slots,
+                    timezone=tz_name,
+                    calendar_link=None,
+                    existing_reply=None,
+                )
+                return InboundTurnDecision(
+                    action="offer_hours",
+                    reply_objective=objective or "agendar",
+                    response_class=response_class,
+                    reply_body=reply,
+                    offered_slots=[s.isoformat() for s in slots],
+                    notes="Interés corto («me interesa»): ofrecer huecos reales (una vez)",
+                )
         from app.services.commercial_conversation_state import build_ask_slot_for_meeting_intent
 
         return InboundTurnDecision(

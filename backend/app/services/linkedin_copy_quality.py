@@ -185,7 +185,15 @@ def apply_linkedin_openai_delivery_guards(
     from app.services.sequence_cta_guard import (
         enforce_cta_repeat_limit,
         polish_outbound_meeting_cta,
+        scheduling_agenda_cta_satisfied,
     )
+
+    if scheduling_agenda_cta_satisfied(body):
+        from app.services.sequence_cta_guard import strip_extraneous_outbound_meeting_ctas
+
+        return strip_extraneous_outbound_meeting_ctas(
+            split_linkedin_paragraphs_if_muro(body)
+        ).strip()
 
     body = ensure_meeting_cta(body, prior_touches=prior)
     body = polish_outbound_meeting_cta(body)

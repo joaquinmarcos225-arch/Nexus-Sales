@@ -146,7 +146,7 @@ export function LinkedInAssistQueue({
     return (
       <article
         className={[
-          'flex flex-col rounded-lg border border-[#0A66C2]/30 bg-white p-2 shadow-sm ring-1 ring-[#0A66C2]/10 transition-shadow',
+          'flex min-w-0 flex-col overflow-hidden rounded-lg border border-[#0A66C2]/30 bg-white p-2 shadow-sm ring-1 ring-[#0A66C2]/10 transition-shadow',
           expanded ? 'shadow-md ring-2 ring-[#0A66C2]/35' : 'hover:shadow-md',
           readOnly ? 'opacity-75' : '',
         ].join(' ')}
@@ -182,7 +182,8 @@ export function LinkedInAssistQueue({
           {task.message ? (
             <p
               className={[
-                'mt-0.5 text-[11px] leading-snug text-nx-muted',
+                'mt-0.5 max-w-full text-[11px] leading-snug text-nx-muted',
+                'break-words [overflow-wrap:anywhere]',
                 expanded ? 'whitespace-pre-wrap' : 'line-clamp-2',
               ].join(' ')}
             >
@@ -317,7 +318,7 @@ export function LinkedInAssistQueue({
               subtitle="Contestaron · copiá la respuesta y confirmá con la tilde"
             />
             <div className="max-h-[min(28rem,50vh)] overflow-y-auto overscroll-contain pr-0.5">
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {replyFiltered.map((task) => (
                   <TaskCard key={`r-${taskKey(task)}`} task={task} readOnly={false} />
                 ))}
@@ -353,7 +354,7 @@ export function LinkedInAssistQueue({
                 }
               />
               <div className="mt-2 max-h-[min(28rem,50vh)] overflow-y-auto overscroll-contain pr-0.5">
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                   {messageTasks.map((task) => (
                     <TaskCard
                       key={`m-${day.day_offset}-${taskKey(task)}`}

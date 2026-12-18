@@ -69,7 +69,8 @@ def test_confirm_sent_requires_draft_on_repeat(
     p = _prospect()
     db = _mock_db_for_prospect(p)
 
-    las.confirm_linkedin_sent(db, p)
+    with patch.object(las, "_prospect_has_pending_linkedin_inbound", return_value=False):
+        las.confirm_linkedin_sent(db, p)
     assert p.linkedin_assisted_draft is None
     assert p.linkedin_sdr_marked_sent_at is not None
 
@@ -124,12 +125,62 @@ def test_confirm_sent_completes_generado_linkedin_touch(
     )
     db = _mock_db_for_prospect(p)
 
-    las.confirm_linkedin_sent(db, p)
+    with patch.object(las, "_prospect_has_pending_linkedin_inbound", return_value=False):
+        las.confirm_linkedin_sent(db, p)
 
     assert _touch_log(p)["4"]["status"] == TOUCH_ENVIADO
     assert "4" in json.loads(p.sequence_fired_milestones or "[]") or 4 in json.loads(
         p.sequence_fired_milestones or "[]"
     )
+
+
+def test_confirm_sent_responder_without_pending_touch_does_not_reset_clock():
+    started = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    p = _prospect(sequence_started_at=started)
+    db = _mock_db_for_prospect(p)
+    with patch.object(las, "_load_campaign", return_value=_campaign()), patch.object(
+        las, "_update_group_for_prospect"
+    ), patch.object(las, "_log_activity"), patch.object(
+        las, "_prospect_has_pending_linkedin_inbound", return_value=False
+    ), patch(
+        "app.services.prospect_sequence.complete_pending_linkedin_sequence_touch",
+        return_value=None,
+    ) as mock_complete, patch(
+        "app.services.linkedin_sequence_policy.reset_sequence_clock_after_post_connect_dm"
+    ) as mock_reset, patch(
+        "app.services.linkedin_sequence_policy.clear_post_connect_draft_meta"
+    ), patch.object(las, "followup_engine") as mock_fe:
+        mock_fe.record_ai_outbound = MagicMock()
+        mock_fe.should_close_inbound_review_on_outbound = MagicMock(return_value=False)
+        las.confirm_linkedin_sent(db, p)
+
+    mock_complete.assert_called_once()
+    mock_reset.assert_not_called()
+    assert p.sequence_started_at == started
+
+
+def test_confirm_sent_inbound_reply_does_not_reset_sequence_clock():
+    started = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    p = _prospect(sequence_started_at=started)
+    db = _mock_db_for_prospect(p)
+    with patch.object(las, "_load_campaign", return_value=_campaign()), patch.object(
+        las, "_update_group_for_prospect"
+    ), patch.object(las, "_log_activity"), patch.object(
+        las, "_prospect_has_pending_linkedin_inbound", return_value=True
+    ), patch(
+        "app.services.prospect_sequence.complete_pending_linkedin_sequence_touch"
+    ) as mock_complete, patch(
+        "app.services.linkedin_sequence_policy.reset_sequence_clock_after_post_connect_dm"
+    ) as mock_reset, patch(
+        "app.services.linkedin_sequence_policy.clear_post_connect_draft_meta"
+    ), patch.object(las, "followup_engine") as mock_fe:
+        mock_fe.record_ai_outbound = MagicMock()
+        mock_fe.should_close_inbound_review_on_outbound = MagicMock(return_value=False)
+        las.confirm_linkedin_sent(db, p)
+
+    mock_complete.assert_not_called()
+    mock_reset.assert_not_called()
+    assert p.sequence_started_at == started
 
 
 def test_confirm_sent_records_outbound_with_manual_sdr_marker():
@@ -144,7 +195,8 @@ def test_confirm_sent_records_outbound_with_manual_sdr_marker():
     ), patch.object(las, "followup_engine") as mock_fe:
         mock_fe.record_ai_outbound = MagicMock()
         mock_fe.should_close_inbound_review_on_outbound = MagicMock(return_value=False)
-        las.confirm_linkedin_sent(db, p)
+        with patch.object(las, "_prospect_has_pending_linkedin_inbound", return_value=False):
+            las.confirm_linkedin_sent(db, p)
 
     added = db.add.call_args[0][0]
     assert added.channel == "linkedin"

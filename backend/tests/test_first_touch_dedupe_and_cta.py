@@ -61,6 +61,88 @@ def test_enforce_one_meeting_cta_strips_second_question():
     assert len(extract_meeting_ctas(out)) == 1
 
 
+def test_booking_confirm_never_gets_outbound_cta_appended():
+    from datetime import UTC, datetime
+
+    from app.services.meeting_scheduling_extras import build_invite_sent_reply
+
+    body = build_invite_sent_reply(
+        prospect_name="Joaquin",
+        slot=datetime(2025, 12, 21, 9, 0, tzinfo=UTC),
+        timezone="UTC",
+        email="j@outlook.com",
+        meet_link="https://outlook.live.com/owa/?itemid=LONG",
+        via_chat=True,
+    )
+    out = ensure_meeting_cta(body)
+    assert "te agend" in out.lower()
+    assert "esta semana o la próxima" not in out
+
+
+def test_store_booking_confirm_strips_cta_even_without_inbound_reply_flag():
+    from types import SimpleNamespace
+
+    from app.services.linkedin_assisted_service import _store_linkedin_assisted_draft
+
+    body = (
+        "Listo Joaquin, te agendé para el lunes 21/12 a las 10:30.\n\n"
+        "Te mandé la invitación a j@outlook.com por correo.\n\n"
+        "Gracias Joaquin, nos vemos ahí.\n\n"
+        "¿Te viene mejor esta semana o la próxima para una llamada breve?"
+    )
+    p = SimpleNamespace(linkedin_assisted_draft=None, id=1)
+    out = _store_linkedin_assisted_draft(p, body, inbound_reply=False)
+    assert "te agend" in out.lower()
+    assert "esta semana o la próxima" not in out
+
+
+def test_store_inbound_strips_extra_meeting_cta_when_asking_mail():
+    from types import SimpleNamespace
+
+    from app.services.linkedin_assisted_service import _store_linkedin_assisted_draft
+
+    body = (
+        "Genial, el lunes 21/12 a las 09:00 entonces.\n\n"
+        "¿Me pasás tu mail así te mando la invitación?\n\n"
+        "¿Te viene mejor esta semana o la próxima para una llamada breve?"
+    )
+    p = SimpleNamespace(linkedin_assisted_draft=None, id=1)
+    out = _store_linkedin_assisted_draft(p, body, inbound_reply=True)
+    assert "¿Me pasás tu mail" in out
+    assert "esta semana o la próxima para una llamada breve" not in out
+
+
+def test_ask_email_reply_does_not_get_outbound_cta_appended():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.services.meeting_scheduling_extras import build_ask_email_reply
+
+    body = build_ask_email_reply(
+        prospect_name="Joaquin",
+        slot=datetime(2025, 12, 21, 9, 0, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires")),
+        timezone="America/Argentina/Buenos_Aires",
+    )
+    out = ensure_meeting_cta(body)
+    assert "¿Me pasás tu mail" in out
+    assert "esta semana o la próxima para una llamada breve" not in out
+    assert out.count("?") == 1
+
+
+def test_polish_queue_draft_keeps_outbound_meeting_cta():
+    from app.services.sequence_cta_guard import polish_linkedin_assisted_queue_draft
+
+    body = (
+        "Hola Joaquin,\n\n"
+        "Soy Joaquín de CostGuard. Vi que sos CTO en CostGuard, y con Nexus Sales "
+        "automatizamos prospección multicanal.\n\n"
+        "¿Te viene mejor esta semana o la próxima para una llamada breve?"
+    )
+    out = polish_linkedin_assisted_queue_draft(body)
+    assert "esta semana o la próxima" in out
+    assert len(extract_meeting_ctas(out)) == 1
+
+
 def test_charlamos_question_is_meeting_cta_no_duplicate_append():
     """LinkedIn FU: «charlamos» + CTA banco no deben convivir."""
     solo_charlamos = (

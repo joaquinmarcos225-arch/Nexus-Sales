@@ -6,6 +6,7 @@ Enforcement determinístico (no salteable por la IA).
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from app.services.sequence_cta_guard import (
     _CTA_ALTERNATIVES,
@@ -89,14 +90,28 @@ def strip_close_family(body: str) -> str:
     return text.strip()
 
 
-def ensure_meeting_cta(body: str, *, prior_touches: list[dict] | None = None) -> str:
+def ensure_meeting_cta(
+    body: str,
+    *,
+    prior_touches: list[dict] | None = None,
+    prospect: Any | None = None,
+) -> str:
     """Si no hay CTA en pregunta, agrega uno (y saca soft invites duplicados)."""
     from app.services.sequence_cta_guard import (
         extract_soft_meeting_ctas,
+        scheduling_agenda_cta_satisfied,
+        should_suppress_generic_meeting_cta_append,
+        strip_extraneous_outbound_meeting_ctas,
         strip_soft_meeting_ctas,
     )
 
     text = (body or "").strip()
+
+    if scheduling_agenda_cta_satisfied(text) or should_suppress_generic_meeting_cta_append(
+        prospect
+    ):
+        return strip_extraneous_outbound_meeting_ctas(text, prospect=prospect)
+
     if extract_meeting_ctas(text):
         # Soft + hard no deben convivir.
         return strip_soft_meeting_ctas(text) if extract_soft_meeting_ctas(text) else text

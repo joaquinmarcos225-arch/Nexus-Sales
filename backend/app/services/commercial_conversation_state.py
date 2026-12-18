@@ -131,9 +131,28 @@ def substantive_inbound_body(text: str | None) -> str:
     return body or raw
 
 
+def inbound_focus_message(text: str | None) -> str:
+    """
+    Solo lo que el prospecto escribió en ESTE mensaje (sin quote del hilo ni ack vacío).
+    Regla producto: clasificar y responder al inbound actual, nunca al mail citado.
+    """
+    from app.services.meeting_slot_parser import strip_email_reply_quotes
+
+    stripped = strip_email_reply_quotes(text) or (text or "").strip()
+    focused = substantive_inbound_body(stripped) or stripped
+    return (focused or "").strip()
+
+
 def inbound_has_meeting_intent(text: str | None) -> bool:
     """True solo si el cuerpo sustantivo (sin ack inicial) habla de agenda."""
     if ci.inbound_busy_postpone_not_scheduling(text):
+        return False
+    from app.services.inbound_turn_orchestrator import inbound_asks_for_available_hours
+    from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+
+    if inbound_asks_for_available_hours(text) and not prospect_proposed_meeting_slot(
+        substantive_inbound_body(text) or text
+    ):
         return False
     core = substantive_inbound_body(text)
     if not core:
@@ -274,21 +293,40 @@ def inbound_already_gave_data_complaint(text: str | None) -> bool:
     return bool(_ALREADY_GAVE_DATA_RE.search(folded))
 
 
+_SHORT_POSITIVE_INTEREST = frozenset(
+    {
+        "me interesa",
+        "interesante",
+        "dale",
+        "perfecto",
+        "ok",
+        "si",
+        "sí",
+        "genial",
+        "buenisimo",
+        "buenísimo",
+    }
+)
+
+
 def inbound_requires_orchestrator(prospect: Prospect, inbound_text: str | None) -> bool:
     """True → no usar LLM aislado; pasar por resolve_inbound_scheduling_reply."""
     body = (inbound_text or "").strip()
     if not body:
         return False
-    if extras.extract_email(body):
-        return True
-    from app.services.inbound_turn_orchestrator import inbound_mentions_scheduling, inbound_refers_to_prior_schedule
-
     try:
         from app.services.whatsapp_reply_compose import inbound_is_info_question
 
         info_q = inbound_is_info_question(body)
     except Exception:
         info_q = False
+    folded = ci.fold_accents(body.strip().lower().rstrip("."))
+    if not info_q and folded in _SHORT_POSITIVE_INTEREST:
+        return True
+    if extras.extract_email(body):
+        return True
+    from app.services.inbound_turn_orchestrator import inbound_mentions_scheduling, inbound_refers_to_prior_schedule
+
     # Pregunta de info (onboarding/CRM/etc.): no forzar orquestador de agenda.
     if not info_q and (
         inbound_mentions_scheduling(body) or inbound_refers_to_prior_schedule(body)
@@ -516,6 +554,14 @@ def try_advance_meeting_booking(
     from app.services.meeting_slot_parser import strip_email_reply_quotes
 
     body = strip_email_reply_quotes(inbound_text) or (inbound_text or "").strip()
+    from app.services.inbound_turn_orchestrator import inbound_asks_for_available_hours
+
+    if inbound_asks_for_available_hours(body):
+        from app.services.meeting_slot_parser import prospect_proposed_meeting_slot
+
+        if not prospect_proposed_meeting_slot(body):
+            return None
+
     email_in_new_reply = extras.extract_email_from_inbound_reply(body)
 
     meeting = _active_meeting_row(db, prospect)
@@ -684,6 +730,14 @@ def try_advance_meeting_booking(
 
             # Si pide NUESTROS huecos, no repreguntar: deja pasar al offer_hours.
             if _asks_hours(body):
+                return None
+            comm_chat = _commercial(prospect)
+            slot_already = (
+                extras.pending_slot(prospect) is not None
+                or extras.reserved_slot_for_email_booking(prospect) is not None
+                or _slot_from_commercial_block(prospect, tz) is not None
+            )
+            if comm_chat.get("status") == "collecting_email" and slot_already:
                 return None
             if (
                 inbound_mentions_scheduling(body)
