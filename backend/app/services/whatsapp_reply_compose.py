@@ -1812,7 +1812,15 @@ def ensure_info_question_handled(
     )
 
 
-def _polish_whatsapp_inbound_reply(text: str) -> str:
+def _polish_whatsapp_inbound_reply(text: str, *, from_openai: bool = False) -> str:
+    t = (text or "").strip()
+    if from_openai or not t:
+        return t
+    return polish_whatsapp_orchestrator_reply(t)
+
+
+def polish_whatsapp_orchestrator_reply(text: str) -> str:
+    """Réplicas de agenda/plantilla: burbujas WA (no reescribe IA libre)."""
     from app.services.outbound_text_normalize import normalize_inbound_reply_body
 
     return normalize_inbound_reply_body((text or "").strip(), channel="whatsapp")
@@ -2360,9 +2368,39 @@ def compose_whatsapp_inbound_reply(
         seller_country = ""
     from app.services.outreach_language import dialect_from_country, dialect_prompt_block
 
+    from app.services import conversation_intelligence as ci
+    from app.services.commercial_conversation_state import (
+        inbound_has_meeting_intent,
+        inbound_requires_orchestrator,
+    )
+    from app.services.openai_inbound_free import inbound_channel_structure_prompt
+
+    prior_interest = (prospect.interest_level or "low").strip() or "low"
+    reply_objective = "seguimiento"
+    try:
+        sig = ci.build_signals_from_keywords(
+            ci.normalize_inbound_text_for_classification(inbound_text),
+            prior_interest,
+        )
+        response_class, _ = ci.classify_commercial_response(inbound_text, sig)
+        reply_objective = ci.resolve_reply_objective(
+            text=inbound_text,
+            sig=sig,
+            response_class=response_class,
+        )
+    except Exception:
+        sig = None
+
+    scheduling_stage = bool(
+        inbound_requires_orchestrator(prospect, inbound_text)
+        or inbound_has_meeting_intent(inbound_text)
+        or (reply_objective or "").strip().lower() == "agendar"
+    )
+
     education = (
         f"{education}\n\n{_WA_REPLY_RULES}{_meeting_already_booked_rule(db, prospect, campaign)}"
-        f"{dialect_prompt_block(dialect_from_country(seller_country))}"
+        f"{dialect_prompt_block(dialect_from_country(seller_country))}\n\n"
+        f"{inbound_channel_structure_prompt('whatsapp', scheduling=scheduling_stage)}"
     )
 
     # Cualquier pregunta de info: la IA interpreta primero (no lista de frases).
@@ -2416,6 +2454,7 @@ def compose_whatsapp_inbound_reply(
                 max_words=word_cap,
                 inbound_channel="whatsapp",
                 inbound_product_passthrough=inbound_product_free,
+                scheduling_stage=scheduling_stage,
             )
             from app.services.sequence_cta_guard import enforce_one_meeting_cta_per_message
 
@@ -2604,7 +2643,7 @@ def compose_whatsapp_inbound_reply(
                         pitched = _answer_open_product_ask_from_ficha(campaign)
                         if pitched:
                             safe = pitched
-                    safe = _polish_whatsapp_inbound_reply(safe)
+                    safe = _polish_whatsapp_inbound_reply(safe, from_openai=True)
                     return strip_chat_name_vocative(safe, prospect)
         except Exception:
             logger.exception(

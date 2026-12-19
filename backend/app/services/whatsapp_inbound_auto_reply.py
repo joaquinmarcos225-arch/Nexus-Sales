@@ -1503,6 +1503,27 @@ def deliver_whatsapp_auto_reply_for_inbound(
     if not (reply_body or "").strip():
         return _skip("skipped", "sin texto de réplica")
 
+    try:
+        from app.services.commercial_conversation_state import inbound_requires_orchestrator
+        from app.services.whatsapp_reply_compose import polish_whatsapp_orchestrator_reply
+
+        brain_action = getattr(brain, "action", None) if brain is not None else None
+        if locked_early or inbound_requires_orchestrator(
+            prospect, body
+        ) or brain_action in {
+            "ask_email",
+            "ask_slot",
+            "booked",
+            "alternatives",
+            "offer_hours",
+            "calendar_link",
+            "canceled",
+            "booking_failed",
+        }:
+            reply_body = polish_whatsapp_orchestrator_reply(reply_body)
+    except Exception:
+        logger.debug("wa orchestrator structure polish failed", exc_info=True)
+
     # «No gracias» → cierre + dejar de mirar este chat (no reabrir venta).
     from app.services.whatsapp_reply_compose import (
         apply_whatsapp_rejection_closeout,

@@ -423,6 +423,10 @@ def prepare_whatsapp_reply_after_inbound(
             prospect, campaign, inbound_text=inbound_text, db=db
         )
     draft = strip_whatsapp_email_signature(draft or "")
+    if decision.action in scheduling_actions and (draft or "").strip():
+        from app.services.whatsapp_reply_compose import polish_whatsapp_orchestrator_reply
+
+        draft = polish_whatsapp_orchestrator_reply(draft)
     # Nunca encolar texto de operador (Integraciones / reconexión).
     low_final = draft.lower()
     if "configuraci" in low_final and "integraciones" in low_final:

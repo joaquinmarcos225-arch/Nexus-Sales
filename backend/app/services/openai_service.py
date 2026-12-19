@@ -354,6 +354,21 @@ def inbound_text_needs_substantive_answer(text: str | None) -> bool:
     t = (text or "").strip().lower()
     if len(t) < 8:
         return False
+    from app.services.inbound_turn_orchestrator import (
+        inbound_asks_for_available_hours,
+        inbound_asks_next_calendar_week,
+        inbound_asks_this_calendar_week,
+        inbound_rejects_offered_slots,
+    )
+
+    # «¿y para esta semana?» lleva ? pero es agenda, no pitch de producto.
+    if (
+        inbound_asks_for_available_hours(text)
+        or inbound_asks_this_calendar_week(text)
+        or inbound_asks_next_calendar_week(text)
+        or inbound_rejects_offered_slots(text)
+    ):
+        return False
     # «¿qué horarios tenés el martes?» es agenda, no pregunta de producto.
     if _HOURS_ONLY_ASK_RE.search(t):
         productish = any(h in t for h in _SUBSTANTIVE_QUESTION_HINTS)
@@ -1249,11 +1264,13 @@ def generate_gmail_draft_email(
     inbound_raw = (last_prospect_inbound or "").strip()
     substantive = prospect_substantive_questions or inbound_text_needs_substantive_answer(inbound_raw)
     from app.services.openai_inbound_free import (
-        EMAIL_INBOUND_BODY_FORMAT,
         INBOUND_PRODUCT_FINAL_BANNER,
         email_inbound_product_passthrough,
+        inbound_channel_structure_prompt,
         product_brief_for_inbound_prompt,
     )
+
+    email_structure = inbound_channel_structure_prompt("email")
 
     inbound_product_passthrough = email_inbound_product_passthrough(
         inbound_raw=inbound_raw,
@@ -1364,9 +1381,10 @@ def generate_gmail_draft_email(
                 "PROHIBIDO ABSOLUTO: explicar producto, listar features, propuesta de valor, "
                 "link genérico de calendario, CTA de venta, 'Plataforma Nexus integra…'.\n\n"
             )
-            + "Respondé SOLO con JSON válido:\n"
+            + email_structure
+            + "\nRespondé SOLO con JSON válido:\n"
             '{"subject":"...","body":"..."}\n'
-            "- body: máximo 4 líneas.\n"
+            "- body: máximo 4 líneas; párrafos con \\n\\n (no un solo bloque).\n"
         )
         max_tokens = 280
         temp = 0.45
@@ -1375,6 +1393,7 @@ def generate_gmail_draft_email(
             resolve_voice_global(campaign)
             + behavior_block
             + _education_block(education)
+            + email_structure
             + "\n\nRol: redactás UN correo en español (B2B) como respuesta en un hilo existente. "
             "El prospecto pidió espacio, timing o volver más adelante (postergación blanda). "
             "Objetivo: reconocer su pedido, cerrar con calidez y confirmar que vas a respetar el timing. "
@@ -1387,7 +1406,8 @@ def generate_gmail_draft_email(
             "PROHIBIDO usar nombres propios del prospecto, empresa como única palabra si suena a persona, "
             "preguntas largas o frases de reunión en el asunto.\n"
             "- body: saludo con primer nombre; tono humano (podés un solo emoji tipo 👍 si encaja); "
-            "confirmá que le vas a escribir cuando acordaron / en unos días; sin listas ni markdown.\n"
+            "confirmá que le vas a escribir cuando acordaron / en unos días; sin listas ni markdown; "
+            "línea en blanco entre párrafos.\n"
         )
         max_tokens = 420
         temp = 0.55
@@ -1396,11 +1416,13 @@ def generate_gmail_draft_email(
             "- body: saludo con primer nombre; tono humano.\n"
             "  Máximo 3 líneas: celebrá el avance hacia reunión + link de agenda O pregunta día/hora.\n"
             "  PROHIBIDO explicar producto, features o propuesta de valor.\n"
+            "  Párrafos separados con línea en blanco si hay más de una idea.\n"
         )
         system = (
             resolve_voice_inbound_schedule(campaign)
             + behavior_block
             + _education_block(education)
+            + inbound_channel_structure_prompt("email", scheduling=True)
             + "\n\nRol: el prospecto quiere coordinar reunión. ETAPA AGENDAR.\n"
             "OBJETIVO ÚNICO: día/hora o link de agenda. Cero pitch.\n\n"
             "Respondé SOLO con JSON válido (sin markdown) con claves exactas:\n"
@@ -1413,12 +1435,9 @@ def generate_gmail_draft_email(
     else:
         body_lines = _inbound_body_line_hint(policy, substantive=substantive)
         free_block = ""
+        free_block = "\n\n" + email_structure
         if inbound_product_passthrough:
-            free_block = (
-                "\n\n"
-                + INBOUND_PRODUCT_FINAL_BANNER
-                + EMAIL_INBOUND_BODY_FORMAT
-            )
+            free_block += "\n\n" + INBOUND_PRODUCT_FINAL_BANNER
         system = (
             resolve_voice_inbound_consultative(campaign)
             + behavior_block
@@ -1751,10 +1770,32 @@ def generate_inbound_response(
         and defer_product_to_call
     )
 
-    if scheduling_stage:
-        system = resolve_voice_inbound_schedule(campaign) + behavior_prompt_section(policy) + _education_block(education)
+    from app.services.openai_inbound_free import inbound_channel_structure_prompt
+
+    ch_hint = str(campaign.get("preferred_channel_hint") or campaign.get("channel") or "email").lower()
+    if "whatsapp" in ch_hint or ch_hint in ("wa",):
+        structure = inbound_channel_structure_prompt("whatsapp", scheduling=scheduling_stage)
+    elif "linkedin" in ch_hint or ch_hint in ("li",):
+        structure = inbound_channel_structure_prompt("linkedin", scheduling=scheduling_stage)
     else:
-        system = resolve_voice_inbound_consultative(campaign) + behavior_prompt_section(policy) + _education_block(education)
+        structure = inbound_channel_structure_prompt("email", scheduling=scheduling_stage)
+
+    if scheduling_stage:
+        system = (
+            resolve_voice_inbound_schedule(campaign)
+            + behavior_prompt_section(policy)
+            + _education_block(education)
+            + "\n\n"
+            + structure
+        )
+    else:
+        system = (
+            resolve_voice_inbound_consultative(campaign)
+            + behavior_prompt_section(policy)
+            + _education_block(education)
+            + "\n\n"
+            + structure
+        )
 
     vp = product.get("value_proposition") or ""
     vp_full = (vp[:520] + ("…" if len(vp or "") > 520 else "")) if vp else ""
@@ -1859,7 +1900,8 @@ def generate_inbound_response(
         + "Si send_info: respondé con bullets mentales en prosa (qué hace, para quién, beneficio) — no solo 'mandamos PDF'.\n"
         f"Historial:\n{_conversation_digest(conversation_history)}\n\n"
         f"MENSAJE DEL PROSPECTO:\n{inbound_message}\n\n"
-        f"Máximo {max_lines} líneas cortas en total. Texto plano."
+        f"Máximo {max_lines} líneas cortas en total. Texto plano. "
+        "Separá bloques con línea en blanco según el formato del canal (no un solo párrafo)."
     )
     out = _chat(
         system,
@@ -1887,6 +1929,7 @@ def generate_linkedin_inbound_reply(
     max_words: int | None = None,
     inbound_channel: str | None = None,
     inbound_product_passthrough: bool = False,
+    scheduling_stage: bool = False,
 ) -> str:
     """
     Réplica LinkedIn/WhatsApp inbound: personalizada, breve, anclada al mensaje.
@@ -1955,14 +1998,13 @@ def generate_linkedin_inbound_reply(
     )
     ch_lower = (inbound_channel or "").strip().lower()
     is_wa = ch_lower == "whatsapp" or "whatsapp" in str(campaign.get("name") or "").lower()
-    if is_wa:
-        from app.services.openai_inbound_free import WA_INBOUND_BUBBLE_FORMAT
+    from app.services.openai_inbound_free import inbound_channel_structure_prompt
 
-        system = system + "\n" + WA_INBOUND_BUBBLE_FORMAT
-    elif ch_lower in ("linkedin", "li", ""):
-        from app.services.openai_inbound_free import LI_INBOUND_DM_FORMAT
-
-        system = system + "\n" + LI_INBOUND_DM_FORMAT
+    wa_ch = "whatsapp" if is_wa else "linkedin"
+    system = system + "\n\n" + inbound_channel_structure_prompt(
+        wa_ch,
+        scheduling=bool(scheduling_stage),
+    )
     channel_label = "WhatsApp" if is_wa else "LinkedIn"
     user_prompt = (
         f"Escribí UN solo mensaje de {channel_label} como réplica al prospecto.\n\n"
@@ -1977,6 +2019,7 @@ def generate_linkedin_inbound_reply(
         + f"Historial reciente:\n{_conversation_digest(conversation_history)}\n\n"
         f"MENSAJE DEL PROSPECTO (respondé esto):\n{inbound_raw}\n\n"
         f"Máximo {word_cap} palabras. Sin firma. Sin plantillas genéricas. "
+        "Separá bloques con línea en blanco (formato del canal); prohibido muro en un solo párrafo. "
         "Terminá la idea completa (prohibido cortar a medias). "
         "Si preguntan integración/conexión con una tool, respondé eso — no armes un vs. "
         "Si hablás del producto: mismos hechos de ficha, redacción un poco distinta a veces "

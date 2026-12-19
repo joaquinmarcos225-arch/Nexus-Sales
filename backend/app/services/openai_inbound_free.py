@@ -12,6 +12,13 @@ TENANT_PRODUCT_ISOLATION = (
     "Prohibido mezclar otro cliente, Nexus genérico u ofertas ajenas.\n"
 )
 
+INBOUND_AI_PASSTHROUGH_RULE = (
+    "ENTREGA (INBOUND):\n"
+    "- Tu texto se envía TAL CUAL: Nexus no reordena, no parte ni reescribe párrafos después.\n"
+    "- Aplicá vos desde el primer borrador el formato del canal (bloques con línea en blanco).\n"
+    "- PROHIBIDO un solo párrafo/muro cuando la respuesta tiene más de una idea.\n"
+)
+
 INBOUND_PRODUCT_FINAL_BANNER = (
     "ENTREGA FINAL (INBOUND PRODUCTO / INFO):\n"
     "- Tu réplica es lo que envía Nexus. No la reescribimos después.\n"
@@ -23,7 +30,8 @@ INBOUND_PRODUCT_FINAL_BANNER = (
 
 WA_INBOUND_BUBBLE_FORMAT = (
     "FORMATO WhatsApp: 2–3 micro-párrafos cortos separados por línea en blanco "
-    "(cada párrafo = una burbuja). Oración completa en cada uno; no cortes a mitad de frase.\n"
+    "(cada párrafo = una burbuja). Orden: respuesta al mensaje · (opcional) valor breve · "
+    "CTA suave. Oración completa en cada bloque; no cortes a mitad de frase.\n"
 )
 
 LI_INBOUND_DM_FORMAT = (
@@ -32,9 +40,43 @@ LI_INBOUND_DM_FORMAT = (
 )
 
 EMAIL_INBOUND_BODY_FORMAT = (
-    "FORMATO email: 2–4 párrafos con línea en blanco entre temas; oraciones completas; "
-    "contestá la pregunta antes del CTA suave al final.\n"
+    "FORMATO email: 2–4 párrafos con línea en blanco (\\n\\n) entre temas; oraciones completas; "
+    "orden habitual: saludo · respuesta al mensaje · (opcional) cierre o CTA suave al final; "
+    "contestá la pregunta antes de empujar agenda.\n"
 )
+
+
+def inbound_channel_structure_prompt(
+    channel: str,
+    *,
+    scheduling: bool = False,
+    include_passthrough_rule: bool = True,
+) -> str:
+    """Bloque de prompt: estructura del canal (sin post-proceso en código)."""
+    ch = (channel or "email").strip().lower()
+    parts: list[str] = []
+    if include_passthrough_rule:
+        parts.append(INBOUND_AI_PASSTHROUGH_RULE)
+    if ch in ("whatsapp", "wa"):
+        parts.append(WA_INBOUND_BUBBLE_FORMAT)
+        if scheduling:
+            parts.append(
+                "Agenda en WA: 2 bloques (reconocimiento + día/hora o link); línea en blanco entre ellos.\n"
+            )
+    elif ch in ("linkedin", "li"):
+        parts.append(LI_INBOUND_DM_FORMAT)
+        if scheduling:
+            parts.append(
+                "Agenda en DM: 2 bloques (ack + propuesta de horario/link); línea en blanco entre ellos.\n"
+            )
+    else:
+        parts.append(EMAIL_INBOUND_BODY_FORMAT)
+        if scheduling:
+            parts.append(
+                "Agenda en mail: 2–3 párrafos cortos (saludo · coordinación · cierre); "
+                "línea en blanco entre párrafos.\n"
+            )
+    return "\n".join(parts)
 
 
 def email_inbound_product_passthrough(
