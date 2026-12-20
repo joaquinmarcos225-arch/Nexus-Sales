@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import UTC, datetime
 from typing import Any
 
@@ -196,6 +197,12 @@ def activate_paid_plan(
         company.mp_payer_email = mp_payer_email
 
     if grant_credits:
+        real = (os.getenv("NEXUS_REAL_MODE") or "").strip().lower() in ("1", "true", "yes", "on")
+        pay_provider = (provider or "").strip().lower()
+        if real and pay_provider == PROVIDER_STRIPE and not (stripe_subscription_id or "").strip():
+            raise CreditError(
+                "Stripe sin subscription_id: no se acreditan créditos (evita checkout fantasma en prod)."
+            )
         amount = credits_for_plan(plan)
         label = plan_definition(plan).label
         already_same = (

@@ -48,8 +48,8 @@ class ContactPlanDef:
 CUSTOM_PRICE_PER_CREDIT_USD = 0.50
 CUSTOM_COGS_PER_CREDIT_USD = 0.15
 
-# Starter $300→600 · Growth $500→1.000 · Scaler $700→2.000 · Elite $900→3.000
-# ($/crédito: 0.50 · 0.50 · 0.35 · 0.30). Custom = a medida.
+# Starter $300→600 · Growth $500→1.000 · Scaler $700→1.500 · Elite $900→3.000
+# ($/crédito: 0.50 · 0.50 · ~0.47 · 0.30). Custom = a medida.
 
 
 def _tools_budget(credits: int) -> tuple[float, float, float]:
@@ -63,7 +63,7 @@ def _tools_budget(credits: int) -> tuple[float, float, float]:
 
 _STARTER_TOOLS = _tools_budget(600)
 _GROWTH_TOOLS = _tools_budget(1_000)
-_SCALER_TOOLS = _tools_budget(2_000)
+_SCALER_TOOLS = _tools_budget(1_500)
 _ELITE_TOOLS = _tools_budget(3_000)
 
 
@@ -91,7 +91,7 @@ CONTACT_PLANS: dict[str, ContactPlanDef] = {
     "scaler": ContactPlanDef(
         key="scaler",
         label="Scaler",
-        monthly_contact_credits=2_000,
+        monthly_contact_credits=1_500,
         description="Operación comercial multicanal a escala.",
         price_usd=700.0,
         openai_usd=_SCALER_TOOLS[0],

@@ -2,7 +2,7 @@
 export const CONTACT_PLAN_CREDITS = {
   starter: 600,
   growth: 1_000,
-  scaler: 2_000,
+  scaler: 1_500,
   elite: 3_000,
   custom: 0,
 }

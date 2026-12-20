@@ -344,7 +344,17 @@ def renew_due_plan_credits(session: Session, *, now: datetime | None = None) -> 
             skipped += 1
             continue
 
+        from app.services.ops_agenda import company_skips_plan_payment_block
+
+        if company_skips_plan_payment_block(company):
+            skipped += 1
+            continue
+
         if company_can_auto_renew(company):
+            provider = (company.billing_provider or "").strip().lower()
+            if provider == "stripe" and not (getattr(company, "stripe_subscription_id", None) or "").strip():
+                skipped += 1
+                continue
             period_end = company.billing_period_end
             if period_end is not None and _as_utc(period_end) > now:
                 # La pasarela todavía no cerró el período: acredita el webhook de pago.

@@ -59,12 +59,16 @@ def billing_dev_mode() -> bool:
     Demo sin cobro real.
     - BILLING_DEV_MODE=1 → forzar on
     - BILLING_DEV_MODE=0 → forzar off
-    - Sin pasarela real → on
+    - NEXUS_REAL_MODE=1 → off salvo BILLING_DEV_MODE=1 explícito (prod no cobra en falso)
+    - Sin pasarela real → on (solo entornos dev locales)
     """
     raw = (os.getenv("BILLING_DEV_MODE") or "").strip().lower()
     if raw in ("1", "true", "yes", "on"):
         return True
     if raw in ("0", "false", "no", "off"):
+        return False
+    real = (os.getenv("NEXUS_REAL_MODE") or "").strip().lower() in ("1", "true", "yes", "on")
+    if real:
         return False
     return not stripe_configured() and not mp_configured() and not dlocal_configured()
 
