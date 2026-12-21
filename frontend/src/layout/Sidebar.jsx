@@ -1,6 +1,5 @@
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext.jsx'
-import { tourIdFromNavIcon } from '../data/tutorialSteps.js'
 import { isNavItemActive, sidebarNavForRole, ROLE_LABELS, normalizeRole } from '../data/navigation'
 import { APP_NAME } from '../utils/constants'
 import { NavIcon } from './NavIcon.jsx'
@@ -105,7 +104,6 @@ export function Sidebar({ collapsed, onNavigate }) {
                 to={item.to}
                 end={item.end === true && !item.activePrefix}
                 title={collapsed ? item.label : undefined}
-                data-tour={tourIdFromNavIcon(item.icon) || undefined}
                 className={() =>
                   navClass({
                     isActive: isNavItemActive(location.pathname, item),

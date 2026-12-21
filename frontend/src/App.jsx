@@ -35,7 +35,6 @@ import DashboardSectionOutreach from './pages/dashboard/DashboardSectionOutreach
 import DashboardSectionResponder from './pages/dashboard/DashboardSectionResponder.jsx'
 import DashboardPipelinePage from './pages/dashboard/DashboardPipelinePage.jsx'
 import PrimerCliente48hPage from './pages/ayuda/PrimerCliente48hPage.jsx'
-import { TutorialProvider } from './context/TutorialContext.jsx'
 export default function App() {
   return (
     <BrowserRouter>
@@ -79,9 +78,7 @@ export default function App() {
               <ProtectedRoute>
                 <CompanyProvider>
                   <DashboardAnalyticsProvider>
-                    <TutorialProvider>
-                      <AppShell />
-                    </TutorialProvider>
+                    <AppShell />
                   </DashboardAnalyticsProvider>
                 </CompanyProvider>
               </ProtectedRoute>

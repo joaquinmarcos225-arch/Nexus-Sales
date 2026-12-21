@@ -631,16 +631,6 @@ body {
   background: var(--color-nx-card-muted);
 }
 
-/* Tour guiado — resalta el elemento real (sin capa que tape la UI) */
-.nx-tour-spotlight {
-  position: relative;
-  z-index: 210;
-  border-radius: 0.75rem;
-  outline: 3px solid var(--color-nx-brand);
-  outline-offset: 3px;
-  box-shadow: 0 0 0 1px rgb(255 255 255), 0 0 20px rgb(220 38 38 / 0.35);
-}
-
 .nx-chip {
   display: inline-flex;
   align-items: center;

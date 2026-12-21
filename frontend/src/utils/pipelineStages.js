@@ -2,7 +2,7 @@
 
 export const PIPELINE_STAGES = [
   { key: 'interesado', label: 'Interesados', tone: 'green' },
-  { key: 'reunion_agendada', label: 'Reunión agendada', tone: 'hot' },
+  { key: 'reunion_agendada', label: 'Reunión agendada', tone: 'green' },
   { key: 'reunion_pendiente', label: 'Reunión pendiente', tone: 'warm' },
   { key: 'respondio', label: 'Respondieron', tone: 'warm' },
   { key: 'en_secuencia', label: 'En secuencia', tone: 'neutral' },
