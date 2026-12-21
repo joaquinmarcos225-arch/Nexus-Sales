@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { PageHeader } from '../../layout/PageHeader'
 import { AlertBanner } from '../../components/AlertBanner.jsx'
 import { useCompany } from '../../context/CompanyContext.jsx'
 import {
@@ -162,9 +161,6 @@ export default function DashboardSectionGoLive() {
 
   return (
     <>
-      <PageHeader
-        title="Go-live"
-      />
       <AlertBanner message={error} onDismiss={() => setError(null)} />
 
       {loading ? <p className="text-sm text-nx-muted">Evaluando readiness…</p> : null}

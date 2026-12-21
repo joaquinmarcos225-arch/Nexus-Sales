@@ -1,5 +1,4 @@
 import { Link } from 'react-router-dom'
-import { PageHeader } from '../../layout/PageHeader'
 import { useDashboardAnalytics } from '../../context/DashboardAnalyticsContext.jsx'
 import { AlertBanner } from '../../components/AlertBanner.jsx'
 import { SortFilterTable } from '../../components/dashboard/SortFilterTable.jsx'
@@ -13,19 +12,25 @@ import {
   Pie,
   PieChart,
   ResponsiveContainer,
-  Scatter,
-  ScatterChart,
   Tooltip,
   XAxis,
   YAxis,
-  ZAxis,
 } from 'recharts'
-import { NX_CHART, NX_CHART_GRID, NX_CHART_LEGEND, NX_CHART_SERIES, NX_CHART_TOOLTIP, averageBy, chartAvgCaption, enrichSlicesWithPct, formatPctRate, pieTooltipWithPct } from '../../utils/chartTheme.js'
+import {
+  NX_CHART_GRID,
+  NX_CHART_LEGEND,
+  NX_CHART_SERIES,
+  NX_CHART_TOOLTIP,
+  NX_CHART_VOLUME,
+  NX_CHART,
+  averageBy,
+  chartAvgCaption,
+  enrichSlicesWithPct,
+  formatPctRate,
+  pieTooltipWithPct,
+} from '../../utils/chartTheme.js'
 import { ChannelFunnelTable } from '../../components/dashboard/ChannelFunnelTable.jsx'
-import { VariantFunnelTable } from '../../components/dashboard/VariantFunnelTable.jsx'
-import { MessageLearningPanel } from '../../components/dashboard/MessageLearningPanel.jsx'
-import { InboundReplyLearningPanel } from '../../components/dashboard/InboundReplyLearningPanel.jsx'
-
+import { channelChartFill } from '../../components/dashboard/funnelInsightUi.jsx'
 export default function DashboardSectionOutreach() {
   const { data, loading, error, refresh } = useDashboardAnalytics()
   const rows = (data?.campaigns ?? []).map((c) => ({
@@ -50,19 +55,26 @@ export default function DashboardSectionOutreach() {
 
   const avgMensajes = averageBy(chartData, 'mensajes')
 
-  const scatterData = (data?.scatter_response_vs_messages ?? []).map((row, i) => ({
-    x: Number(row.messages_sent) || 0,
-    y: Number(row.responses) || 0,
-    z: 80,
-    name: String(row.campaign || `C${i}`),
-  }))
+  const campaignResponseRates = [...rows]
+    .map((c) => {
+      const rate = c.messages_sent > 0 ? c.prospects_responded / c.messages_sent : 0
+      return {
+        name: c.name.length > 24 ? `${c.name.slice(0, 23)}…` : c.name,
+        campaignName: c.name,
+        tasaPct: Number((rate * 100).toFixed(1)),
+        mensajes: c.messages_sent,
+        respuestas: c.prospects_responded,
+      }
+    })
+    .sort((a, b) => b.tasaPct - a.tasaPct)
+
+  const hasResponseRateData = campaignResponseRates.some((r) => r.mensajes > 0)
+  const RESPONSE_RATE_ROW_PX = 32
+  const responseRateInnerHeight = Math.max(120, campaignResponseRates.length * RESPONSE_RATE_ROW_PX + 28)
+  const responseRateScrollable = campaignResponseRates.length > 6
 
   return (
     <>
-      <PageHeader
-        title="Outreach"
-        description="Volumen outbound y qué canal convierte (respuestas y reuniones)."
-      />
       <AlertBanner message={error} onDismiss={() => void refresh()} />
 
       {loading ? (
@@ -116,27 +128,6 @@ export default function DashboardSectionOutreach() {
             <ChannelFunnelTable rows={data?.channel_funnel ?? []} />
           </div>
 
-          <div className="nx-card mb-4 p-4">
-            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">
-              Conversión por variante A/B
-            </p>
-            <VariantFunnelTable rows={data?.variant_funnel ?? []} />
-          </div>
-
-          <div className="nx-card mb-4 p-4">
-            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">
-              Qué está funcionando
-            </p>
-            <MessageLearningPanel rows={data?.message_learning ?? []} />
-          </div>
-
-          <div className="nx-card mb-4 p-4">
-            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-nx-muted">
-              Respuestas a inbound: qué funciona
-            </p>
-            <InboundReplyLearningPanel rows={data?.inbound_reply_learning ?? []} />
-          </div>
-
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="h-72 w-full rounded-xl border border-nx-border bg-nx-card p-4">
               <p className="mb-0.5 text-xs font-semibold text-nx-muted">Mensajes por campaña</p>
@@ -167,8 +158,15 @@ export default function DashboardSectionOutreach() {
                     label={channelData.length ? PiePercentLabel : false}
                     labelLine={false}
                   >
-                    {(channelData.length ? channelData : [{ name: 'Sin datos', value: 1 }]).map((_, i) => (
-                      <Cell key={String(i)} fill={NX_CHART_SERIES[i % NX_CHART_SERIES.length]} />
+                    {(channelData.length ? channelData : [{ name: 'Sin datos', value: 1 }]).map((entry, i) => (
+                      <Cell
+                        key={String(i)}
+                        fill={
+                          channelData.length
+                            ? channelChartFill(entry.name)
+                            : NX_CHART_SERIES[i % NX_CHART_SERIES.length]
+                        }
+                      />
                     ))}
                   </Pie>
                   <Tooltip {...NX_CHART_TOOLTIP} formatter={pieTooltipWithPct} />
@@ -178,20 +176,78 @@ export default function DashboardSectionOutreach() {
             </div>
           </div>
 
-          <div className="mt-4 h-80 w-full rounded-xl border border-nx-border bg-nx-card p-4">
-            <p className="mb-2 text-xs font-semibold text-nx-muted">
-              Respuestas vs mensajes enviados (cada punto es una campaña)
+          <div className="mt-4 w-full rounded-xl border border-nx-border bg-nx-card p-4">
+            <p className="mb-0.5 text-xs font-semibold text-nx-muted">Tasa de respuesta por campaña</p>
+            <p className="mb-3 text-[10px] text-nx-muted">
+              Porcentaje de mensajes enviados que recibieron respuesta. Ordenado de mayor a menor.
+              {responseRateScrollable ? ' Deslizá la lista para ver todas las campañas.' : null}
             </p>
-            <ResponsiveContainer width="100%" height="88%">
-              <ScatterChart margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
-                <CartesianGrid {...NX_CHART_GRID} />
-                <XAxis type="number" dataKey="x" name="Mensajes" tick={{ fontSize: 11 }} />
-                <YAxis type="number" dataKey="y" name="Respuestas" tick={{ fontSize: 11 }} allowDecimals={false} />
-                <ZAxis type="number" dataKey="z" range={[60, 60]} />
-                <Tooltip cursor={{ strokeDasharray: '3 3' }} formatter={(v, name) => [v, name]} />
-                <Scatter name="Campañas" data={scatterData} fill={NX_CHART.brandDark} />
-              </ScatterChart>
-            </ResponsiveContainer>
+            {!hasResponseRateData ? (
+              <p className="py-8 text-center text-sm text-nx-muted">
+                Todavía no hay mensajes enviados para comparar campañas.
+              </p>
+            ) : (
+              <div
+                className={[
+                  'overflow-x-hidden rounded-lg border border-nx-border/50 bg-nx-card-muted/15',
+                  responseRateScrollable ? 'max-h-64 overflow-y-auto overscroll-contain' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+              >
+                <div style={{ height: responseRateInnerHeight }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      layout="vertical"
+                      data={campaignResponseRates}
+                      margin={{ top: 20, right: 16, left: 4, bottom: 8 }}
+                      barCategoryGap="32%"
+                    >
+                      <CartesianGrid {...NX_CHART_GRID} horizontal={false} />
+                      <XAxis
+                        type="number"
+                        orientation="top"
+                        domain={[0, 'auto']}
+                        tick={{ fontSize: 10 }}
+                        tickFormatter={(v) => `${v}%`}
+                        height={28}
+                      />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      width={108}
+                      tick={{ fontSize: 10, fill: NX_CHART.muted }}
+                    />
+                    <Tooltip
+                      cursor={{ fill: 'rgba(15, 23, 42, 0.04)' }}
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null
+                        const p = payload[0].payload
+                        return (
+                          <div
+                            className="rounded-lg border border-nx-border bg-white px-3 py-2 text-xs shadow-md"
+                            style={{ fontSize: 12 }}
+                          >
+                            <p className="font-semibold text-nx-ink">{p.campaignName}</p>
+                            <p className="mt-1 text-nx-muted">
+                              {p.tasaPct}% respuesta · {p.respuestas} de {p.mensajes} mensajes
+                            </p>
+                          </div>
+                        )
+                      }}
+                    />
+                    <Bar
+                      dataKey="tasaPct"
+                      fill={NX_CHART_VOLUME.tasaRespuesta}
+                      name="Tasa respuesta"
+                      barSize={10}
+                      radius={[0, 3, 3, 0]}
+                    />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="mt-4">

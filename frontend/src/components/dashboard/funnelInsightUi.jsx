@@ -14,6 +14,13 @@ export function pctNumber(rate) {
   return Math.min(100, n * 100)
 }
 
+/** Colores de relleno para gráficos (rosca, etc.) */
+const CHANNEL_CHART_FILL = {
+  email: '#EA4335',
+  linkedin: '#0A66C2',
+  whatsapp: '#25D366',
+}
+
 const CHANNEL_STYLE = {
   email: {
     bar: 'bg-[#EA4335]',
@@ -43,10 +50,20 @@ const FALLBACK_STYLE = {
   text: 'text-nx-brand',
 }
 
-export function channelStyle(channel) {
+function normalizeChannelKey(channel) {
   const key = String(channel || '')
     .trim()
     .toLowerCase()
+  if (key === 'mail' || key === 'e-mail') return 'email'
+  return key
+}
+
+export function channelChartFill(channel, fallback = '#64748b') {
+  return CHANNEL_CHART_FILL[normalizeChannelKey(channel)] || fallback
+}
+
+export function channelStyle(channel) {
+  const key = normalizeChannelKey(channel)
   return CHANNEL_STYLE[key] || FALLBACK_STYLE
 }
 
