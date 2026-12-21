@@ -1,5 +1,12 @@
 /** @typedef {{ count: number, delta?: number, href?: string, campaignName?: string, channel?: 'linkedin' | 'whatsapp' | 'meetings' | 'outreach', reason?: 'login' | 'background' }} QueueNotifyPayload */
 
+/** Evita que el último emoji del grupo quede solo en la línea de abajo (Chrome/OS). */
+const NBSP = '\u00A0'
+
+function emojiThen(text, emojis) {
+  return `${emojis}${NBSP}${text}`
+}
+
 export function canUseDesktopNotifications() {
   return typeof window !== 'undefined' && 'Notification' in window
 }
@@ -118,12 +125,12 @@ export function notifyQueueDesktopAlert(payload) {
     if (reason === 'login') {
       title =
         count === 1
-          ? '1 reunión agendada'
-          : `${count} reuniones agendadas`
+          ? emojiThen('¡1 reunión agendada!', '📅')
+          : emojiThen(`¡${count} reuniones agendadas!`, '📅')
     } else if (delta > 1) {
-      title = `${delta} reuniones nuevas agendadas`
+      title = emojiThen(`¡${delta} reuniones nuevas!`, '📅')
     } else {
-      title = 'Nueva reunión agendada'
+      title = emojiThen('¡Nueva reunión agendada!', '📅')
     }
   } else if (reason === 'login') {
     title =
@@ -139,8 +146,14 @@ export function notifyQueueDesktopAlert(payload) {
   const body =
     channel === 'meetings'
       ? campaignName
-        ? `${campaignName}: tenés ${count} reunión${count === 1 ? '' : 'es'} próxima${count === 1 ? '' : 's'}. Abrí Nexus.`
-        : `Tenés ${count} reunión${count === 1 ? '' : 'es'} pendiente${count === 1 ? '' : 's'} de revisar.`
+        ? emojiThen(
+            `${campaignName}: tenés ${count} reunión${count === 1 ? '' : 'es'} próxima${count === 1 ? '' : 's'}. ¡Buen trabajo! Abrí Nexus.`,
+            '🗓️',
+          )
+        : emojiThen(
+            `Tenés ${count} reunión${count === 1 ? '' : 'es'} pendiente${count === 1 ? '' : 's'}. ¡Buen trabajo!`,
+            '🗓️',
+          )
       : campaignName
         ? `${campaignName}: tenés ${count} en cola. Abrí Nexus para enviarlos.`
         : `Tenés ${count} mensaje${count === 1 ? '' : 's'} ${channelLabel} pendiente${count === 1 ? '' : 's'}.`
@@ -169,4 +182,64 @@ export function notifyQueueDesktopAlert(payload) {
  */
 export function notifyLinkedInDesktopAlert(payload) {
   notifyQueueDesktopAlert({ ...payload, channel: 'linkedin' })
+}
+
+/** @type {number} */
+let lastCreditsNotifyAt = 0
+
+/**
+ * Toast de escritorio (esquina del sistema) — mismos permisos que reuniones / colas.
+ * @param {{ available: number, level: 'low' | 'empty', roleScope?: string, reason?: 'login' | 'transition' }} payload
+ */
+export function notifyCreditsLowAlert(payload) {
+  const { available, level, roleScope = 'personal', reason = 'transition' } = payload || {}
+  if (level !== 'low' && level !== 'empty') return
+
+  const now = Date.now()
+  if (now - lastCreditsNotifyAt < 2500) return
+  lastCreditsNotifyAt = now
+
+  playNotificationChime()
+
+  if (!canUseDesktopNotifications() || Notification.permission !== 'granted') {
+    return
+  }
+
+  const director = roleScope === 'director_pool'
+  const n = Math.max(0, Number(available) || 0)
+  const bang = '❗'
+  const title =
+    level === 'empty'
+      ? director
+        ? emojiThen('Pool sin créditos', bang)
+        : emojiThen('Sin créditos disponibles', bang)
+      : reason === 'login'
+        ? director
+          ? emojiThen(`Quedan ${n} créditos en el pool`, bang)
+          : emojiThen(`Te quedan ${n} créditos`, bang)
+        : emojiThen('Quedan pocos créditos', bang)
+
+  const body =
+    level === 'empty'
+      ? director
+        ? emojiThen('Pedí recarga a Soporte u operaciones para seguir asignando al equipo.', '❗')
+        : emojiThen('Pedile créditos a tu directora o escribí a Soporte.', '❗')
+      : director
+        ? emojiThen(`Solo ${n} disponibles para asignar. Abrí Créditos en Nexus.`, '❗')
+        : emojiThen(`Solo ${n} disponibles para Explorar y campañas. Abrí Créditos en Nexus.`, '❗')
+
+  try {
+    const notification = new Notification(title, {
+      body,
+      tag: 'nx-credits-low',
+      renotify: true,
+    })
+    notification.onclick = () => {
+      window.focus()
+      window.location.assign('/creditos')
+      notification.close()
+    }
+  } catch {
+    /* ignore */
+  }
 }

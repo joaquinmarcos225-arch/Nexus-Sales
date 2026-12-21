@@ -4,6 +4,8 @@ import { useAppViewportSize } from '../hooks/useAppViewportSize.js'
 import { useMediaQuery } from '../hooks/useMediaQuery.js'
 import { useSidebarCollapsed } from '../hooks/useSidebarCollapsed.js'
 import { ConnectionAlertsBanner } from '../components/ConnectionAlertsBanner.jsx'
+import { CreditsLowBanner } from '../components/credits/CreditsLowBanner.jsx'
+import { useCreditsLowNotify } from '../hooks/useCreditsLowNotify.js'
 import { TutorialOverlay } from '../components/tutorial/TutorialOverlay.jsx'
 import { Header } from './Header'
 import { Sidebar } from './Sidebar'
@@ -13,6 +15,7 @@ const COMPACT_NAV = '(max-width: 1399px)'
 
 export function AppShell() {
   useAppViewportSize()
+  useCreditsLowNotify()
   const [mobileOpen, setMobileOpen] = useState(false)
   const { collapsed, toggle } = useSidebarCollapsed()
   const compactNav = useMediaQuery(COMPACT_NAV)
@@ -69,6 +72,7 @@ export function AppShell() {
           onToggleSidebar={toggle}
         />
         <ConnectionAlertsBanner />
+        <CreditsLowBanner />
         <main className="nx-main-surface relative z-10 min-h-0 w-full min-w-0 flex-1 overflow-y-auto overflow-x-auto p-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-5 lg:p-8">
           <div className="mx-auto w-full min-w-0 max-w-7xl">
             <Outlet />
