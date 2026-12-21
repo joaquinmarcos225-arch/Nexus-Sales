@@ -1,14 +1,24 @@
 import { useEffect, useState } from 'react'
+import { TitleIcon } from './TitleWithIcon.jsx'
+
+const TONE_ICONS = {
+  linkedin: 'linkedin',
+  whatsapp: 'whatsapp',
+  mail: 'mail',
+  call: 'call',
+}
 
 export function CollapsibleSection({
   id,
   title,
   subtitle,
   badge,
+  icon,
   defaultOpen = false,
   open: openProp,
   onOpenChange,
   tone = 'default',
+  scrollBody = false,
   children,
 }) {
   const [internalOpen, setInternalOpen] = useState(defaultOpen)
@@ -33,6 +43,8 @@ export function CollapsibleSection({
       ? tone
       : undefined
 
+  const titleIcon = icon ?? TONE_ICONS[tone]
+
   return (
     <section
       id={id}
@@ -48,11 +60,14 @@ export function CollapsibleSection({
         <span className="nx-fold-chevron flex h-6 w-6 shrink-0 items-center justify-center rounded-md border shadow-none">
           <Chevron open={open} />
         </span>
-        <span className="min-w-0 flex-1">
+        <span className="flex min-w-0 flex-1 items-start gap-2">
+          {titleIcon ? <TitleIcon name={titleIcon} size="sm" /> : null}
+          <span className="min-w-0 flex-1">
           <span className="nx-fold-title block text-sm font-semibold leading-snug">{title}</span>
           {subtitle ? (
             <span className="nx-fold-subtitle mt-0.5 block text-xs leading-snug">{subtitle}</span>
           ) : null}
+          </span>
         </span>
         {badge != null ? (
           <span className="nx-fold-badge shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold">
@@ -61,7 +76,18 @@ export function CollapsibleSection({
         ) : null}
       </button>
       {open ? (
-        <div className="nx-fold-body px-4 py-3 sm:px-5">{children}</div>
+        <div
+          className={[
+            'nx-fold-body px-4 py-3 sm:px-5',
+            scrollBody
+              ? 'max-h-[min(18rem,42vh)] overflow-y-auto overscroll-contain [scrollbar-gutter:stable]'
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
+        >
+          {children}
+        </div>
       ) : null}
     </section>
   )

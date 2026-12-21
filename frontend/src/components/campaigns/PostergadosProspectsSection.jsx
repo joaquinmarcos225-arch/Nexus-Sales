@@ -52,6 +52,8 @@ export function PostergadosProspectsSection({ companyId, prospects, loading, onO
       subtitle="Pidieron que les escribamos más adelante. Nexus las recontacta en esa fecha por el canal donde respondieron y suma 2 toques cortos si no contestan."
       badge={loading ? '…' : sorted.length}
       defaultOpen
+      scrollBody
+      icon="historial"
     >
       {loading && sorted.length === 0 ? (
         <p className="text-sm text-nx-ink">Cargando…</p>

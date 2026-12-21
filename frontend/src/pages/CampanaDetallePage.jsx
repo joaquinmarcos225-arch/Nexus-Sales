@@ -9,6 +9,7 @@ import { ChannelEnrichCountdown } from '../components/campaigns/ChannelEnrichCou
 import { CampaignStatusBadge } from '../components/campaigns/CampaignStatusBadge.jsx'
 import { CampaignOutreachSection } from '../components/outreach/CampaignOutreachSection.jsx'
 import { CollapsibleSection } from '../components/ui/CollapsibleSection.jsx'
+import { TitleWithIcon } from '../components/ui/TitleWithIcon.jsx'
 import { ProspectActivityBadge } from '../components/campaigns/ProspectActivityBadge.jsx'
 import { formatChannelsSummary } from '../utils/campaignChannels.js'
 import { formatLocalDateTime } from '../utils/instantFormat.js'
@@ -33,6 +34,7 @@ import { ProspectFitIndicator } from '../components/prospects/ProspectFitIndicat
 import { ProspectMemoryPanel } from '../components/prospects/ProspectMemoryPanel.jsx'
 import { ProspectStoredChannels } from '../components/prospects/ProspectStoredChannels.jsx'
 import { handoffLiRespondieron } from '../utils/linkedinLiSafe.js'
+import { OUTREACH_LIVE_SYNC_EVENT } from '../utils/outreachLiveSync.js'
 
 function fichaProspect(p, campaign) {
   return {
@@ -307,12 +309,33 @@ export default function CampanaDetallePage() {
   }, [searchingEnrich])
 
   function handleOutreachChanged(patch) {
+    if (patch?.liveSync) {
+      setProspectReloadKey((v) => v + 1)
+      void fetchCampaignOutreach(id)
+        .then((data) => {
+          setCampaignStats(data?.stats && typeof data.stats === 'object' ? data.stats : null)
+        })
+        .catch(() => {})
+      return
+    }
     if (patch && typeof patch === 'object') {
       setCampaign((prev) => (prev ? { ...prev, ...patch } : prev))
     }
     setProspectReloadKey((v) => v + 1)
     void loadCampaign()
   }
+
+  useEffect(() => {
+    if (!Number.isFinite(id) || id < 1 || companyMismatch) return undefined
+    const bump = () => setProspectReloadKey((v) => v + 1)
+    const onSync = (event) => {
+      const cid = Number(event?.detail?.campaignId || 0)
+      if (cid && cid !== id) return
+      bump()
+    }
+    window.addEventListener(OUTREACH_LIVE_SYNC_EVENT, onSync)
+    return () => window.removeEventListener(OUTREACH_LIVE_SYNC_EVENT, onSync)
+  }, [id, companyMismatch])
 
   async function handleFoundProspectHandoff(prospect) {
     const id = Number(prospect?.id || 0)
@@ -424,11 +447,11 @@ export default function CampanaDetallePage() {
           >
             ← Campañas
           </Link>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight text-nx-ink">
+          <TitleWithIcon as="h1" icon="campanas" className="mt-2 text-2xl font-semibold tracking-tight text-nx-ink">
             {isIndividualContainer
               ? 'Secuencias individuales'
               : (campaign?.name ?? 'Carga de campaña…')}
-          </h1>
+          </TitleWithIcon>
           {company ? <p className="mt-1 text-sm text-nx-muted">{company.name}</p> : null}
           {campaign?.updated_at || campaign?.created_at ? (
             <p className="mt-1 text-xs text-nx-subtle">
@@ -563,6 +586,7 @@ export default function CampanaDetallePage() {
       {!loading && campaign && !companyMismatch && !isFixedContainer ? (
         <CollapsibleSection
           id="campaign-found-prospects"
+          icon="prospectos"
           title="Prospectos encontrados"
           subtitle="Meta ICP: Nexus busca e importa hasta ese cupo. Podés eliminar contactos que no encajen."
           badge={
@@ -694,10 +718,12 @@ export default function CampanaDetallePage() {
 
       {!loading && campaign && !companyMismatch && isIndividualContainer ? (
         <CollapsibleSection
+          icon="outreach"
           title="Prospectos insertados"
           subtitle="Pausá o reanudá cada prospecto. Si hay reunión agendada, Nexus ya no toca ese chat."
           badge={prospectsLoading ? '…' : outreachProspects.length}
           defaultOpen={false}
+          scrollBody
         >
           {prospectsLoading ? (
             <p className="text-sm text-nx-ink">Cargando…</p>
@@ -826,6 +852,7 @@ export default function CampanaDetallePage() {
 
       {!loading && campaign ? (
         <CollapsibleSection
+          icon="campanas"
           title="Datos de la campaña"
           subtitle="Resultados de esta campaña (individuales) + configuración e ICP"
           defaultOpen={false}

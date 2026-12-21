@@ -597,6 +597,8 @@ export default function CampanasPage() {
           subtitle={description}
           badge={String(rows.length)}
           defaultOpen={defaultOpen}
+          scrollBody
+          icon="campanas"
         >
           {rows.length === 0 ? (
             <p className="py-4 text-center text-sm text-nx-muted">{emptyHint}</p>
@@ -617,7 +619,7 @@ export default function CampanasPage() {
   return (
     <>
       <PageHeader
-        kicker="Operaciones"
+        icon="campanas"
         title="Campañas"
         description="Creá campañas y entrá al detalle para outreach y secuencias. El CRM del cliente es la fuente de verdad de contactos."
         actions={
