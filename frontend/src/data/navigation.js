@@ -104,6 +104,13 @@ const CONFIG_NAV = {
 const PROFILE_NAV = { type: 'link', to: '/mi-perfil', label: 'Mi Perfil', icon: 'perfil' }
 const CREDITS_NAV = { type: 'link', to: '/creditos', label: 'Créditos', icon: 'creditos' }
 const SUPPORT_NAV = { type: 'link', to: '/soporte', label: 'Soporte', icon: 'soporte' }
+const OPS_COBROS_NAV = {
+  type: 'link',
+  to: '/ops-cobros',
+  label: 'Cobros Ops',
+  icon: 'creditos',
+  activePrefix: '/ops-cobros',
+}
 
 export function sidebarNavForRole(userOrRole) {
   const user = typeof userOrRole === 'object' && userOrRole !== null ? userOrRole : null
@@ -112,6 +119,9 @@ export function sidebarNavForRole(userOrRole) {
   items.push(TEAM_NAV)
   if (role === ROLES.gerente || role === ROLES.owner || role === ROLES.manager || role === ROLES.sdr) {
     items.push(CREDITS_NAV)
+  }
+  if (isCompanyAdmin(user)) {
+    items.push(OPS_COBROS_NAV)
   }
   if (canAccessCompanyConfig(user ?? { role: user?.role, permissions: [] })) {
     items.push(PRODUCTS_NAV)

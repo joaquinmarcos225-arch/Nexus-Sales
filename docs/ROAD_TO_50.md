@@ -32,8 +32,8 @@ Pruebas manuales P0: ver `docs/LOCAL_P0_TEST_CHECKLIST.md`.
 |---|------|--------|--------|
 | B1 | Planes Nexus personalizados = créditos que el cliente va a usar | **En curso / vos** | Ya acordado: no Starter único para todos |
 | B2 | Regla onboarding: **tools cargados el mismo día** que el cliente arranca Search | **Hecho (doc)** | `docs/OPS-SUPPORT-PLAYBOOK.md` § B2 |
-| B3 | Playbook Support: cobro → mark paid → tools → acreditar (`/ops-cobros`) | **Hecho (doc)** | `docs/OPS-SUPPORT-PLAYBOOK.md` § B3 |
-| B4 | Alerta / visibilidad cuando cupo Prospeo o créditos Nexus se acaban | **Pendiente** | Evitar “Explorar no trae nada” sin aviso |
+| B3 | Playbook Support: cobro → mark paid → tools → acreditar (`/ops-cobros`) | **Hecho** | UI `OpsBillingPage` + doc § B3 |
+| B4 | Alerta / visibilidad cuando cupo Prospeo o créditos Nexus se acaban | **Hecho (front)** | Banner créditos + notif; Prospeo en Explorar |
 | B5 | Recarga Prospeo (y OpenAI) **antes** de sumar el cliente N si el saldo tools no da | **Hecho (doc)** | `docs/OPS-SUPPORT-PLAYBOOK.md` § B5 |
 
 **Salida de Fase B:** cada alta tiene plan + tools + créditos Nexus cerrados el día 1.
@@ -44,9 +44,9 @@ Pruebas manuales P0: ver `docs/LOCAL_P0_TEST_CHECKLIST.md`.
 
 | # | Ítem | Estado | Notas |
 |---|------|--------|--------|
-| C1 | Checklist onboarding cliente (Gmail, calendario si usan, canales, ICP, primer Search) | **Pendiente** | 1 página para Support |
+| C1 | Checklist onboarding cliente (Gmail, calendario si usan, canales, ICP, primer Search) | **Hecho (UI cliente)** | Soporte → «Prospectá en ~10 min» · `docs/ONBOARDING-CLIENTE.md` |
 | C2 | Support carga créditos / tools a mano | **OK por ahora** | Revisar cuando tickets > capacidad |
-| C3 | Runbook: Gmail invalid_grant, secuencia no inicia, WA no contesta, Search vacío | **Pendiente** | Los 4 tickets más comunes |
+| C3 | Runbook: Gmail invalid_grant, secuencia no inicia, WA no contesta, Search vacío | **Hecho** | `/soporte/problemas` + `docs/RUNBOOK-SOPORTE-COMUN.md` |
 | C4 | Multi-tenant: no mezclar datos entre empresas (seguir vigilando) | **Base hecha**; no aflojar | Cualquier bug acá es P0 inmediato |
 
 **Salida de Fase C:** Support puede dar de alta y sostener sin preguntarle al dev cada vez.

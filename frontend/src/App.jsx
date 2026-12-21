@@ -35,6 +35,8 @@ import DashboardSectionOutreach from './pages/dashboard/DashboardSectionOutreach
 import DashboardSectionResponder from './pages/dashboard/DashboardSectionResponder.jsx'
 import DashboardPipelinePage from './pages/dashboard/DashboardPipelinePage.jsx'
 import PrimerCliente48hPage from './pages/ayuda/PrimerCliente48hPage.jsx'
+import OpsBillingPage from './pages/OpsBillingPage.jsx'
+import SoporteProblemasPage from './pages/soporte/SoporteProblemasPage.jsx'
 export default function App() {
   return (
     <BrowserRouter>
@@ -122,11 +124,13 @@ export default function App() {
             <Route path="conexiones" element={<Navigate to="/configuracion/integraciones" replace />} />
             <Route path="educacion-ia" element={<Navigate to="/configuracion/integraciones" replace />} />
             <Route path="asistente" element={<Navigate to="/dashboard" replace />} />
-            <Route path="operaciones" element={<Navigate to="/dashboard" replace />} />
+            <Route path="operaciones" element={<Navigate to="/ops-cobros" replace />} />
+            <Route path="ops-cobros" element={<OpsBillingPage />} />
             <Route path="mi-perfil" element={<MiPerfilPage />} />
             <Route path="soporte" element={<SoporteLayout />}>
               <Route index element={<SoporteChatPage />} />
               <Route path="empezar" element={<SoporteEmpezarPage />} />
+              <Route path="problemas" element={<SoporteProblemasPage />} />
             </Route>
             <Route path="ayuda/48h" element={<PrimerCliente48hPage />} />
           </Route>
