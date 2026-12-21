@@ -8,6 +8,7 @@ import { CreditsUsageBar } from './CreditsUsageBar.jsx'
  *   used?: number,
  *   roleScope?: 'director_pool' | 'personal',
  *   compact?: boolean,
+ *   dense?: boolean,
  * }} props
  */
 export function MyCreditsSummary({
@@ -16,8 +17,34 @@ export function MyCreditsSummary({
   used = 0,
   roleScope = 'personal',
   compact = false,
+  dense = false,
 }) {
   const isDirector = roleScope === 'director_pool'
+
+  if (dense) {
+    return (
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold uppercase tracking-wide text-nx-ink">Mis créditos</p>
+            <p className="mt-0.5 text-xs text-nx-muted">
+              {isDirector
+                ? 'Para asignar a SDR o Manager.'
+                : `Asignados: ${formatContactCredits(allocated)} · Usados: ${formatContactCredits(used)}`}
+            </p>
+          </div>
+          <p className="text-xl font-bold tabular-nums text-nx-brand sm:text-2xl">
+            {formatContactCredits(available)}
+          </p>
+        </div>
+        {!isDirector && Number(allocated) > 0 ? (
+          <div className="max-w-md">
+            <CreditsUsageBar used={used} total={allocated} label="Uso" />
+          </div>
+        ) : null}
+      </div>
+    )
+  }
 
   if (compact) {
     return (

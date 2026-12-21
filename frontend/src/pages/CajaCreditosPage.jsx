@@ -17,6 +17,7 @@ import { MyCreditsSummary } from '../components/credits/MyCreditsSummary.jsx'
 import { CreditsUsageBar } from '../components/credits/CreditsUsageBar.jsx'
 import { CreditsStatCard } from '../components/credits/CreditsStatCard.jsx'
 import { CreditsTransferChat } from '../components/credits/CreditsTransferChat.jsx'
+import { CollapsibleSection } from '../components/ui/CollapsibleSection.jsx'
 import { notifyCreditsChanged, useMyCredits } from '../hooks/useMyCredits.js'
 
 const TABS = [
@@ -162,7 +163,7 @@ export default function CajaCreditosPage() {
       ) : null}
 
       <nav
-        className="mb-6 flex gap-1 overflow-x-auto border-b border-nx-border pb-px"
+        className="mb-3 flex gap-1 overflow-x-auto border-b border-nx-border pb-px"
         aria-label="Secciones de créditos"
       >
         {visibleTabs.map((t) => (
@@ -190,10 +191,11 @@ export default function CajaCreditosPage() {
       ) : null}
 
       {tab === 'gestion' ? (
-        <div className="space-y-8">
+        <div className="space-y-3">
           {showMyCredits && !myCreditsLoading && !ctxLoading ? (
-            <section className="rounded-2xl border border-nx-border bg-white p-5 shadow-sm shadow-nx-ink/5">
+            <section className="nx-fold-panel shrink-0 px-4 py-3 sm:px-5">
               <MyCreditsSummary
+                dense
                 available={myCreditsAvailable}
                 allocated={myCreditsAllocated}
                 used={myCreditsUsed}
@@ -203,11 +205,14 @@ export default function CajaCreditosPage() {
           ) : null}
 
           {wallet && isGerente ? (
-            <section className="rounded-2xl border border-nx-border bg-white p-5 shadow-sm shadow-nx-ink/5">
-              <p className="text-xs font-semibold uppercase tracking-wide text-nx-ink">
-                Pool de la empresa
-              </p>
-              <div className="mt-4 grid gap-5 sm:grid-cols-3">
+            <CollapsibleSection
+              icon="creditos"
+              title="Pool de la empresa"
+              subtitle={`Disponible para asignar: ${formatContactCredits(directorAvailable)}`}
+              badge={formatContactCredits(total)}
+              defaultOpen={false}
+            >
+              <div className="grid gap-3 sm:grid-cols-3">
                 <div className="rounded-xl bg-[#F7F4F0] px-4 py-3">
                   <CreditsStatCard
                     label="Pool total"
@@ -229,7 +234,7 @@ export default function CajaCreditosPage() {
                   />
                 </div>
               </div>
-              <div className="mt-5 max-w-xl">
+              <div className="mt-4 max-w-xl">
                 <CreditsUsageBar
                   used={assignedToManagers + assignedToSdrs}
                   total={total}
@@ -247,7 +252,7 @@ export default function CajaCreditosPage() {
                   </p>
                 ) : null}
               </div>
-            </section>
+            </CollapsibleSection>
           ) : null}
 
           {(isManager || isSdr) && myCreditsAvailable <= 0 && !loading && !myCreditsLoading ? (
@@ -275,7 +280,7 @@ export default function CajaCreditosPage() {
             />
           ) : null}
 
-          {canPeerTransfer && companyId ? (
+          {canPeerTransfer && companyId && !isGerente ? (
             <CreditsTransferChat
               mode="transfer"
               companyId={companyId}
@@ -289,10 +294,16 @@ export default function CajaCreditosPage() {
       ) : null}
 
       {tab === 'equipo' ? (
-        <div className="space-y-8">
-          <section className="rounded-2xl border border-nx-border bg-white p-5 shadow-sm shadow-nx-ink/5">
-            <h3 className="text-sm font-semibold text-nx-ink">Créditos por usuario</h3>
-            <div className="mt-3 overflow-x-auto">
+        <div className="space-y-3">
+          <CollapsibleSection
+            icon="equipo"
+            title="Créditos por usuario"
+            subtitle={`${visibleAllocations.length} usuario(s) con asignación`}
+            badge={String(visibleAllocations.length)}
+            defaultOpen={false}
+            scrollBody
+          >
+            <div className="overflow-x-auto">
               <table className="min-w-full divide-y divide-nx-border text-sm">
                 <thead className="text-left text-xs font-semibold uppercase tracking-wide text-nx-ink">
                   <tr>
@@ -326,15 +337,18 @@ export default function CajaCreditosPage() {
                 </tbody>
               </table>
             </div>
-          </section>
+          </CollapsibleSection>
 
           {isGerente ? (
-            <section className="rounded-2xl border border-nx-border bg-white p-5 shadow-sm shadow-nx-ink/5">
-              <h3 className="text-sm font-semibold text-nx-ink">Historial de movimientos</h3>
-              <p className="mt-0.5 text-sm text-nx-ink">
-                Renovaciones del plan, asignaciones, campañas y ajustes.
-              </p>
-              <div className="mt-3 overflow-x-auto">
+            <CollapsibleSection
+              icon="historial"
+              title="Historial de movimientos"
+              subtitle="Renovaciones, asignaciones y ajustes"
+              badge={String(ledger.length)}
+              defaultOpen={false}
+              scrollBody
+            >
+              <div className="overflow-x-auto">
                 <table className="min-w-full divide-y divide-nx-border text-sm">
                   <thead className="text-left text-xs font-semibold uppercase tracking-wide text-nx-ink">
                     <tr>
@@ -367,7 +381,7 @@ export default function CajaCreditosPage() {
                   </tbody>
                 </table>
               </div>
-            </section>
+            </CollapsibleSection>
           ) : null}
         </div>
       ) : null}
