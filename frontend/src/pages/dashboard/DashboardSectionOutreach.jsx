@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useDashboardAnalytics } from '../../context/DashboardAnalyticsContext.jsx'
 import { AlertBanner } from '../../components/AlertBanner.jsx'
+import { PageSection } from '../../components/ui/PageSection.jsx'
 import { SortFilterTable } from '../../components/dashboard/SortFilterTable.jsx'
 import { PiePercentLabel } from '../../components/charts/ChartLabels.jsx'
 import {
@@ -291,9 +292,16 @@ export default function DashboardSectionOutreach() {
             )}
           </div>
 
-          <div className="mt-4">
+          <PageSection
+            className="mt-4"
+            title="Detalle por campaña"
+            description={`${rows.length} campaña${rows.length === 1 ? '' : 's'} · ordenable y con scroll en el panel`}
+            defaultOpen={false}
+          >
             <SortFilterTable
-              filterPlaceholder="Filtrar…"
+              compact
+              bodyMaxHeight="min(17rem, 42vh)"
+              filterPlaceholder="Filtrar campaña o SDR…"
               columns={[
                 {
                   key: 'name',
@@ -339,7 +347,7 @@ export default function DashboardSectionOutreach() {
               ]}
               rows={rows}
             />
-          </div>
+          </PageSection>
         </>
       )}
     </>
