@@ -25,7 +25,6 @@ import { userDisplayFirstName } from '../../utils/userDisplayName.js'
 import { useLinkedInPending } from '../../hooks/useLinkedInPending.js'
 import { useWhatsAppPending } from '../../hooks/useWhatsAppPending.js'
 import { useMeetingsPending } from '../../hooks/useMeetingsPending.js'
-import { useResponderPending } from '../../hooks/useResponderPending.js'
 import { formatLocalDateTime } from '../../utils/instantFormat.js'
 import { downloadAnalyticsCsv } from '../../utils/api.js'
 
@@ -46,9 +45,8 @@ export default function DashboardOverview() {
   const { data, loading, error, refresh } = useDashboardAnalytics()
   const { rows: pulseRows, loading: loadingPulse } = useFlattenedProspects(companyId)
   const { count: linkedInPending, href: linkedInHref } = useLinkedInPending(companyId)
-  const { count: whatsAppPending, href: whatsAppHref } = useWhatsAppPending(companyId)
+  const { count: whatsAppPending } = useWhatsAppPending(companyId)
   const { count: meetingsPending, href: meetingsHref } = useMeetingsPending(companyId)
-  const { count: responderPending } = useResponderPending(companyId)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState(null)
   const t = data?.totals
@@ -114,7 +112,7 @@ export default function DashboardOverview() {
   return (
     <>
       <PageHeader
-        kicker="Consola"
+        icon={null}
         title={firstName ? `Hola, ${firstName}. Esto es lo que pasa hoy` : 'Resumen del día'}
         actions={
           companyId ? (
@@ -181,20 +179,12 @@ export default function DashboardOverview() {
               <ConsoleActionPanel
                 todos={[
                   {
-                    id: 'responder',
-                    label: 'Responder conversaciones',
-                    count: responderPending,
-                    to: '/dashboard/responder',
-                    tone: 'alert',
-                    priority: 1,
-                  },
-                  {
                     id: 'linkedin',
                     label: 'LinkedIn por enviar',
                     count: linkedInPending,
                     to: linkedInHref,
                     tone: 'linkedin',
-                    priority: 2,
+                    priority: 1,
                   },
                   {
                     id: 'meetings',
@@ -202,15 +192,7 @@ export default function DashboardOverview() {
                     count: meetingsPending,
                     to: meetingsHref,
                     tone: 'meeting',
-                    priority: 3,
-                  },
-                  {
-                    id: 'whatsapp',
-                    label: 'WhatsApp por enviar',
-                    count: whatsAppPending,
-                    to: whatsAppHref,
-                    tone: 'whatsapp',
-                    priority: 4,
+                    priority: 2,
                   },
                 ]}
               />

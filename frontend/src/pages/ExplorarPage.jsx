@@ -1244,23 +1244,14 @@ export default function ExplorarPage() {
   }, [industryOptions, showAllIndustries, industryQuery])
   return (
     <div className="pb-24">
-      <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-nx-ink sm:text-[1.65rem]">Explorar</h1>
-          <p className="mt-1.5 max-w-2xl text-sm text-nx-ink/75">
-            Buscá por filtros o por el nombre de una persona puntual. Nexus prioriza gente con email y celular:
-            antes de pagar ves si los tiene (Celular: Sí / No); el número y el mail se ven al tocar Revelar.
-            Ver resultados es libre; pagás al revelar o al sumar a una campaña. El volumen depende de Prospeo
-            (LinkedIn indexado), no es una cobertura tipo Lusha.
-          </p>
-        </div>
-        {usage ? (
+      {usage ? (
+        <div className="mb-4 flex justify-start">
           <div className="rounded-xl border border-nx-border bg-white px-3.5 py-2 shadow-sm">
             <p className="text-[10px] font-semibold uppercase tracking-wide text-nx-muted">Créditos</p>
             <p className="text-lg font-semibold tabular-nums text-nx-ink">{usage.credits_available}</p>
           </div>
-        ) : null}
-      </header>
+        </div>
+      ) : null}
 
       <form
         className="nx-card-elevated mb-6 space-y-5 p-5"

@@ -1,4 +1,5 @@
 import { NavLink, Outlet } from 'react-router-dom'
+import { TitleWithIcon } from '../../components/ui/TitleWithIcon.jsx'
 import { useAuth } from '../../context/AuthContext.jsx'
 import { isManagerOrGerente } from '../../data/navigation.js'
 
@@ -17,6 +18,15 @@ export default function ExplorarLayout() {
   }
   return (
     <div className="space-y-6">
+      <header>
+        <TitleWithIcon
+          as="h1"
+          icon="explorar"
+          className="text-2xl font-semibold tracking-tight text-nx-ink sm:text-[1.65rem]"
+        >
+          Explorar
+        </TitleWithIcon>
+      </header>
       <nav
         className="flex gap-1 overflow-x-auto border-b border-nx-border pb-px"
         aria-label="Secciones de explorar"

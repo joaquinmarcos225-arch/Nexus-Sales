@@ -133,7 +133,7 @@ export default function ExplorarGuardadosPage() {
   return (
     <div className="pb-24">
       <header className="mb-6">
-        <h1 className="text-2xl font-semibold tracking-tight text-nx-ink sm:text-[1.65rem]">Guardados</h1>
+        <h2 className="text-lg font-semibold text-nx-ink">Guardados</h2>
         <p className="mt-1.5 max-w-2xl text-sm text-nx-ink/75">
           Las personas que marcaste con estrella en Explorar. No te vuelven a aparecer en las búsquedas; cuando las
           sumás a una campaña salen de acá.
