@@ -6,7 +6,7 @@ Cambios hechos en local. **Subir de a un bloque**, `npm run build` en `frontend/
 
 | # | Qué | Archivos | Estado |
 |---|-----|----------|--------|
-| 1 | **Resumen Consola:** sacar Pulso, Base/reuniones analytics, variante, inteligencia; dejar Métricas colapsables + qué canal convierte + Tu día | `frontend/src/pages/dashboard/DashboardOverview.jsx` | pendiente |
+| 1 | **Resumen Consola:** sacar Pulso, Base/reuniones analytics, variante, inteligencia; dejar Métricas colapsables + qué canal convierte + Tu día | `frontend/src/pages/dashboard/DashboardOverview.jsx` | prod 2025-12-21 (`8b374e0`) |
 | 2 | **Campañas:** sacar secciones Qué variante / Qué está funcionando / Respuestas inbound (aprendizaje) | `frontend/src/pages/CampanasPage.jsx` | pendiente |
 | 3 | **Título único:** en pestaña Outreach (y Go-live) un solo `h1`; descripción en layout; sacar `PageHeader` duplicado | `DashboardLayout.jsx`, `DashboardSectionOutreach.jsx`, `DashboardSectionGoLive.jsx` | pendiente |
 | 4 | **Outreach:** sacar variante A/B, message learning e inbound learning del tab | `DashboardSectionOutreach.jsx` (ya en bloque 3/5) | pendiente |

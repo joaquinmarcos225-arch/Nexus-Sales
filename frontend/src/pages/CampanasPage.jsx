@@ -10,9 +10,6 @@ import { SourcingStatusChip } from '../components/campaigns/SourcingStatusChip.j
 import { PageHeader } from '../layout/PageHeader'
 import { SortFilterTable } from '../components/dashboard/SortFilterTable.jsx'
 import { ChannelFunnelTable } from '../components/dashboard/ChannelFunnelTable.jsx'
-import { VariantFunnelTable } from '../components/dashboard/VariantFunnelTable.jsx'
-import { MessageLearningPanel } from '../components/dashboard/MessageLearningPanel.jsx'
-import { InboundReplyLearningPanel } from '../components/dashboard/InboundReplyLearningPanel.jsx'
 import { StatCard } from '../components/ui/Card.jsx'
 import { PageSection } from '../components/ui/PageSection.jsx'
 import { CollapsibleSection } from '../components/ui/CollapsibleSection.jsx'
@@ -720,35 +717,6 @@ export default function CampanasPage() {
                 </PageSection>
               ) : null}
 
-              {(analyticsData?.variant_funnel || []).length ? (
-                <PageSection
-                  title="Qué variante convierte"
-                  description="A/B de plantillas de mensaje."
-                  defaultOpen={false}
-                >
-                  <VariantFunnelTable rows={analyticsData.variant_funnel} />
-                </PageSection>
-              ) : null}
-
-              {(analyticsData?.message_learning || []).length ? (
-                <PageSection
-                  title="Qué está funcionando"
-                  description="Qué mensajes y qué estructura consiguen interesados en cada canal, y qué prioriza Nexus."
-                  defaultOpen={false}
-                >
-                  <MessageLearningPanel rows={analyticsData.message_learning} />
-                </PageSection>
-              ) : null}
-
-              {(analyticsData?.inbound_reply_learning || []).length ? (
-                <PageSection
-                  title="Respuestas a inbound: qué funciona"
-                  description="Qué forma de responder hace avanzar la conversación según canal y situación."
-                  defaultOpen={false}
-                >
-                  <InboundReplyLearningPanel rows={analyticsData.inbound_reply_learning} />
-                </PageSection>
-              ) : null}
             </div>
           ) : null}
         </>
