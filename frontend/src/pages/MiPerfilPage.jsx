@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext.jsx'
 import { useCompany } from '../context/CompanyContext.jsx'
 import { ROLE_LABELS, normalizeRole } from '../data/navigation.js'
 import { UserAvatar } from '../components/user/UserAvatar.jsx'
+import { TitleWithIcon } from '../components/ui/TitleWithIcon.jsx'
 import { deleteMyAvatar, uploadMyAvatar } from '../utils/api.js'
 
 export default function MiPerfilPage() {
@@ -54,7 +55,9 @@ export default function MiPerfilPage() {
   return (
     <div className="mx-auto max-w-2xl space-y-5 p-4 lg:p-6">
       <div>
-        <h1 className="text-xl font-bold text-nx-ink">Mi perfil</h1>
+        <TitleWithIcon as="h1" icon="perfil" className="text-xl font-bold text-nx-ink">
+          Mi perfil
+        </TitleWithIcon>
         <p className="mt-1 text-sm text-nx-muted">Datos de tu cuenta en Nexus.</p>
       </div>
 
@@ -110,18 +113,6 @@ export default function MiPerfilPage() {
           <Row label="Email" value={user.email} />
         </dl>
       </section>
-
-      <details className="rounded-xl border border-nx-border bg-white p-4">
-        <summary className="cursor-pointer text-sm font-semibold text-nx-muted">Avanzado</summary>
-        <p className="mt-2 text-xs text-nx-muted">
-          Detalle técnico de permisos del rol (no hace falta mirarlo en el día a día).
-        </p>
-        <ul className="mt-2 max-h-40 list-inside list-disc text-[11px] text-nx-ink/80">
-          {(user.permissions || []).map((p) => (
-            <li key={p}>{p}</li>
-          ))}
-        </ul>
-      </details>
 
       <button
         type="button"
