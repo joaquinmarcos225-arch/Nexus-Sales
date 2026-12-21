@@ -589,8 +589,7 @@ body {
   align-items: flex-start;
   justify-content: center;
   padding: 12vh 1rem 1rem;
-  background: rgb(0 0 0 / 0.55);
-  backdrop-filter: blur(4px);
+  background: rgb(0 0 0 / 0.45);
 }
 
 .nx-search-dialog {
@@ -602,12 +601,14 @@ body {
 .nx-search-input {
   width: 100%;
   border: 0;
-  background: transparent;
+  background: #fff;
   font-size: 1rem;
-  color: var(--color-nx-ink);
+  font-weight: 500;
+  color: #0f172a;
   opacity: 1;
   outline: none;
-  -webkit-text-fill-color: currentcolor;
+  -webkit-text-fill-color: #0f172a;
+  caret-color: #dc2626;
 }
 
 @media (min-width: 1024px) {

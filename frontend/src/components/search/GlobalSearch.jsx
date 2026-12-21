@@ -254,15 +254,17 @@ export function GlobalSearch({ open, onClose }) {
           <input
             ref={inputRef}
             type="text"
-            className="nx-search-input text-nx-ink caret-nx-brand"
+            className="nx-search-input"
             placeholder="Buscar campañas y páginas…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeyDown}
             autoComplete="off"
+            name="nx-global-search"
             spellCheck={false}
             autoCorrect="off"
             autoCapitalize="off"
+            style={{ color: '#0f172a', WebkitTextFillColor: '#0f172a', caretColor: '#dc2626' }}
           />
         </div>
         <ul className="max-h-[min(24rem,50vh)] overflow-y-auto py-2" role="listbox">

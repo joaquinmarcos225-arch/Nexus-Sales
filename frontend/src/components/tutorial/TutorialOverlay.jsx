@@ -121,22 +121,30 @@ export function TutorialOverlay() {
   const isLast = stepIndex >= steps.length - 1
 
   return createPortal(
-    <div className="fixed inset-0 z-[200]" role="dialog" aria-modal="true" aria-labelledby="nexus-tutorial-title">
-      <div className="absolute inset-0 bg-zinc-900/55" onClick={dismissTutorial} aria-hidden />
+    <div
+      className="pointer-events-none fixed inset-0 z-[200]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="nexus-tutorial-title"
+    >
       {rect ? (
         <div
-          className="pointer-events-none absolute rounded-xl ring-2 ring-nx-brand ring-offset-2 ring-offset-transparent shadow-[0_0_0_9999px_rgba(15,23,42,0.55)]"
+          className="pointer-events-none absolute rounded-xl ring-2 ring-nx-brand shadow-[0_0_0_9999px_rgba(15,23,42,0.42)]"
           style={{
             top: rect.top,
             left: rect.left,
             width: rect.width,
             height: rect.height,
           }}
+          aria-hidden
         />
-      ) : null}
+      ) : (
+        <div className="pointer-events-auto absolute inset-0 bg-zinc-900/25" onClick={dismissTutorial} aria-hidden />
+      )}
       <div
-        className="absolute z-10 rounded-xl border border-nx-border bg-nx-card p-4 shadow-xl"
+        className="pointer-events-auto absolute z-10 rounded-xl border border-nx-border bg-nx-card p-4 shadow-xl"
         style={pos}
+        onClick={(event) => event.stopPropagation()}
       >
         <p className="text-[10px] font-semibold uppercase tracking-wider text-nx-brand">
           Tutorial · {stepIndex + 1} / {steps.length}
