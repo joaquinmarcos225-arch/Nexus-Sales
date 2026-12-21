@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useDashboardAnalytics } from '../../context/DashboardAnalyticsContext.jsx'
 import { AlertBanner } from '../../components/AlertBanner.jsx'
@@ -31,8 +32,13 @@ import {
 } from '../../utils/chartTheme.js'
 import { ChannelFunnelTable } from '../../components/dashboard/ChannelFunnelTable.jsx'
 import { channelChartFill } from '../../components/dashboard/funnelInsightUi.jsx'
+
+const RESPONSE_RATE_PAGE_SIZE = 5
+const RESPONSE_RATE_ROW_PX = 30
+
 export default function DashboardSectionOutreach() {
   const { data, loading, error, refresh } = useDashboardAnalytics()
+  const [responseRatePage, setResponseRatePage] = useState(0)
   const rows = (data?.campaigns ?? []).map((c) => ({
     ...c,
     id: c.campaign_id,
@@ -69,9 +75,24 @@ export default function DashboardSectionOutreach() {
     .sort((a, b) => b.tasaPct - a.tasaPct)
 
   const hasResponseRateData = campaignResponseRates.some((r) => r.mensajes > 0)
-  const RESPONSE_RATE_ROW_PX = 32
-  const responseRateInnerHeight = Math.max(120, campaignResponseRates.length * RESPONSE_RATE_ROW_PX + 28)
-  const responseRateScrollable = campaignResponseRates.length > 6
+  const responseRatePageCount = Math.max(
+    1,
+    Math.ceil(campaignResponseRates.length / RESPONSE_RATE_PAGE_SIZE),
+  )
+
+  useEffect(() => {
+    setResponseRatePage((page) => Math.min(page, Math.max(0, responseRatePageCount - 1)))
+  }, [responseRatePageCount])
+
+  const campaignResponseRatesPage = useMemo(() => {
+    const start = responseRatePage * RESPONSE_RATE_PAGE_SIZE
+    return campaignResponseRates.slice(start, start + RESPONSE_RATE_PAGE_SIZE)
+  }, [campaignResponseRates, responseRatePage])
+
+  const responseRateChartHeight = Math.max(
+    108,
+    campaignResponseRatesPage.length * RESPONSE_RATE_ROW_PX + 36,
+  )
 
   return (
     <>
@@ -177,45 +198,69 @@ export default function DashboardSectionOutreach() {
           </div>
 
           <div className="mt-4 w-full rounded-xl border border-nx-border bg-nx-card p-4">
-            <p className="mb-0.5 text-xs font-semibold text-nx-muted">Tasa de respuesta por campaña</p>
-            <p className="mb-3 text-[10px] text-nx-muted">
-              Porcentaje de mensajes enviados que recibieron respuesta. Ordenado de mayor a menor.
-              {responseRateScrollable ? ' Deslizá la lista para ver todas las campañas.' : null}
-            </p>
+            <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-nx-muted">Tasa de respuesta por campaña</p>
+                <p className="mt-0.5 text-[10px] text-nx-muted">
+                  % de mensajes enviados con respuesta, de mayor a menor
+                  {responseRatePageCount > 1
+                    ? ` · ${RESPONSE_RATE_PAGE_SIZE} por página`
+                    : null}
+                  .
+                </p>
+              </div>
+              {hasResponseRateData && responseRatePageCount > 1 ? (
+                <div className="flex items-center gap-1.5 text-[11px] text-nx-muted">
+                  <button
+                    type="button"
+                    className="rounded-md border border-nx-border bg-white px-2 py-1 font-medium text-nx-ink hover:bg-nx-card-muted disabled:cursor-not-allowed disabled:opacity-40"
+                    disabled={responseRatePage <= 0}
+                    onClick={() => setResponseRatePage((p) => Math.max(0, p - 1))}
+                  >
+                    Anterior
+                  </button>
+                  <span className="min-w-[4.5rem] text-center tabular-nums">
+                    {responseRatePage + 1} / {responseRatePageCount}
+                  </span>
+                  <button
+                    type="button"
+                    className="rounded-md border border-nx-border bg-white px-2 py-1 font-medium text-nx-ink hover:bg-nx-card-muted disabled:cursor-not-allowed disabled:opacity-40"
+                    disabled={responseRatePage >= responseRatePageCount - 1}
+                    onClick={() =>
+                      setResponseRatePage((p) => Math.min(responseRatePageCount - 1, p + 1))
+                    }
+                  >
+                    Siguiente
+                  </button>
+                </div>
+              ) : null}
+            </div>
             {!hasResponseRateData ? (
-              <p className="py-8 text-center text-sm text-nx-muted">
+              <p className="py-6 text-center text-sm text-nx-muted">
                 Todavía no hay mensajes enviados para comparar campañas.
               </p>
             ) : (
-              <div
-                className={[
-                  'overflow-x-hidden rounded-lg border border-nx-border/50 bg-nx-card-muted/15',
-                  responseRateScrollable ? 'max-h-64 overflow-y-auto overscroll-contain' : '',
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-              >
-                <div style={{ height: responseRateInnerHeight }}>
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      layout="vertical"
-                      data={campaignResponseRates}
-                      margin={{ top: 20, right: 16, left: 4, bottom: 8 }}
-                      barCategoryGap="32%"
-                    >
-                      <CartesianGrid {...NX_CHART_GRID} horizontal={false} />
-                      <XAxis
-                        type="number"
-                        orientation="top"
-                        domain={[0, 'auto']}
-                        tick={{ fontSize: 10 }}
-                        tickFormatter={(v) => `${v}%`}
-                        height={28}
-                      />
+              <div style={{ height: responseRateChartHeight }}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    layout="vertical"
+                    data={campaignResponseRatesPage}
+                    margin={{ top: 22, right: 12, left: 0, bottom: 4 }}
+                    barCategoryGap="28%"
+                  >
+                    <CartesianGrid {...NX_CHART_GRID} horizontal={false} />
+                    <XAxis
+                      type="number"
+                      orientation="top"
+                      domain={[0, 'auto']}
+                      tick={{ fontSize: 10 }}
+                      tickFormatter={(v) => `${v}%`}
+                      height={26}
+                    />
                     <YAxis
                       type="category"
                       dataKey="name"
-                      width={108}
+                      width={118}
                       tick={{ fontSize: 10, fill: NX_CHART.muted }}
                     />
                     <Tooltip
@@ -224,10 +269,7 @@ export default function DashboardSectionOutreach() {
                         if (!active || !payload?.length) return null
                         const p = payload[0].payload
                         return (
-                          <div
-                            className="rounded-lg border border-nx-border bg-white px-3 py-2 text-xs shadow-md"
-                            style={{ fontSize: 12 }}
-                          >
+                          <div className="rounded-lg border border-nx-border bg-white px-3 py-2 text-xs shadow-md">
                             <p className="font-semibold text-nx-ink">{p.campaignName}</p>
                             <p className="mt-1 text-nx-muted">
                               {p.tasaPct}% respuesta · {p.respuestas} de {p.mensajes} mensajes
@@ -240,12 +282,11 @@ export default function DashboardSectionOutreach() {
                       dataKey="tasaPct"
                       fill={NX_CHART_VOLUME.tasaRespuesta}
                       name="Tasa respuesta"
-                      barSize={10}
+                      barSize={8}
                       radius={[0, 3, 3, 0]}
                     />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
+                  </BarChart>
+                </ResponsiveContainer>
               </div>
             )}
           </div>
