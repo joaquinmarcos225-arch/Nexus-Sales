@@ -13,6 +13,7 @@ import {
   fetchWhatsAppUsage,
 } from '../utils/api.js'
 import { formatContactCredits } from '../utils/format.js'
+import { formatLedgerCreditDelta } from '../utils/creditLedgerDisplay.js'
 import { MyCreditsSummary } from '../components/credits/MyCreditsSummary.jsx'
 import { CreditsUsageBar } from '../components/credits/CreditsUsageBar.jsx'
 import { CreditsStatCard } from '../components/credits/CreditsStatCard.jsx'
@@ -365,8 +366,8 @@ export default function CajaCreditosPage() {
                           {row.created_at ? new Date(row.created_at).toLocaleString('es-AR') : '—'}
                         </td>
                         <td className="px-4 py-3">{row.kind_label || row.kind}</td>
-                        <td className="px-4 py-3 text-right font-medium">
-                          +{formatContactCredits(row.amount)}
+                        <td className="px-4 py-3 text-right font-medium tabular-nums">
+                          {formatLedgerCreditDelta(row)}
                         </td>
                         <td className="px-4 py-3 text-nx-ink/80">{row.note}</td>
                       </tr>
