@@ -16,6 +16,7 @@ const TOP_LEVEL = {
   '/creditos': { section: 'Créditos' },
   '/productos': { section: 'Productos/Servicios' },
   '/soporte': { section: 'Soporte' },
+  '/soporte/empezar': { section: 'Soporte', sectionTo: '/soporte', page: 'Empezá a usar Nexus' },
   '/configuracion/integraciones': { section: 'Configuración', page: 'Mis canales' },
   '/configuracion/idioma': { section: 'Configuración', page: 'Idioma' },
   '/mi-perfil': { section: 'Mi perfil' },

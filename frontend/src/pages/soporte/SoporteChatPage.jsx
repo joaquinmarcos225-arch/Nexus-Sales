@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useCompany } from '../context/CompanyContext.jsx'
-import { PageHeader } from '../layout/PageHeader'
-import { AlertBanner } from '../components/AlertBanner.jsx'
-import { fetchSupportThread, postSupportMessage } from '../utils/api.js'
-import { parseApiDateTime } from '../utils/ownershipUi.js'
+import { useCompany } from '../../context/CompanyContext.jsx'
+import { AlertBanner } from '../../components/AlertBanner.jsx'
+import { fetchSupportThread, postSupportMessage } from '../../utils/api.js'
+import { parseApiDateTime } from '../../utils/ownershipUi.js'
 import {
   enableSalesSupportPush,
   notifySalesSupportReply,
   requestSalesNotificationPermission,
-} from '../utils/pwaNotifications.js'
+} from '../../utils/pwaNotifications.js'
 
 function fmtWhen(iso) {
   const d = parseApiDateTime(iso)
@@ -25,7 +24,7 @@ function fmtWhen(iso) {
   }
 }
 
-export default function SoportePage() {
+export default function SoporteChatPage() {
   const { company } = useCompany()
   const [messages, setMessages] = useState([])
   const [draft, setDraft] = useState('')
@@ -84,8 +83,8 @@ export default function SoportePage() {
   const hint = useMemo(
     () =>
       company?.name
-        ? `Conversación tuya con el equipo de Nexus. ${company.name} es tu empresa; no se mezcla con otros usuarios.`
-        : 'Conversación tuya con el equipo de Nexus. No se comparte con el resto de tu empresa.',
+        ? `Solo tu hilo · ${company.name}. No se comparte con el resto de la empresa.`
+        : 'Solo tu hilo con Nexus.',
     [company?.name],
   )
 
@@ -108,15 +107,11 @@ export default function SoportePage() {
   }
 
   return (
-    <div className="mx-auto flex max-w-3xl flex-col gap-4 max-sm:h-[calc(100dvh-6.5rem)] max-sm:gap-2">
-      <PageHeader
-        title="Soporte"
-        description="Chat tuyo con el equipo de Nexus. Cada persona de la empresa tiene su propio hilo."
-      />
+    <div className="flex min-h-0 flex-1 flex-col">
       {notifPerm === 'default' ? (
         <button
           type="button"
-          className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-left text-xs text-amber-950"
+          className="mb-2 shrink-0 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-left text-xs text-amber-950"
           onClick={() => {
             void requestSalesNotificationPermission().then((p) => {
               setNotifPerm(p)
@@ -124,26 +119,23 @@ export default function SoportePage() {
             })
           }}
         >
-          Activar notificaciones para cuando Nexus Support te responda.
+          Activar notificaciones cuando Nexus Support te responda.
         </button>
       ) : null}
       <AlertBanner message={error} onDismiss={() => setError(null)} />
 
-      <section className="nx-fold-panel flex min-h-[min(32rem,70vh)] flex-1 flex-col overflow-hidden max-sm:min-h-0">
-        <div className="nx-fold-header px-4 py-2.5 sm:px-5">
-          <h2 className="nx-fold-title text-sm font-semibold">Soporte</h2>
-          <p className="nx-fold-subtitle mt-0.5 text-xs">{hint}</p>
+      <section className="nx-fold-panel flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="nx-fold-header border-b border-nx-border px-4 py-2.5 sm:px-5">
+          <p className="nx-fold-subtitle text-xs text-nx-muted">{hint}</p>
         </div>
-
         <div className="nx-fold-body flex min-h-0 flex-1 flex-col px-0 py-0">
-          <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4 sm:px-5">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 sm:px-5">
             {loading ? <p className="text-sm text-nx-muted">Cargando…</p> : null}
             {empty ? (
               <div className="rounded-xl border border-dashed border-nx-border bg-nx-card-muted/50 px-4 py-8 text-center">
                 <p className="text-sm font-medium text-nx-ink">¿En qué te ayudamos?</p>
                 <p className="mt-1 text-xs text-nx-muted">
-                  Contanos si algo no funciona, si hay que probar una conexión o si necesitás una mano con la
-                  secuencia.
+                  Contanos si algo no funciona o si necesitás una mano con la secuencia.
                 </p>
               </div>
             ) : (

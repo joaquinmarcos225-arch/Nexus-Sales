@@ -24,7 +24,9 @@ import TermsPage from './pages/TermsPage.jsx'
 import ProductHomePage from './pages/ProductHomePage.jsx'
 import MarketingBuscaShotPage from './pages/marketing/MarketingBuscaShotPage.jsx'
 import MiPerfilPage from './pages/MiPerfilPage.jsx'
-import SoportePage from './pages/SoportePage.jsx'
+import SoporteLayout from './pages/soporte/SoporteLayout.jsx'
+import SoporteChatPage from './pages/soporte/SoporteChatPage.jsx'
+import SoporteEmpezarPage from './pages/soporte/SoporteEmpezarPage.jsx'
 import ProductosPage from './pages/ProductosPage.jsx'
 import DashboardLayout from './pages/dashboard/DashboardLayout.jsx'
 import DashboardOverview from './pages/dashboard/DashboardOverview.jsx'
@@ -125,7 +127,10 @@ export default function App() {
             <Route path="asistente" element={<Navigate to="/dashboard" replace />} />
             <Route path="operaciones" element={<Navigate to="/dashboard" replace />} />
             <Route path="mi-perfil" element={<MiPerfilPage />} />
-            <Route path="soporte" element={<SoportePage />} />
+            <Route path="soporte" element={<SoporteLayout />}>
+              <Route index element={<SoporteChatPage />} />
+              <Route path="empezar" element={<SoporteEmpezarPage />} />
+            </Route>
             <Route path="ayuda/48h" element={<PrimerCliente48hPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
