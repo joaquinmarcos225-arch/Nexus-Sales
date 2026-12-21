@@ -10,8 +10,8 @@
 export function tutorialStepsForUser(_user) {
   return [
     {
-      id: 'nav-consola',
-      target: '[data-tour="nav-consola"]',
+      id: 'console-urgent',
+      target: '[data-tour="console-urgent"]',
       route: '/dashboard',
       title: 'Consola del día',
       body: 'Acá ves lo urgente: LinkedIn listos, follow-ups, tareas de outreach y reuniones pendientes.',

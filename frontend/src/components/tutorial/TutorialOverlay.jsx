@@ -5,21 +5,53 @@ import { useTutorial } from '../../context/TutorialContext.jsx'
 
 const PAD = 8
 
+function isRectVisible(r) {
+  return (
+    r.width >= 8 &&
+    r.height >= 8 &&
+    r.bottom > 8 &&
+    r.right > 8 &&
+    r.left < window.innerWidth - 8 &&
+    r.top < window.innerHeight - 8
+  )
+}
+
+function resolveTourElement(selector) {
+  const nodes = document.querySelectorAll(selector)
+  if (nodes.length === 0) {
+    return null
+  }
+  for (const el of nodes) {
+    if (isRectVisible(el.getBoundingClientRect())) {
+      return el
+    }
+  }
+  return nodes[0]
+}
+
 function useTargetRect(selector, stepIndex, pathname) {
   const [rect, setRect] = useState(null)
+
+  useEffect(() => {
+    if (!selector?.includes('nav-')) {
+      return undefined
+    }
+    window.dispatchEvent(new CustomEvent('nx:tutorial-need-nav'))
+    return undefined
+  }, [selector, stepIndex])
 
   const measure = useCallback(() => {
     if (!selector) {
       setRect(null)
       return
     }
-    const el = document.querySelector(selector)
+    const el = resolveTourElement(selector)
     if (!el) {
       setRect(null)
       return
     }
     const r = el.getBoundingClientRect()
-    if (selector.includes('nav-') && (r.width < 4 || r.right < 8 || r.left > window.innerWidth - 8)) {
+    if (selector.includes('nav-') && !isRectVisible(r)) {
       window.dispatchEvent(new CustomEvent('nx:tutorial-need-nav'))
     }
     setRect({

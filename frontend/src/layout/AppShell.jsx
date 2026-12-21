@@ -17,16 +17,17 @@ export function AppShell() {
   useAppViewportSize()
   useCreditsLowNotify()
   const [mobileOpen, setMobileOpen] = useState(false)
-  const { collapsed, toggle } = useSidebarCollapsed()
+  const { collapsed, setCollapsed, toggle } = useSidebarCollapsed()
   const compactNav = useMediaQuery(COMPACT_NAV)
 
   useEffect(() => {
     const onNeedNav = () => {
       if (compactNav) setMobileOpen(true)
+      setCollapsed(false)
     }
     window.addEventListener('nx:tutorial-need-nav', onNeedNav)
     return () => window.removeEventListener('nx:tutorial-need-nav', onNeedNav)
-  }, [compactNav])
+  }, [compactNav, setCollapsed])
 
   // En drawer siempre expandido con labels; no el rail de iconos.
   const effectiveCollapsed = compactNav ? false : collapsed

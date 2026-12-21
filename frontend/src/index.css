@@ -597,22 +597,28 @@ body {
   width: min(100%, 36rem);
   overflow: hidden;
   border-radius: 0.75rem;
-  border: 1px solid #1f1f23;
-  background: #09090b;
-  box-shadow: 0 24px 64px rgb(0 0 0 / 0.55);
 }
 
 .nx-search-input {
   width: 100%;
   border: 0;
   background: transparent;
-  font-size: 0.9375rem;
-  color: #fafafa;
+  font-size: 1rem;
+  color: var(--color-nx-ink);
+  opacity: 1;
   outline: none;
+  -webkit-text-fill-color: currentcolor;
+}
+
+@media (min-width: 1024px) {
+  .nx-search-input {
+    font-size: 0.9375rem;
+  }
 }
 
 .nx-search-input::placeholder {
-  color: #71717a;
+  color: var(--color-nx-subtle);
+  opacity: 1;
 }
 
 .nx-search-result {
@@ -621,7 +627,7 @@ body {
 
 .nx-search-result:hover,
 .nx-search-result--active {
-  background: #18181b;
+  background: var(--color-nx-card-muted);
 }
 
 .nx-chip {

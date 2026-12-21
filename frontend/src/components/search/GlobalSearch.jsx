@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../context/AuthContext.jsx'
 import { useCompany } from '../../context/CompanyContext.jsx'
@@ -211,7 +212,7 @@ export function GlobalSearch({ open, onClose }) {
     [navigate, onClose],
   )
 
-  const handleDialogKeyDown = useCallback(
+  const handleInputKeyDown = useCallback(
     (event) => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -228,7 +229,7 @@ export function GlobalSearch({ open, onClose }) {
         setActiveIndex((i) => Math.max(i - 1, 0))
         return
       }
-      if (event.key === 'Enter' && event.target === inputRef.current) {
+      if (event.key === 'Enter') {
         event.preventDefault()
         go(results[activeIndex])
       }
@@ -240,24 +241,24 @@ export function GlobalSearch({ open, onClose }) {
     return null
   }
 
-  return (
+  const modal = (
     <div className="nx-search-overlay" role="presentation" onClick={onClose}>
       <div
-        className="nx-search-dialog"
+        className="nx-search-dialog border border-nx-border bg-white text-nx-ink shadow-2xl"
         role="dialog"
         aria-modal="true"
         aria-label="Búsqueda global"
         onClick={(event) => event.stopPropagation()}
-        onKeyDown={handleDialogKeyDown}
       >
-        <div className="border-b border-white/[0.08] px-4 py-3">
+        <div className="border-b border-nx-border px-4 py-3">
           <input
             ref={inputRef}
             type="text"
-            className="nx-search-input"
+            className="nx-search-input text-nx-ink caret-nx-brand"
             placeholder="Buscar campañas y páginas…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={handleInputKeyDown}
             autoComplete="off"
             spellCheck={false}
             autoCorrect="off"
@@ -266,13 +267,13 @@ export function GlobalSearch({ open, onClose }) {
         </div>
         <ul className="max-h-[min(24rem,50vh)] overflow-y-auto py-2" role="listbox">
           {loading && baseItems.length === 0 ? (
-            <li className="px-4 py-6 text-center text-sm text-zinc-500">Indexando…</li>
+            <li className="px-4 py-6 text-center text-sm text-nx-muted">Indexando…</li>
           ) : null}
           {prospectsLoading ? (
-            <li className="px-4 py-2 text-center text-xs text-zinc-500">Buscando prospectos…</li>
+            <li className="px-4 py-2 text-center text-xs text-nx-muted">Buscando prospectos…</li>
           ) : null}
           {!loading && results.length === 0 ? (
-            <li className="px-4 py-6 text-center text-sm text-zinc-500">Sin resultados</li>
+            <li className="px-4 py-6 text-center text-sm text-nx-muted">Sin resultados</li>
           ) : null}
           {results.map((item, index) => (
             <li key={item.id} role="option" aria-selected={index === activeIndex}>
@@ -288,12 +289,12 @@ export function GlobalSearch({ open, onClose }) {
                 onClick={() => go(item)}
               >
                 <span className="min-w-0">
-                  <span className="block truncate text-sm font-medium text-zinc-100">{item.label}</span>
+                  <span className="block truncate text-sm font-medium text-nx-ink">{item.label}</span>
                   {item.meta ? (
-                    <span className="block truncate text-xs text-zinc-500">{item.meta}</span>
+                    <span className="block truncate text-xs text-nx-muted">{item.meta}</span>
                   ) : null}
                 </span>
-                <span className="shrink-0 text-[10px] uppercase tracking-wide text-zinc-600">Ir →</span>
+                <span className="shrink-0 text-[10px] uppercase tracking-wide text-nx-subtle">Ir →</span>
               </button>
             </li>
           ))}
@@ -301,4 +302,6 @@ export function GlobalSearch({ open, onClose }) {
       </div>
     </div>
   )
+
+  return createPortal(modal, document.body)
 }
