@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Outlet } from 'react-router-dom'
 import { useAppViewportSize } from '../hooks/useAppViewportSize.js'
 import { useMediaQuery } from '../hooks/useMediaQuery.js'
@@ -19,6 +19,14 @@ export function AppShell() {
   const [mobileOpen, setMobileOpen] = useState(false)
   const { collapsed, toggle } = useSidebarCollapsed()
   const compactNav = useMediaQuery(COMPACT_NAV)
+
+  useEffect(() => {
+    const onNeedNav = () => {
+      if (compactNav) setMobileOpen(true)
+    }
+    window.addEventListener('nx:tutorial-need-nav', onNeedNav)
+    return () => window.removeEventListener('nx:tutorial-need-nav', onNeedNav)
+  }, [compactNav])
 
   // En drawer siempre expandido con labels; no el rail de iconos.
   const effectiveCollapsed = compactNav ? false : collapsed

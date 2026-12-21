@@ -13,7 +13,7 @@ function normalize(text) {
   return String(text || '')
     .toLowerCase()
     .normalize('NFD')
-    .replace(/\p{Diacritic}/gu, '')
+    .replace(/[\u0300-\u036f]/g, '')
 }
 
 /**
@@ -54,10 +54,14 @@ export function GlobalSearch({ open, onClose }) {
   const { user } = useAuth()
   const { companyId } = useCompany()
   const [query, setQuery] = useState('')
-  const [items, setItems] = useState(/** @type {SearchItem[]} */ ([]))
+  const [baseItems, setBaseItems] = useState(/** @type {SearchItem[]} */ ([]))
+  const [prospectItems, setProspectItems] = useState(/** @type {SearchItem[]} */ ([]))
   const [loading, setLoading] = useState(false)
+  const [prospectsLoading, setProspectsLoading] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const inputRef = useRef(null)
+
+  const items = useMemo(() => [...baseItems, ...prospectItems], [baseItems, prospectItems])
 
   useEffect(() => {
     if (!open) {
@@ -75,6 +79,7 @@ export function GlobalSearch({ open, onClose }) {
     let cancelled = false
     ;(async () => {
       setLoading(true)
+      setProspectItems([])
       try {
         /** @type {SearchItem[]} */
         const index = []
@@ -110,26 +115,8 @@ export function GlobalSearch({ open, onClose }) {
           })
         }
 
-        const prospectLists = await Promise.all(
-          list.map((c) => fetchCampaignProspects(c.id).catch(() => [])),
-        )
-
-        list.forEach((campaign, i) => {
-          for (const prospect of prospectLists[i] || []) {
-            const name = prospect.name || prospect.full_name || `Prospecto #${prospect.id}`
-            const company = prospect.company_name || prospect.company || ''
-            index.push({
-              id: `prospect-${prospect.id}`,
-              label: name,
-              meta: company ? `${company} · ${campaign.name}` : campaign.name,
-              to: `/campanas/${campaign.id}?prospect=${prospect.id}&focus=outreach`,
-              keywords: `${name} ${company} prospecto lead ${prospect.email || ''}`,
-            })
-          }
-        })
-
         if (!cancelled) {
-          setItems(index)
+          setBaseItems(index)
         }
       } finally {
         if (!cancelled) {
@@ -142,6 +129,70 @@ export function GlobalSearch({ open, onClose }) {
       cancelled = true
     }
   }, [open, companyId, user])
+
+  useEffect(() => {
+    if (!open || !companyId) {
+      return undefined
+    }
+    const q = normalize(query.trim())
+    if (q.length < 2) {
+      setProspectItems([])
+      setProspectsLoading(false)
+      return undefined
+    }
+
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        setProspectsLoading(true)
+        try {
+          const campaigns = await fetchCampaigns(companyId)
+          const list = Array.isArray(campaigns) ? campaigns : []
+          const narrowed = list
+            .filter((c) => normalize(`${c.name || ''} ${c.status || ''}`).includes(q))
+            .slice(0, 8)
+          const targets = narrowed.length > 0 ? narrowed : list.slice(0, 5)
+
+          const prospectLists = await Promise.all(
+            targets.map((c) => fetchCampaignProspects(c.id).catch(() => [])),
+          )
+
+          /** @type {SearchItem[]} */
+          const found = []
+          searchProspects: for (let i = 0; i < targets.length; i += 1) {
+            const campaign = targets[i]
+            for (const prospect of prospectLists[i] || []) {
+              const name = prospect.name || prospect.full_name || `Prospecto #${prospect.id}`
+              const company = prospect.company_name || prospect.company || ''
+              const hay = normalize(`${name} ${company} ${prospect.email || ''}`)
+              if (!hay.includes(q)) continue
+              found.push({
+                id: `prospect-${prospect.id}`,
+                label: name,
+                meta: company ? `${company} · ${campaign.name}` : campaign.name,
+                to: `/campanas/${campaign.id}?prospect=${prospect.id}&focus=outreach`,
+                keywords: `${name} ${company} prospecto lead ${prospect.email || ''}`,
+              })
+              if (found.length >= 25) break searchProspects
+            }
+          }
+
+          if (!cancelled) {
+            setProspectItems(found.slice(0, 25))
+          }
+        } finally {
+          if (!cancelled) {
+            setProspectsLoading(false)
+          }
+        }
+      })()
+    }, 280)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [open, companyId, query])
 
   const results = useMemo(() => filterItems(items, query), [items, query])
 
@@ -160,11 +211,8 @@ export function GlobalSearch({ open, onClose }) {
     [navigate, onClose],
   )
 
-  useEffect(() => {
-    if (!open) {
-      return undefined
-    }
-    function onKeyDown(event) {
+  const handleDialogKeyDown = useCallback(
+    (event) => {
       if (event.key === 'Escape') {
         event.preventDefault()
         onClose()
@@ -180,14 +228,13 @@ export function GlobalSearch({ open, onClose }) {
         setActiveIndex((i) => Math.max(i - 1, 0))
         return
       }
-      if (event.key === 'Enter') {
+      if (event.key === 'Enter' && event.target === inputRef.current) {
         event.preventDefault()
         go(results[activeIndex])
       }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, onClose, results, activeIndex, go])
+    },
+    [onClose, results, activeIndex, go],
+  )
 
   if (!open) {
     return null
@@ -201,22 +248,28 @@ export function GlobalSearch({ open, onClose }) {
         aria-modal="true"
         aria-label="Búsqueda global"
         onClick={(event) => event.stopPropagation()}
+        onKeyDown={handleDialogKeyDown}
       >
         <div className="border-b border-white/[0.08] px-4 py-3">
           <input
             ref={inputRef}
-            type="search"
+            type="text"
             className="nx-search-input"
             placeholder="Buscar campañas y páginas…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             autoComplete="off"
             spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="off"
           />
         </div>
         <ul className="max-h-[min(24rem,50vh)] overflow-y-auto py-2" role="listbox">
-          {loading && items.length === 0 ? (
+          {loading && baseItems.length === 0 ? (
             <li className="px-4 py-6 text-center text-sm text-zinc-500">Indexando…</li>
+          ) : null}
+          {prospectsLoading ? (
+            <li className="px-4 py-2 text-center text-xs text-zinc-500">Buscando prospectos…</li>
           ) : null}
           {!loading && results.length === 0 ? (
             <li className="px-4 py-6 text-center text-sm text-zinc-500">Sin resultados</li>

@@ -49,7 +49,7 @@ export function tutorialStepsForUser(_user) {
       target: '[data-tour="nav-config"]',
       route: '/configuracion/integraciones',
       title: 'Configuración',
-      body: 'Conectá Gmail, Google Calendar y WhatsApp para que Nexus ejecute secuencias y respuestas reales.',
+      body: 'Conectá mail, calendario y WhatsApp para que Nexus ejecute secuencias y respuestas reales.',
     },
   ]
 }
@@ -60,6 +60,7 @@ export function tourIdFromNavIcon(icon) {
   const map = {
     resumen: 'nav-consola',
     campanas: 'nav-campanas',
+    explorar: 'nav-explorar',
     equipo: 'nav-equipo',
     creditos: 'nav-creditos',
     config: 'nav-config',

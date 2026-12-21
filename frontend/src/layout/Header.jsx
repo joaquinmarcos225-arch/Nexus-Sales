@@ -139,7 +139,7 @@ export function Header({ onMenuClick, onToggleSidebar, collapsed = false, compac
           <button
             type="button"
             className={[
-              'nx-topbar-icon-btn hidden sm:inline-flex',
+              'nx-topbar-icon-btn inline-flex',
               tutorialActive ? 'text-nx-brand' : '',
             ].join(' ')}
             aria-label="Tutorial de Nexus"

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useLocation } from 'react-router-dom'
 import { useTutorial } from '../../context/TutorialContext.jsx'
 
 const PAD = 8
@@ -18,6 +19,9 @@ function useTargetRect(selector, stepIndex, pathname) {
       return
     }
     const r = el.getBoundingClientRect()
+    if (selector.includes('nav-') && (r.width < 4 || r.right < 8 || r.left > window.innerWidth - 8)) {
+      window.dispatchEvent(new CustomEvent('nx:tutorial-need-nav'))
+    }
     setRect({
       top: r.top - PAD,
       left: r.left - PAD,
@@ -29,11 +33,13 @@ function useTargetRect(selector, stepIndex, pathname) {
 
   useLayoutEffect(() => {
     measure()
-    const t1 = window.setTimeout(measure, 120)
-    const t2 = window.setTimeout(measure, 400)
+    const timers = [80, 200, 450, 900].map((ms) => window.setTimeout(measure, ms))
+    const poll = window.setInterval(measure, 150)
+    const stopPoll = window.setTimeout(() => window.clearInterval(poll), 2000)
     return () => {
-      window.clearTimeout(t1)
-      window.clearTimeout(t2)
+      timers.forEach((id) => window.clearTimeout(id))
+      window.clearInterval(poll)
+      window.clearTimeout(stopPoll)
     }
   }, [measure, stepIndex, pathname])
 
@@ -72,7 +78,7 @@ function cardPosition(rect) {
 export function TutorialOverlay() {
   const { active, currentStep, stepIndex, steps, goNext, goPrev, dismissTutorial, markCompleted } =
     useTutorial()
-  const pathname = typeof window !== 'undefined' ? window.location.pathname : ''
+  const { pathname } = useLocation()
   const rect = useTargetRect(active ? currentStep?.target : null, stepIndex, pathname)
 
   if (!active || !currentStep) {
