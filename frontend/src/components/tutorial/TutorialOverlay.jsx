@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation } from 'react-router-dom'
 import { useTutorial } from '../../context/TutorialContext.jsx'
 
-const PAD = 8
+const PAD = 6
+const TOUR_CLASS = 'nx-tour-spotlight'
 
 function isRectVisible(r) {
   return (
@@ -29,76 +30,15 @@ function resolveTourElement(selector) {
   return nodes[0]
 }
 
-function useViewportSize() {
-  const [size, setSize] = useState(() => ({
-    w: typeof window !== 'undefined' ? window.innerWidth : 0,
-    h: typeof window !== 'undefined' ? window.innerHeight : 0,
-  }))
-
-  useEffect(() => {
-    function onResize() {
-      setSize({ w: window.innerWidth, h: window.innerHeight })
-    }
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
-
-  return size
-}
-
-/**
- * @param {{ rect: { top: number, left: number, width: number, height: number } | null, maskId: string, w: number, h: number, onDismiss: () => void }} props
- */
-function TutorialDimBackdrop({ rect, maskId, w, h, onDismiss }) {
-  return (
-    <svg
-      className="pointer-events-auto absolute inset-0 z-0 h-full w-full"
-      viewBox={`0 0 ${w} ${h}`}
-      preserveAspectRatio="none"
-      onClick={onDismiss}
-      aria-hidden
-    >
-      <defs>
-        <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width={w} height={h}>
-          <rect x="0" y="0" width={w} height={h} fill="white" />
-          {rect ? (
-            <rect
-              x={rect.left}
-              y={rect.top}
-              width={rect.width}
-              height={rect.height}
-              rx="12"
-              ry="12"
-              fill="black"
-            />
-          ) : null}
-        </mask>
-      </defs>
-      <rect x="0" y="0" width={w} height={h} fill="rgba(15, 23, 42, 0.48)" mask={`url(#${maskId})`} />
-    </svg>
-  )
-}
-
-/**
- * @param {{ rect: { top: number, left: number, width: number, height: number } }} props
- */
-function TutorialHighlightRing({ rect }) {
-  return (
-    <div
-      className="pointer-events-none absolute z-[1] rounded-xl border-[3px] border-red-600 bg-transparent shadow-[0_0_0_1px_rgb(220_38_38_/_0.5),0_0_18px_rgb(220_38_38_/_0.4)]"
-      style={{
-        top: rect.top,
-        left: rect.left,
-        width: rect.width,
-        height: rect.height,
-      }}
-      aria-hidden
-    />
-  )
+function clearTourSpotlights() {
+  document.querySelectorAll(`.${TOUR_CLASS}`).forEach((el) => {
+    el.classList.remove(TOUR_CLASS)
+  })
 }
 
 function useTargetRect(selector, stepIndex, pathname) {
   const [rect, setRect] = useState(null)
+  const targetRef = useRef(/** @type {Element | null} */ (null))
 
   useEffect(() => {
     if (!selector?.includes('nav-')) {
@@ -109,6 +49,9 @@ function useTargetRect(selector, stepIndex, pathname) {
   }, [selector, stepIndex])
 
   const measure = useCallback(() => {
+    clearTourSpotlights()
+    targetRef.current = null
+
     if (!selector) {
       setRect(null)
       return
@@ -122,6 +65,8 @@ function useTargetRect(selector, stepIndex, pathname) {
     if (selector.includes('nav-') && !isRectVisible(r)) {
       window.dispatchEvent(new CustomEvent('nx:tutorial-need-nav'))
     }
+    el.classList.add(TOUR_CLASS)
+    targetRef.current = el
     setRect({
       top: r.top - PAD,
       left: r.left - PAD,
@@ -140,6 +85,8 @@ function useTargetRect(selector, stepIndex, pathname) {
       timers.forEach((id) => window.clearTimeout(id))
       window.clearInterval(poll)
       window.clearTimeout(stopPoll)
+      clearTourSpotlights()
+      targetRef.current = null
     }
   }, [measure, stepIndex, pathname])
 
@@ -180,8 +127,12 @@ export function TutorialOverlay() {
     useTutorial()
   const { pathname } = useLocation()
   const rect = useTargetRect(active ? currentStep?.target : null, stepIndex, pathname)
-  const { w, h } = useViewportSize()
-  const maskId = useId().replace(/:/g, '')
+
+  useEffect(() => {
+    if (!active) {
+      clearTourSpotlights()
+    }
+  }, [active])
 
   if (!active || !currentStep) {
     return null
@@ -197,12 +148,9 @@ export function TutorialOverlay() {
       aria-modal="true"
       aria-labelledby="nexus-tutorial-title"
     >
-      <TutorialDimBackdrop rect={rect} maskId={maskId} w={w} h={h} onDismiss={dismissTutorial} />
-      {rect ? <TutorialHighlightRing rect={rect} /> : null}
       <div
         className="pointer-events-auto absolute z-10 rounded-xl border border-nx-border bg-nx-card p-4 shadow-xl"
         style={pos}
-        onClick={(event) => event.stopPropagation()}
       >
         <p className="text-[10px] font-semibold uppercase tracking-wider text-nx-brand">
           Tutorial · {stepIndex + 1} / {steps.length}

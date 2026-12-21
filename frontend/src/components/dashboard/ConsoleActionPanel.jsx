@@ -35,8 +35,8 @@ export function ConsoleActionPanel({ todos = [] }) {
   const firstPendingIdx = sorted.findIndex((t) => (Number(t.count) || 0) > 0)
 
   return (
-    <aside className="flex flex-col gap-4" data-tour="console-urgent">
-      <section className="nx-card rounded-2xl border border-nx-border bg-nx-card p-4">
+    <aside className="flex flex-col gap-4">
+      <section className="nx-card rounded-2xl border border-nx-border bg-nx-card p-4" data-tour="console-urgent">
         <h3 className="text-sm font-semibold text-nx-ink">Requiere tu acción</h3>
         <p className="mt-1 text-[11px] text-nx-muted">Ordenado por prioridad — empezá por arriba.</p>
 
