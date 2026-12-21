@@ -75,11 +75,7 @@ export function MicrosoftConnectPanel({
         <p className="mt-3 text-sm font-medium" style={{ color: MS.ink }}>
           {account}
         </p>
-      ) : (
-        <p className="mt-3 text-sm" style={{ color: MS.muted }}>
-          Para clientes con buzón Microsoft (ej. F1). Un consentimiento cubre correo y agenda.
-        </p>
-      )}
+      ) : null}
 
       {!oauthConfigured ? (
         <p className="mt-2 text-xs text-amber-800">
