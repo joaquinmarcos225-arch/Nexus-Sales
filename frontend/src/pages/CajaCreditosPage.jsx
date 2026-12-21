@@ -14,8 +14,8 @@ import {
 } from '../utils/api.js'
 import { formatContactCredits } from '../utils/format.js'
 import { formatLedgerCreditDelta } from '../utils/creditLedgerDisplay.js'
-import { MyCreditsSummary } from '../components/credits/MyCreditsSummary.jsx'
 import { CreditsUsageBar } from '../components/credits/CreditsUsageBar.jsx'
+import { TitleWithIcon } from '../components/ui/TitleWithIcon.jsx'
 import { CreditsStatCard } from '../components/credits/CreditsStatCard.jsx'
 import { CreditsTransferChat } from '../components/credits/CreditsTransferChat.jsx'
 import { CollapsibleSection } from '../components/ui/CollapsibleSection.jsx'
@@ -39,7 +39,6 @@ export default function CajaCreditosPage() {
     allocated: myCreditsAllocated,
     used: myCreditsUsed,
     roleScope: myCreditsScope,
-    showCredits: showMyCredits,
     loading: myCreditsLoading,
   } = useMyCredits()
 
@@ -192,76 +191,59 @@ export default function CajaCreditosPage() {
       ) : null}
 
       {tab === 'gestion' ? (
-        <div className="space-y-3">
-          {showMyCredits && !myCreditsLoading && !ctxLoading ? (
-            <section className="nx-fold-panel shrink-0 px-4 py-3 sm:px-5">
-              <MyCreditsSummary
-                dense
-                available={myCreditsAvailable}
-                allocated={myCreditsAllocated}
-                used={myCreditsUsed}
-                roleScope={myCreditsScope}
-              />
-            </section>
-          ) : null}
-
+        <div className="space-y-4">
           {wallet && isGerente ? (
-            <CollapsibleSection
-              icon="creditos"
-              title="Pool de la empresa"
-              subtitle={`Disponible para asignar: ${formatContactCredits(directorAvailable)}`}
-              badge={formatContactCredits(total)}
-              defaultOpen={false}
-            >
-              <div className="grid gap-3 sm:grid-cols-3">
-                <div className="rounded-xl bg-[#F7F4F0] px-4 py-3">
-                  <CreditsStatCard
-                    label="Pool total"
-                    value={formatContactCredits(total)}
-                    hint="Cupo comercial de la empresa"
-                    accent
-                  />
-                </div>
-                <div className="rounded-xl bg-[#F7F4F0] px-4 py-3">
-                  <CreditsStatCard
-                    label="En managers"
-                    value={formatContactCredits(assignedToManagers)}
-                  />
-                </div>
-                <div className="rounded-xl bg-[#F7F4F0] px-4 py-3">
-                  <CreditsStatCard
-                    label="En SDRs"
-                    value={formatContactCredits(assignedToSdrs)}
-                  />
-                </div>
-              </div>
-              <div className="mt-4 max-w-xl">
-                <CreditsUsageBar
-                  used={assignedToManagers + assignedToSdrs}
-                  total={total}
-                  label="Pool asignado al equipo"
-                />
-                <p className="mt-3 text-sm text-nx-ink">
+            <section className="nx-fold-panel overflow-hidden">
+              <div className="border-b border-nx-border px-4 py-3 sm:px-5">
+                <TitleWithIcon as="h2" icon="creditos" className="text-sm font-semibold text-nx-ink">
+                  Pool de la empresa
+                </TitleWithIcon>
+                <p className="mt-1 text-xs text-nx-muted">
                   Disponible para asignar:{' '}
                   <span className="font-semibold text-nx-brand">
                     {formatContactCredits(directorAvailable)}
                   </span>
+                  {' · '}
+                  Pool total {formatContactCredits(total)}
                 </p>
-                {total < 1 ? (
-                  <p className="mt-3 text-sm text-nx-ink">
-                    El pool está en 0. Pedile a Nexus Support o a operaciones que acrediten créditos.
-                  </p>
-                ) : null}
               </div>
-            </CollapsibleSection>
-          ) : null}
-
-          {(isManager || isSdr) && myCreditsAvailable <= 0 && !loading && !myCreditsLoading ? (
-            <p className="rounded-xl border border-dashed border-nx-border bg-white px-4 py-3 text-sm text-nx-ink">
-              {isManager
-                ? 'La directora aún no te asignó créditos de contacto al pool de manager.'
-                : 'Tu manager aún no te asignó créditos de contacto.'}
-            </p>
+              <div className="px-4 py-4 sm:px-5">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-xl bg-[#F7F4F0] px-4 py-3">
+                    <CreditsStatCard
+                      label="Pool total"
+                      value={formatContactCredits(total)}
+                      hint="Cupo comercial de la empresa"
+                      accent
+                    />
+                  </div>
+                  <div className="rounded-xl bg-[#F7F4F0] px-4 py-3">
+                    <CreditsStatCard
+                      label="En managers"
+                      value={formatContactCredits(assignedToManagers)}
+                    />
+                  </div>
+                  <div className="rounded-xl bg-[#F7F4F0] px-4 py-3">
+                    <CreditsStatCard
+                      label="En SDRs"
+                      value={formatContactCredits(assignedToSdrs)}
+                    />
+                  </div>
+                </div>
+                <div className="mt-4 max-w-xl">
+                  <CreditsUsageBar
+                    used={assignedToManagers + assignedToSdrs}
+                    total={total}
+                    label="Pool asignado al equipo"
+                  />
+                  {total < 1 ? (
+                    <p className="mt-3 text-sm text-nx-ink">
+                      El pool está en 0. Pedile a Nexus Support o a operaciones que acrediten créditos.
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            </section>
           ) : null}
 
           {isGerente && companyId ? (
@@ -279,6 +261,14 @@ export default function CajaCreditosPage() {
               emptyPeersHint="Cuando haya SDR o Managers en la empresa, vas a poder asignarles créditos acá."
               sendLabel="Asignar"
             />
+          ) : null}
+
+          {(isManager || isSdr) && myCreditsAvailable <= 0 && !loading && !myCreditsLoading ? (
+            <p className="rounded-xl border border-dashed border-nx-border bg-white px-4 py-3 text-sm text-nx-ink">
+              {isManager
+                ? 'La directora aún no te asignó créditos de contacto al pool de manager.'
+                : 'Tu manager aún no te asignó créditos de contacto.'}
+            </p>
           ) : null}
 
           {canPeerTransfer && companyId && !isGerente ? (
