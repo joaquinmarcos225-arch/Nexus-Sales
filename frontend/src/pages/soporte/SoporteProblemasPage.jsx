@@ -55,7 +55,7 @@ const PROBLEMS = [
     ],
     steps: [
       'Banner rojo en Explorar: Prospeo sin créditos → avisar a Ops para recarga (mismo día del alta, ver playbook).',
-      'Créditos Nexus agotados: importar consume crédito — recargar en Créditos o Cobros Ops.',
+      'Créditos Nexus agotados: importar consume crédito — pedí recarga por Soporte (chat).',
       'Aflojá filtros (país, tamaño, rol); probá ICP más amplio.',
       'Si es cuenta nueva, esperá tools cargados el día 1 antes del primer Search serio.',
     ],

@@ -7,4 +7,4 @@ En la app: **Soporte → Problemas frecuentes** (`/soporte/problemas`).
 3. **WhatsApp inbound** — Meow/QR, secuencia, pausas comerciales.
 4. **Search vacío** — Prospeo/Nexus cupo, filtros, tools día 1 (`OPS-SUPPORT-PLAYBOOK.md` B2).
 
-Cobros Ops: **`/ops-cobros`** (Director/Owner). Playbook mensual: `docs/OPS-SUPPORT-PLAYBOOK.md` § B3.
+Cobro mensual y acreditación: proceso **interno CostGuard** — `docs/OPS-SUPPORT-PLAYBOOK.md` § B3 (no hay pantalla en la app B2B).

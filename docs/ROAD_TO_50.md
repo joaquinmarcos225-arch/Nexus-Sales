@@ -32,7 +32,7 @@ Pruebas manuales P0: ver `docs/LOCAL_P0_TEST_CHECKLIST.md`.
 |---|------|--------|--------|
 | B1 | Planes Nexus personalizados = créditos que el cliente va a usar | **En curso / vos** | Ya acordado: no Starter único para todos |
 | B2 | Regla onboarding: **tools cargados el mismo día** que el cliente arranca Search | **Hecho (doc)** | `docs/OPS-SUPPORT-PLAYBOOK.md` § B2 |
-| B3 | Playbook Support: cobro → mark paid → tools → acreditar (`/ops-cobros`) | **Hecho** | UI `OpsBillingPage` + doc § B3 |
+| B3 | Playbook Support: cobro → mark paid → tools → acreditar | **Hecho (doc / interno)** | `docs/OPS-SUPPORT-PLAYBOOK.md` § B3 — sin UI en app cliente |
 | B4 | Alerta / visibilidad cuando cupo Prospeo o créditos Nexus se acaban | **Hecho (front)** | Banner créditos + notif; Prospeo en Explorar |
 | B5 | Recarga Prospeo (y OpenAI) **antes** de sumar el cliente N si el saldo tools no da | **Hecho (doc)** | `docs/OPS-SUPPORT-PLAYBOOK.md` § B5 |
 

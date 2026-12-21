@@ -9,7 +9,7 @@ import { UserAvatar } from '../components/user/UserAvatar.jsx'
 
 const SECTION_ORDER = [
   { title: 'Principal', labels: ['Consola', 'Campañas', 'Explorar'] },
-  { title: 'Gestión', labels: ['Equipo', 'Créditos', 'Cobros Ops', 'Productos/Servicios'] },
+  { title: 'Gestión', labels: ['Equipo', 'Créditos', 'Productos/Servicios'] },
   { title: 'Sistema', labels: ['Configuración', 'Soporte'] },
   { title: null, labels: ['Mi Perfil'] },
 ]

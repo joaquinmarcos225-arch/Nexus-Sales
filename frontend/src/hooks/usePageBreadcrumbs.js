@@ -14,7 +14,6 @@ const TOP_LEVEL = {
   '/equipo': { section: 'Equipo' },
   '/operaciones': { section: 'Operaciones' },
   '/creditos': { section: 'Créditos' },
-  '/ops-cobros': { section: 'Gestión', page: 'Cobros y créditos' },
   '/productos': { section: 'Productos/Servicios' },
   '/soporte': { section: 'Soporte' },
   '/soporte/empezar': { section: 'Soporte', sectionTo: '/soporte', page: 'Empezá a usar Nexus' },
