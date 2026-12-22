@@ -769,7 +769,8 @@ def auto_source_and_import_until_quota(
     if now_stalled and found_after < target:
         msg = (
             (msg or f"{found_after} de {target} encontrados.")
-            + " Sourcing pausado para no gastar créditos; se reanuda al importar o recargar saldo."
+            + " Búsqueda en pausa tras intentos sin importar (ICP estricto o pool agotado); "
+            "se reanuda sola, al importar desde Explorar o al ampliar el ICP."
         )
 
     _logger.info(
@@ -1025,6 +1026,25 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                     and (campaign.status or "") == "running"
                     and not campaign.automation_paused
                 ):
+                    count_for_kick = count_campaign_prospects(db, campaign.id)
+                    found_for_kick = get_campaign_prospects_found_total(
+                        db, campaign.id, campaign=campaign
+                    )
+                    target_for_kick = max(0, int(campaign.prospect_count or 0))
+                    quota_complete = target_for_kick <= 0 or found_for_kick >= target_for_kick
+                    if count_for_kick <= 0 and not quota_complete:
+                        mseq._append_log(
+                            campaign,
+                            (
+                                f"Outreach día 1 en espera: todavía no hay prospectos importados "
+                                f"({found_for_kick} de {target_for_kick} encontrados). "
+                                "Nexus sigue o reintentará la búsqueda; no hace falta volver a Iniciar."
+                            ),
+                            kind="sourcing",
+                        )
+                        db.commit()
+                        return
+
                     seller = (
                         db.get(User, int(campaign.seller_id)) if campaign.seller_id else None
                     )
@@ -1077,10 +1097,20 @@ def schedule_campaign_sourcing_background(campaign_id: int) -> bool:
                         omitted_n = int(assisted.get("omitted_to_next") or 0)
                         err_rows = list(assisted.get("errors") or [])
                         if n_in_camp <= 0:
-                            hint = (
-                                "Cupo listo pero aún no hay prospectos guardados en la campaña. "
-                                "Esperá unos segundos o reintentá Iniciar."
+                            target_hint = max(0, int(campaign.prospect_count or 0))
+                            found_hint = get_campaign_prospects_found_total(
+                                db, campaign.id, campaign=campaign
                             )
+                            if target_hint > 0 and found_hint < target_hint:
+                                hint = (
+                                    f"Sin prospectos en la campaña ({found_hint} de {target_hint} "
+                                    "encontrados). Esperá la importación o revisá ICP/créditos en Explorar."
+                                )
+                            else:
+                                hint = (
+                                    "Aún no hay prospectos guardados en la campaña. "
+                                    "Esperá unos segundos o reintentá Iniciar."
+                                )
                         elif err_rows:
                             detail = str((err_rows[0] or {}).get("detail") or err_rows[0])[:200]
                             hint = f"Día 1 ({ch1}) no arrancó: {detail}"

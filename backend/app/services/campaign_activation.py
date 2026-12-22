@@ -622,11 +622,25 @@ def activate_campaign(db: Session, campaign_id: int) -> dict[str, Any]:
     if contacted == 0:
         contacted = int(bootstrap.get("contacted_now") or 0)
 
-    mseq._append_log(
-        campaign,
-        "Campaña iniciada: Nexus procesará outreach, respuestas y follow-ups en automático.",
-        kind="sequence",
-    )
+    try:
+        from app.services.campaign_prospects import count_campaign_prospects
+
+        _act_count = count_campaign_prospects(db, campaign.id)
+    except Exception:  # noqa: BLE001
+        _act_count = 0
+    _act_target = max(0, int(campaign.prospect_count or 0))
+    if _act_count > 0 or (_act_target > 0 and _act_count >= _act_target):
+        mseq._append_log(
+            campaign,
+            "Campaña iniciada: Nexus procesará outreach, respuestas y follow-ups en automático.",
+            kind="sequence",
+        )
+    elif bool(sourcing.get("queued") or defer_sourcing) and _act_target > 0:
+        mseq._append_log(
+            campaign,
+            "Campaña iniciada: primero importará prospectos del ICP; el día 1 arranca al tener contactos.",
+            kind="sourcing",
+        )
 
     return {
         "ok": True,
